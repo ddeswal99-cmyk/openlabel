@@ -6,6 +6,18 @@ as a CLI, a headless REST server, and a browser-based designer.
 
 MIT licensed · no per-printer fees · open JSON label format (`openlabel/1`) · imports BarTender `.btw`.
 
+## Screenshots
+
+![OpenLabel designer: a coffee label with the EAN-13 barcode selected and its properties in the inspector](docs/images/designer.png)
+
+| Print dialog | New-label wizard |
+|---|---|
+| ![Print dialog: network printer, ZPL, copies, failover](docs/images/print-dialog.png) | ![New-label wizard: label stock presets and a starting template](docs/images/new-label-wizard.png) |
+
+| Dark theme | Operator print form |
+|---|---|
+| ![Designer in dark theme](docs/images/designer-dark.png) | ![Operator print form with a live preview](docs/images/operator-form.png) |
+
 ## Quick start
 
 ```bash
