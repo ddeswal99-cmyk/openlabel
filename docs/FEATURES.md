@@ -1,10 +1,14 @@
 # BarTender feature inventory & OpenLabel coverage
 
-> Re-audited 2026-12-06 against the code: every ✅ below is implemented, reachable from the API, CLI or designer, and covered by an automated test (details in each row). 🟡 rows say exactly what is missing; ⬜ rows are deliberately not built.
+> Re-audited 2026-12-07 against the code: every ✅ below is implemented, reachable from the API, CLI or designer, and covered by an automated test (details in each row). 🟡 rows say exactly what is missing; ⬜ rows are deliberately not built.
 
 Compiled from Seagull Scientific's public feature-comparison, technical-specifications
 and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Automation,
 **E**=Enterprise, **C**=Cloud. Coverage: ✅ implemented · 🟡 partial · ⬜ planned.
+
+This pass reconciles the inventory against BarTender's full on-premises **and** cloud
+comparison matrices, its Create/Print/Manage capability pages and its standards page, so
+every feature BarTender advertises now has a row, including the ones we do not build.
 
 ## 1. Label design (Create)
 
@@ -34,6 +38,9 @@ and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Aut
 | 1.22 | Auto face detection & cropping | P–E | ⬜ Not planned (needs a computer-vision model) |
 | 1.23 | Scriptable object modifications (VB script) | P–E | ✅ Per-object **rules** (when a condition holds, override properties) plus document **automations**; no Visual Basic |
 | 1.24 | Remote label creation collaboration | A/E | ✅ Shared library with revisions, conflict detection (HTTP 409 on stale saves, overwrite or reload), live change notices (SSE); no simultaneous co-editing |
+| 1.25 | Marking & coding (CIJ, laser and marking printers), not only labels | S–E | ⬜ Label printers only (ZPL/EPL/TSPL) |
+| 1.26 | GS1 Digital Link (web-enabled barcodes with dynamic URLs) | S–E | 🟡 GS1 AIs, GS1-128/DataMatrix and URL QR codes render; no Digital Link builder |
+| 1.27 | Amazon Transparency serialized codes | C | ⬜ Not planned (proprietary Amazon service) |
 
 ## 2. Dynamic data & databases
 
@@ -57,6 +64,8 @@ and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Aut
 | 2.16 | Visual Basic scripting | P–E | ⬜ Not planned: replaced by safe rules and automations (no script execution) |
 | 2.17 | Global / advanced database fields | P–E | ✅ `defaults` + `variables` |
 | 2.18 | Phrase Library (multi-lingual) | P–E | ✅ `i18n.ts` |
+| 2.19 | Built-in Template Assistant (step-by-step data-connection setup) | C | 🟡 New-label wizard plus manual data-source config; no data-connection assistant |
+| 2.20 | Pre-configured ERP/WMS/MES connections (SAP, Oracle, NetSuite, Sage, Infor, Epicor, Acumatica, Excel Online, Google Sheets) | A/E | 🟡 Named server-side connections are generic PostgreSQL/MySQL/SQLite plus REST/CSV/JSON/XML/Excel; bring your own connector for a specific ERP |
 
 ## 3. Printing, marking & encoding
 
@@ -75,6 +84,11 @@ and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Aut
 | 3.11 | Printer code templates | A/E | ✅ ZPL/EPL/TSPL generators |
 | 3.12 | Reprint labels/documents | A/E | ✅ print history stores the job; `POST /api/reprints/:id` prints it again exactly (same records, serial numbers and dates) |
 | 3.13 | Printer failover | E | ✅ ordered printer list with retry |
+| 3.14 | RFID smart cards & magnetic stripe cards | P–E | ⬜ RFID inlays only (EPC/TID/user bank) |
+| 3.15 | BarTender Mobile App | C | 🟡 The web designer and form work in a phone browser; no native app |
+| 3.16 | Pre-built ERP print connectors (Dynamics 365, NetSuite, SAP) | C | ⬜ Print through the REST API, File Drop or a TCP socket instead |
+| 3.17 | Scheduled printing (time-triggered jobs) | A–E | ⬜ Event triggers only (database monitors, File Drop, TCP socket); no time/cron schedule |
+| 3.18 | Print-time override from a form | C | 🟡 The print dialog overrides printer, copies, dpi and printer language per job |
 
 ## 4. Data-driven printing forms
 
@@ -88,6 +102,7 @@ and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Aut
 | 4.6 | Image capture | P–E | ✅ Camera capture (or file) into a form field, bound to image objects via `{field}`; verified with Chrome's test camera |
 | 4.7 | Form data validation | P–E | ✅ required/regex/range |
 | 4.8 | Web-based printing forms + no-code builder | A/E | ✅ Standalone operator page at `#/form/<label id>` (fields, validation, live preview, print) and a form builder in the designer |
+| 4.9 | Intelligent Forms: one form linked to many templates | A/E | 🟡 `templates[]` selector plus forms (the document picks the template its data matches); the link lives in the document, not the form builder |
 
 ## 5. Integrations & automations
 
@@ -117,6 +132,9 @@ and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Aut
 | 6.5 | Workflow Designer | E | 🟡 Signed approval workflow (draft → review → approved → retired; optional four-eyes); no visual workflow designer |
 | 6.6 | System audit trail | E | ✅ audit log |
 | 6.7 | On-prem ⇄ cloud content sync | C/E | ✅ `openlabel sync <url>` / `POST /api/sync`: push, pull or both between servers (newest wins), approvals travel along; on demand, not continuous |
+| 6.8 | File check-in / check-out locking | E | 🟡 Stale-save conflict detection (HTTP 409) with overwrite or reload; no document check-out lock |
+| 6.9 | Cloud Spaces (per-team/site isolation) | C | ⬜ One shared library; run separate servers or scoped tokens per team |
+| 6.10 | Single sign-on (OIDC, Microsoft Entra ID, PingID) | C/E | ⬜ Bearer tokens only |
 
 ## 7. Security, monitoring & alerts
 
@@ -129,6 +147,8 @@ and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Aut
 | 7.5 | Electronic signatures (21 CFR Part 11) | E | 🟡 Signatures record user, reason, time and a SHA-256 of the exact label content in a hash-chained audit log that detects tampering; not validated for 21 CFR Part 11 |
 | 7.6 | Document encryption | E | ✅ |
 | 7.7 | Backup & resilient licensing server | E | ✅ stateless (no license server needed) |
+| 7.8 | Site branding / white-labelling | C | ⬜ Fixed OpenLabel chrome |
+| 7.9 | Regulatory e-signatures (UDI, EU MDR/IVDR, FMD, FSMA) beyond 21 CFR Part 11 | E | 🟡 The same signature and hash-chained audit log cover these flows; no standard-specific validation |
 
 ## 8. Licensing (intentionally different)
 
@@ -146,6 +166,19 @@ and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Aut
 | Runtime | .NET Framework 4.8 + SQL Server | one self-contained binary (Bun), or Node ≥ 22 |
 | Deployment | installer + license server | single binary (CLI + server + `desktop` mode), Docker |
 | Database | SQL Server for history/reprint | JSON files in the data directory; no database server |
+
+## 10. BarTender Cloud & service features (not applicable)
+
+These appear on BarTender's cloud comparison matrix or are commercial services; a
+self-hosted open-source tool has no equivalent and needs none.
+
+| BarTender feature | Why there is no row above |
+|---|---|
+| Zero-footprint cloud, 99.99%+ availability, SOC 2 Type 2 / ISO 27001 | Availability and certification are whatever you deploy; the app itself is stateless |
+| Account storage quotas (2 GB / 5 GB) | Storage is your own data directory, unbounded |
+| Customer Success, Standard & Premium Maintenance and Support | Community and self-support |
+| Private / semi-private cloud and sandbox environments | Deploy another instance |
+| Workstation and printer-based licensing options | MIT, unlimited printers and users (section 8) |
 
 ## What OpenLabel deliberately does not clone
 - License enforcement, activation and the Seagull License Server.
