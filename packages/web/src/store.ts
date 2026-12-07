@@ -1,0 +1,307 @@
+import { create } from 'zustand';
+import {
+  assertDocument, newId, sampleLabel, TEMPLATE_LIBRARY,
+  toMm, type LabelDocument, type LabelObject, type Side,
+} from '@openlabel/core';
+
+export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
+export type Tab = 'design' | 'data' | 'layers';
+
+interface HistoryEntry { doc: LabelDocument; key?: string; at: number }
+
+interface State {
+  doc: LabelDocument;
+  selected: string[];
+  zoom: number;
+  grid: number;
+  snap: boolean;
+  showGrid: boolean;
+  side: Side;
+  theme: 'light' | 'dark';
+  tab: Tab;
+  records: Record<string, unknown>[];
+  activeRecord: number;
+  history: HistoryEntry[];
+  future: HistoryEntry[];
+  dirty: boolean;
+  toasts: Toast[];
+  dialog: null | 'print' | 'library' | 'export' | 'wizard';
+  lang: string;
+  /** Server revision the open document was loaded from / last saved as (for conflict detection). */
+  remote: { id: string; rev: number } | null;
+  /** Set when another editor saved a newer revision of the open document. */
+  staleRev: number | null;
+  clipboard: LabelObject[];
+  /** Snapshot taken when a drag/resize starts; committed as one undo step. */
+  txn: LabelDocument | null;
+
+  setDoc: (doc: LabelDocument, key?: string) => void;
+  patchDoc: (patch: Partial<LabelDocument>, key?: string) => void;
+  patchPage: (patch: Partial<LabelDocument['page']>, key?: string) => void;
+  addObject: (obj: LabelObject) => void;
+  updateObject: (id: string, patch: Partial<LabelObject>, key?: string) => void;
+  updateObjects: (patches: Record<string, Partial<LabelObject>>, key?: string) => void;
+  removeSelected: () => void;
+  duplicateSelected: () => void;
+  copy: () => void;
+  paste: () => void;
+  reorder: (id: string, dir: 'up' | 'down' | 'top' | 'bottom') => void;
+  align: (how: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom') => void;
+  begin: () => void;
+  commit: () => void;
+  select: (ids: string[] | string | null, additive?: boolean) => void;
+  undo: () => void;
+  redo: () => void;
+  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev'>>) => void;
+  setRecords: (records: Record<string, unknown>[]) => void;
+  setActiveRecord: (i: number) => void;
+  patchRecord: (values: Record<string, unknown>) => void;
+  toast: (text: string, kind?: Toast['kind']) => void;
+  dismiss: (id: number) => void;
+  newDocument: () => void;
+  loadTemplate: (id: string) => void;
+  openDocument: (doc: LabelDocument, label?: string) => void;
+  markSaved: () => void;
+}
+
+const HISTORY_LIMIT = 200;
+const MERGE_MS = 800;
+const AUTOSAVE_KEY = 'openlabel:autosave';
+
+const AUTOSAVE_BACKUP_KEY = 'openlabel:autosave:unreadable';
+
+/** localStorage can be unavailable (private mode, blocked cookies): never let that stop the app. */
+export function readLocal(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+export function writeLocal(key: string, value: string): void {
+  try { localStorage.setItem(key, value); } catch { /* storage disabled or full */ }
+}
+export function removeLocal(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* storage disabled */ }
+}
+
+/** The autosaved document; one that no longer validates is kept aside, never silently thrown away. */
+function restore(): { doc: LabelDocument; warning?: string } {
+  const raw = readLocal(AUTOSAVE_KEY);
+  if (!raw) return { doc: sampleLabel() };
+  try {
+    return { doc: assertDocument(JSON.parse(raw)) };
+  } catch (e) {
+    writeLocal(AUTOSAVE_BACKUP_KEY, raw);
+    return { doc: sampleLabel(), warning: `The autosaved label could not be opened (${(e as Error).message}). It was kept in localStorage under “${AUTOSAVE_BACKUP_KEY}”.` };
+  }
+}
+
+const prefersDark = typeof matchMedia !== 'undefined' && matchMedia('(prefers-color-scheme: dark)').matches;
+let toastSeq = 0;
+
+export const useStore = create<State>((set, get) => {
+  /** Apply a new document; consecutive edits with the same key inside MERGE_MS form one undo step. */
+  const apply = (doc: LabelDocument, key?: string) => set((s) => {
+    if (s.txn) return { doc, dirty: true };
+    const last = s.history[s.history.length - 1];
+    const now = Date.now();
+    const merge = key && last?.key === key && now - last.at < MERGE_MS;
+    const history = merge
+      ? [...s.history.slice(0, -1), { ...last!, at: now }]
+      : [...s.history, { doc: s.doc, key, at: now }].slice(-HISTORY_LIMIT);
+    return { doc, history, future: [], dirty: true };
+  });
+  const mapObjects = (fn: (o: LabelObject) => LabelObject) => ({ ...get().doc, objects: get().doc.objects.map(fn) });
+  /** Keep an embedded (inline) data source in step with edits made in the Data tab, so they survive save/reopen. */
+  const withRecords = (doc: LabelDocument, records: Record<string, unknown>[]) =>
+    doc.data?.kind === 'inline' ? { ...doc, data: { ...doc.data, records } } : doc;
+  const inlineRecords = (doc: LabelDocument): Record<string, unknown>[] | undefined =>
+    doc.data?.kind === 'inline' && Array.isArray(doc.data.records) ? (doc.data.records.length ? doc.data.records : [{}]) : undefined;
+
+  const restored = restore();
+  return {
+    doc: restored.doc,
+    selected: [],
+    zoom: 2,
+    grid: 1,
+    snap: true,
+    showGrid: true,
+    side: 'front',
+    theme: (() => {
+      const saved = readLocal('openlabel:theme');
+      return saved === 'light' || saved === 'dark' ? saved : (prefersDark ? 'dark' : 'light');
+    })(),
+    tab: 'design',
+    // Restore the records that belong to the autosaved document, not a blank record.
+    records: inlineRecords(restored.doc) ?? [{ ...(restored.doc.defaults ?? {}) }],
+    activeRecord: 0,
+    history: [],
+    future: [],
+    dirty: false,
+    toasts: restored.warning ? [{ id: ++toastSeq, kind: 'error', text: restored.warning }] : [],
+    dialog: null,
+    lang: readLocal('openlabel:lang') ?? (navigator.language || 'en').slice(0, 2),
+    remote: null,
+    staleRev: null,
+    clipboard: [],
+    txn: null,
+
+    setDoc: (doc, key) => apply(doc, key),
+    patchDoc: (patch, key) => apply({ ...get().doc, ...patch }, key),
+    patchPage: (patch, key = 'page') => apply({ ...get().doc, page: { ...get().doc.page, ...patch } }, key),
+    addObject: (obj) => { apply({ ...get().doc, objects: [...get().doc.objects, obj] }); set({ selected: [obj.id] }); },
+    updateObject: (id, patch, key = `edit:${id}`) =>
+      apply(mapObjects((o) => (o.id === id ? ({ ...o, ...patch } as LabelObject) : o)), key),
+    updateObjects: (patches, key) =>
+      apply(mapObjects((o) => (patches[o.id] ? ({ ...o, ...patches[o.id] } as LabelObject) : o)), key),
+    removeSelected: () => {
+      const { selected, doc } = get();
+      if (!selected.length) return;
+      const ids = new Set(selected);
+      apply({ ...doc, objects: doc.objects.filter((o) => !ids.has(o.id) || o.locked) });
+      set({ selected: [] });
+    },
+    duplicateSelected: () => { get().copy(); get().paste(); },
+    copy: () => {
+      const { doc, selected } = get();
+      const ids = new Set(selected);
+      set({ clipboard: structuredClone(doc.objects.filter((o) => ids.has(o.id))) });
+    },
+    paste: () => {
+      const { clipboard, doc } = get();
+      if (!clipboard.length) return;
+      // Offset each copy by 2 mm, whatever unit the object is measured in.
+      const copies = clipboard.map((o) => { const d = 2 / toMm(1, o.unit); return { ...structuredClone(o), id: newId(), x: o.x + d, y: o.y + d, locked: false }; });
+      apply({ ...doc, objects: [...doc.objects, ...copies] });
+      set({ selected: copies.map((c) => c.id), clipboard: copies });
+    },
+    reorder: (id, dir) => {
+      const objects = [...get().doc.objects];
+      const i = objects.findIndex((o) => o.id === id);
+      if (i < 0) return;
+      const [o] = objects.splice(i, 1);
+      const j = dir === 'top' ? objects.length : dir === 'bottom' ? 0 : dir === 'up' ? Math.min(objects.length, i + 1) : Math.max(0, i - 1);
+      objects.splice(j, 0, o!);
+      apply({ ...get().doc, objects });
+    },
+    align: (how) => {
+      const { doc, selected } = get();
+      const sel = doc.objects.filter((o) => selected.includes(o.id) && !o.locked);
+      if (!sel.length) return;
+      // Compare everything in millimetres: the page is in page.unit, each object in its own unit.
+      const direct = (o: LabelObject) => toMm(1, o.unit);
+      const geo = sel.map((o) => ({ o, x: toMm(o.x, o.unit), y: toMm(o.y, o.unit), w: toMm(o.width, o.unit), h: toMm(o.height, o.unit) }));
+      // One object aligns to the page; several align to their common bounds.
+      const bounds = geo.length === 1
+        ? { x0: 0, y0: 0, x1: toMm(doc.page.width, doc.page.unit), y1: toMm(doc.page.height, doc.page.unit) }
+        : { x0: Math.min(...geo.map((g) => g.x)), y0: Math.min(...geo.map((g) => g.y)), x1: Math.max(...geo.map((g) => g.x + g.w)), y1: Math.max(...geo.map((g) => g.y + g.h)) };
+      const patches: Record<string, Partial<LabelObject>> = {};
+      for (const g of geo) {
+        const o = g.o;
+        const unit = (mm: number) => +(mm / direct(o)).toFixed(4);
+        if (how === 'left') patches[o.id] = { x: unit(bounds.x0) };
+        if (how === 'right') patches[o.id] = { x: unit(bounds.x1 - g.w) };
+        if (how === 'hcenter') patches[o.id] = { x: unit((bounds.x0 + bounds.x1 - g.w) / 2) };
+        if (how === 'top') patches[o.id] = { y: unit(bounds.y0) };
+        if (how === 'bottom') patches[o.id] = { y: unit(bounds.y1 - g.h) };
+        if (how === 'vcenter') patches[o.id] = { y: unit((bounds.y0 + bounds.y1 - g.h) / 2) };
+      }
+      get().updateObjects(patches, 'align');
+    },
+    begin: () => set({ txn: get().doc }),
+    commit: () => set((s) => {
+      if (!s.txn) return s;
+      if (s.txn === s.doc) return { txn: null };
+      return { txn: null, history: [...s.history, { doc: s.txn, at: Date.now() }].slice(-HISTORY_LIMIT), future: [] };
+    }),
+    select: (ids, additive) => set((s) => {
+      const list = ids === null ? [] : Array.isArray(ids) ? ids : [ids];
+      if (!additive) return { selected: list };
+      const next = new Set(s.selected);
+      for (const id of list) next.has(id) ? next.delete(id) : next.add(id);
+      return { selected: [...next] };
+    }),
+    undo: () => set((s) => {
+      const prev = s.history[s.history.length - 1];
+      if (!prev) return s;
+      const records = inlineRecords(prev.doc) ?? s.records;
+      return {
+        doc: prev.doc, history: s.history.slice(0, -1), future: [{ doc: s.doc, at: Date.now() }, ...s.future], dirty: true,
+        records, activeRecord: Math.max(0, Math.min(records.length - 1, s.activeRecord)),
+      };
+    }),
+    redo: () => set((s) => {
+      const next = s.future[0];
+      if (!next) return s;
+      const records = inlineRecords(next.doc) ?? s.records;
+      return {
+        doc: next.doc, history: [...s.history, { doc: s.doc, at: Date.now() }], future: s.future.slice(1), dirty: true,
+        records, activeRecord: Math.max(0, Math.min(records.length - 1, s.activeRecord)),
+      };
+    }),
+    set: (patch) => {
+      if (patch.theme) writeLocal('openlabel:theme', patch.theme);
+      if (patch.lang) writeLocal('openlabel:lang', patch.lang);
+      set(patch);
+    },
+    setRecords: (records) => {
+      const list = records.length ? records : [{}];
+      const doc = get().doc;
+      if (doc.data?.kind === 'inline') apply(withRecords(doc, list), 'records');
+      set({ records: list, activeRecord: 0 });
+    },
+    setActiveRecord: (i) => set((s) => ({ activeRecord: Math.max(0, Math.min(s.records.length - 1, i)) })),
+    patchRecord: (values) => {
+      const s = get();
+      const records = [...s.records];
+      records[s.activeRecord] = { ...(records[s.activeRecord] ?? {}), ...values };
+      if (s.doc.data?.kind === 'inline') apply(withRecords(s.doc, records), 'record');
+      set({ records });
+    },
+    toast: (text, kind = 'info') => {
+      const id = ++toastSeq;
+      set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, text }] }));
+      setTimeout(() => get().dismiss(id), kind === 'error' ? 7000 : 3500);
+    },
+    dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+    newDocument: () => set({ dialog: 'wizard' }),
+    loadTemplate: (id) => {
+      const entry = TEMPLATE_LIBRARY.find((t) => t.id === id);
+      if (entry) get().openDocument(entry.build(), `Template: ${entry.name}`);
+    },
+    openDocument: (doc, label) => {
+      // Opening starts a fresh history: undo must not swap in another document under this one's
+      // records and library revision.
+      const inline = inlineRecords(doc) ?? [{ ...(doc.defaults ?? {}) }];
+      set({ doc, history: [], future: [], txn: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
+      if (label) get().toast(label, 'success');
+    },
+    markSaved: () => set({ dirty: false }),
+  };
+});
+
+// Autosave the working document so a crash or closed tab never loses work.
+let autosaveTimer: ReturnType<typeof setTimeout> | undefined;
+useStore.subscribe((s, prev) => {
+  if (s.doc === prev.doc) return;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => {
+    writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc));
+  }, 600);
+});
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly data?: Record<string, unknown>) { super(message); }
+}
+
+/** fetch wrapper for the OpenLabel API (adds the optional bearer token, surfaces errors with their code). */
+export async function api<T = unknown>(path: string, body?: unknown, raw = false): Promise<T> {
+  const token = readLocal('openlabel:token');
+  const res = await fetch(path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; code?: string };
+    throw new ApiError(err.error ?? `HTTP ${res.status}`, res.status, err.code, err as Record<string, unknown>);
+  }
+  return (raw ? res : res.headers.get('content-type')?.includes('json') ? res.json() : res.text()) as Promise<T>;
+}

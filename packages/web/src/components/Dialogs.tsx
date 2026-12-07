@@ -1,0 +1,341 @@
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, type LabelDocument, type StockPreset } from '@openlabel/core';
+import { ApiError, api, readLocal, removeLocal, useStore, writeLocal } from '../store';
+import { useT } from '../i18n';
+import { Field, Icon, Modal, NumberField, Select, TextField } from '../ui';
+
+type Transport = 'tcp' | 'cups' | 'windows' | 'file';
+type PFormat = 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
+
+const saved = <T,>(key: string, fallback: T): T => {
+  try { return { ...fallback, ...JSON.parse(localStorage.getItem(key) ?? '{}') }; } catch { return fallback; }
+};
+
+// ---------------------------------------------------------------------------------------------
+// New label wizard: 1) choose the label stock, 2) choose what to start with
+// ---------------------------------------------------------------------------------------------
+export function WizardDialog() {
+  const s = useStore.getState;
+  const t = useT();
+  const [stockId, setStockId] = useState<string>('keep');
+  const [templateId, setTemplateId] = useState<string>('blank');
+  const [query, setQuery] = useState('');
+  const [custom, setCustom] = useState({ w: 100, h: 50 });
+  const close = () => s().set({ dialog: null });
+  const q = query.trim().toLowerCase();
+  const stock = useMemo(() => STOCK_PRESETS.filter((p) => !q || p.label.toLowerCase().includes(q)), [q]);
+  const groups = ['Thermal roll', 'Sheet', 'Tag'] as const;
+  const [userTemplates, setUserTemplates] = useState<{ id: string; name: string; description: string }[]>([]);
+  useEffect(() => { api<{ id: string; name: string; description: string }[]>('/api/templates').then((l) => setUserTemplates(l.filter((x) => x.id.startsWith('user:')))).catch(() => undefined); }, []);
+
+  const create = async () => {
+    try {
+      let doc: LabelDocument;
+      const entry = TEMPLATE_LIBRARY.find((x) => x.id === templateId);
+      if (templateId.startsWith('user:')) doc = await api<LabelDocument>(`/api/templates/${encodeURIComponent(templateId)}`);
+      else doc = entry ? entry.build() : emptyDocument('Untitled label');
+      let preset: StockPreset | undefined;
+      if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h };
+      else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
+      if (preset) doc = { ...doc, page: applyStock(doc.page, preset) };
+      // newId() has a fallback outside secure contexts (crypto.randomUUID is missing on plain LAN HTTP).
+      s().openDocument({ ...doc, id: newId(), name: templateId === 'blank' && preset ? preset.label.split(' — ')[0]! : doc.name }, 'New label created');
+      close();
+    } catch (e) {
+      s().toast(`Could not create the label: ${(e as Error).message}`, 'error');
+    }
+  };
+
+  return (
+    <Modal title={t('New label')} onClose={close} wide footer={<>
+      <button class="btn" onClick={close}>{t('Cancel')}</button>
+      <button class="btn primary" onClick={create}>{t('Create')}</button>
+    </>}>
+      <div class="wizard">
+        <div>
+          <h3>1 · {t('Label stock')}</h3>
+          <input type="search" placeholder={t('Search…')} value={query} onInput={(e) => setQuery((e.target as HTMLInputElement).value)} aria-label={t('Search…')} />
+          <div class="stock-list" role="listbox">
+            <button type="button" class={`stock${stockId === 'keep' ? ' active' : ''}`} role="option" aria-selected={stockId === 'keep'} onClick={() => setStockId('keep')}>Keep the template’s own size</button>
+            {groups.map((g) => {
+              const items = stock.filter((p) => p.group === g);
+              return items.length ? (
+                <div key={g}>
+                  <div class="menu-label">{g}</div>
+                  {items.map((p) => (
+                    <button key={p.id} type="button" role="option" aria-selected={stockId === p.id} class={`stock${stockId === p.id ? ' active' : ''}`} onClick={() => setStockId(p.id)}>
+                      <span>{p.label}</span>{(p.columns ?? 1) * (p.rows ?? 1) > 1 && <em>{(p.columns ?? 1) * (p.rows ?? 1)}-up</em>}
+                    </button>
+                  ))}
+                </div>
+              ) : null;
+            })}
+            <button type="button" role="option" aria-selected={stockId === 'custom'} class={`stock${stockId === 'custom' ? ' active' : ''}`} onClick={() => setStockId('custom')}>{t('Custom size')}</button>
+          </div>
+          {stockId === 'custom' && (
+            <div class="grid2" style="margin-top:8px">
+              <NumberField label={`${t('Width')} (mm)`} value={custom.w} min={5} max={MAX_DIMENSION_MM} onChange={(v) => setCustom({ ...custom, w: v })} />
+              <NumberField label={`${t('Height')} (mm)`} value={custom.h} min={5} max={MAX_DIMENSION_MM} onChange={(v) => setCustom({ ...custom, h: v })} />
+            </div>
+          )}
+        </div>
+        <div>
+          <h3>2 · {t('Start with')}</h3>
+          <div class="stock-list" role="listbox">
+            <button type="button" role="option" aria-selected={templateId === 'blank'} class={`stock${templateId === 'blank' ? ' active' : ''}`} onClick={() => setTemplateId('blank')}>{t('Blank label')}</button>
+            {[...TEMPLATE_LIBRARY.filter((x) => x.id !== 'blank'), ...userTemplates.map((u) => ({ ...u, build: () => emptyDocument(u.name) }))].map((x) => (
+              <button key={x.id} type="button" role="option" aria-selected={templateId === x.id} class={`stock${templateId === x.id ? ' active' : ''}`} onClick={() => setTemplateId(x.id)} title={x.description}>
+                <span>{x.name}<small>{x.description}</small></span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Print
+// ---------------------------------------------------------------------------------------------
+export function PrintDialog() {
+  const s = useStore.getState;
+  const t = useT();
+  const records = useStore((st) => st.records);
+  const [cfg, setCfg] = useState(saved('openlabel:print', {
+    transport: 'tcp' as Transport, format: 'zpl' as PFormat, host: '', port: 9100, printer: '', path: '', backup: '', dpi: 203,
+  }));
+  const [copies, setCopies] = useState(1);
+  const [scope, setScope] = useState<'current' | 'all' | 'source'>('current');
+  const [system, setSystem] = useState<{ names: string[]; platform: string }>({ names: [], platform: 'linux' });
+  const [busy, setBusy] = useState(false);
+  const [password, setPassword] = useState('');
+  const [needPassword, setNeedPassword] = useState(false);
+  const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
+  const up = (p: Partial<typeof cfg>) => setCfg({ ...cfg, ...p });
+  const sysTransport: Transport = system.platform === 'win32' ? 'windows' : 'cups';
+  const active: Transport = cfg.transport === 'cups' || cfg.transport === 'windows' ? sysTransport : cfg.transport;
+
+  useEffect(() => { api<{ system: string[]; platform?: string }>('/api/printers').then((r) => setSystem({ names: r.system, platform: r.platform ?? 'linux' })).catch(() => undefined); }, []);
+
+  const checkPrinter = async () => {
+    setCheck(null);
+    try {
+      const r = await api<{ reachable: boolean; latencyMs?: number; error?: string; zebra?: { ready: boolean; problems: string[]; labelsRemaining: number } }>('/api/printers/status', { host: cfg.host, port: cfg.port, language: cfg.format === 'zpl' ? 'zpl' : 'other' });
+      if (!r.reachable) setCheck({ ok: false, text: r.error ?? 'Unreachable' });
+      else if (r.zebra) setCheck({ ok: r.zebra.ready, text: r.zebra.ready ? `Ready · ${r.latencyMs} ms` : r.zebra.problems.join(', ') });
+      else setCheck({ ok: !r.error, text: r.error ?? `Reachable · ${r.latencyMs} ms` });
+    } catch (e) { setCheck({ ok: false, text: (e as Error).message }); }
+  };
+
+  const submit = async () => {
+    setBusy(true);
+    try { localStorage.setItem('openlabel:print', JSON.stringify(cfg)); } catch { /* storage disabled */ }
+    const st = s();
+    const failover = [
+      { transport: active, host: cfg.host || undefined, port: cfg.port, name: cfg.printer || undefined, path: cfg.path || undefined },
+      ...(cfg.backup ? cfg.backup.split(',').map((h) => { const [host, port] = h.trim().split(':'); return { transport: 'tcp' as const, host, port: port ? Number(port) : 9100 }; }) : []),
+    ];
+    try {
+      const job = await api<{ labels: number; target?: string; automationErrors?: string[] }>('/api/print', {
+        document: st.doc, format: cfg.format, copies, dpi: cfg.dpi, failover, printPassword: password || undefined,
+        ...(scope === 'current' ? { records: [st.records[st.activeRecord] ?? {}] } : scope === 'all' ? { records: st.records } : { allRecords: true }),
+      });
+      st.toast(`Printed ${job.labels} label(s) → ${job.target ?? active}${job.automationErrors?.length ? ` (${job.automationErrors.length} automation warning(s))` : ''}`, job.automationErrors?.length ? 'info' : 'success');
+      st.set({ dialog: null });
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); st.toast(password ? 'Wrong print password' : 'This label needs its print password', 'error'); }
+      else st.toast(`Print failed: ${(e as Error).message}`, 'error');
+    } finally { setBusy(false); }
+  };
+
+  const close = () => s().set({ dialog: null });
+  return (
+    <Modal title={t('Print')} onClose={close} footer={<>
+      <button class="btn" onClick={close}>{t('Cancel')}</button>
+      <button class="btn primary" disabled={busy || (active === 'tcp' && !cfg.host)} onClick={submit}><Icon name="print" size={15} /> {busy ? '…' : t('Print')}</button>
+    </>}>
+      <div class="seg wide" role="group" aria-label={t('Printer')}>
+        {([['tcp', t('Network printer')], [sysTransport, t('System printer')], ['file', t('Save to file')]] as const).map(([v, l]) => (
+          <button key={v} class={active === v ? 'active' : ''} onClick={() => up({ transport: v as Transport })}>{l}</button>
+        ))}
+      </div>
+      <div class="grid2">
+        {active === 'tcp' && <>
+          <TextField label="Printer address" value={cfg.host} placeholder="192.168.1.50" onChange={(v) => { up({ host: v }); setCheck(null); }} />
+          <NumberField label="Port" value={cfg.port} step={1} onChange={(v) => up({ port: v })} />
+        </>}
+        {(active === 'cups' || active === 'windows') && (
+          <Field label={t('Printer')}>
+            <select value={cfg.printer} onChange={(e) => up({ printer: (e.target as HTMLSelectElement).value })}>
+              <option value="">System default</option>
+              {system.names.map((p) => <option key={p}>{p}</option>)}
+            </select>
+          </Field>
+        )}
+        {active === 'file' && <TextField label="File name (server output folder)" value={cfg.path} placeholder="label.zpl" onChange={(v) => up({ path: v })} />}
+        <Select<PFormat> label={t('Printer language')} value={cfg.format} onChange={(v) => up({ format: v, ...(v === 'pdf' || v === 'png' ? { dpi: 300 } : {}) })}
+          options={[['zpl', 'ZPL (Zebra)'], ['epl', 'EPL2 (Eltron/Zebra)'], ['tspl', 'TSPL (TSC, Xprinter…)'], ['pdf', 'PDF (any printer)'], ['png', 'PNG image']]} />
+        {['zpl', 'epl', 'tspl'].includes(cfg.format) && <Select label="Printer resolution" value={String(cfg.dpi)} options={[['203', '203 dpi'], ['300', '300 dpi'], ['600', '600 dpi']]} onChange={(v) => up({ dpi: Number(v) })} />}
+        <NumberField label={t('Copies')} value={copies} step={1} min={1} max={9999} onChange={(v) => setCopies(Math.round(v))} />
+        <Select label={t('Records')} value={scope} onChange={setScope}
+          options={[['current', 'Current record'], ['all', `All loaded records (${records.length})`], ['source', 'All from data source']]} />
+      </div>
+      {active === 'tcp' && (
+        <>
+          <TextField label="Backup printers if this one fails (host:port, comma separated)" value={cfg.backup} onChange={(v) => up({ backup: v })} wide />
+          <div class="btn-row">
+            <button class="btn small" disabled={!cfg.host} onClick={checkPrinter}>Check printer</button>
+            <button class="btn small" disabled={!cfg.host} onClick={async () => {
+              try { await api('/api/printers/test', { host: cfg.host, port: cfg.port, format: cfg.format === 'pdf' || cfg.format === 'png' ? 'zpl' : cfg.format }); s().toast('Test label sent', 'success'); }
+              catch (e) { s().toast(`Test failed: ${(e as Error).message}`, 'error'); }
+            }}>Print test label</button>
+            {check && <span class={check.ok ? 'ok-text' : 'warn'} role="status">{check.ok ? '● ' : '▲ '}{check.text}</span>}
+          </div>
+        </>
+      )}
+      {needPassword && <Field label="Print password" wide><input type="password" autoFocus autoComplete="off" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} /></Field>}
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Library: save/open, approval workflow, signatures, templates, conflicts
+// ---------------------------------------------------------------------------------------------
+interface ListedDoc { id: string; name: string; updatedAt: string; rev: number; status: 'draft' | 'review' | 'approved' | 'retired' }
+interface Sig { at: string; by: string; action: string; reason: string; documentHash: string; rev: number }
+
+const NEXT: Record<ListedDoc['status'], [action: string, label: string][]> = {
+  draft: [['submit', 'Submit for review']],
+  review: [['approve', 'Approve'], ['reject', 'Reject']],
+  approved: [['retire', 'Retire']],
+  retired: [['submit', 'Resubmit']],
+};
+
+export function LibraryDialog() {
+  const s = useStore.getState;
+  const t = useT();
+  const remote = useStore((st) => st.remote);
+  const [docs, setDocs] = useState<ListedDoc[] | null>(null);
+  const [error, setError] = useState('');
+  const [open, setOpen] = useState<string | null>(null);
+  const [sigs, setSigs] = useState<Sig[]>([]);
+  const [signing, setSigning] = useState<{ id: string; action: string } | null>(null);
+  const [reason, setReason] = useState('');
+  const [conflict, setConflict] = useState<number | null>(null);
+  const load = () => api<ListedDoc[]>('/api/documents').then(setDocs).catch((e) => setError((e as Error).message));
+  useEffect(() => { void load(); }, []);
+  const close = () => s().set({ dialog: null });
+
+  const save = async (force = false) => {
+    const st = s();
+    try {
+      const baseRev = st.remote?.id === st.doc.id ? st.remote.rev : undefined;
+      const r = await api<{ rev: number; status: string }>('/api/documents', { document: st.doc, note: 'saved from designer', baseRev, force });
+      s().set({ remote: { id: st.doc.id, rev: r.rev }, staleRev: null });
+      s().markSaved();
+      setConflict(null);
+      s().toast(`Saved to library (revision ${r.rev})${r.status !== 'draft' ? ` · ${r.status}` : ''}`, 'success');
+      void load();
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'CONFLICT') setConflict(Number(e.data?.currentRev));
+      else s().toast(`Save failed: ${(e as Error).message}`, 'error');
+    }
+  };
+
+  const openDoc = async (d: ListedDoc) => {
+    try {
+      const stored = await api<{ document: LabelDocument; rev: number }>(`/api/documents/${encodeURIComponent(d.id)}`);
+      s().openDocument(stored.document, `Opened ${d.name}`);
+      s().set({ remote: { id: d.id, rev: stored.rev }, staleRev: null });
+      close();
+    } catch (e) { s().toast((e as Error).message, 'error'); }
+  };
+
+  const expand = async (d: ListedDoc) => {
+    if (open === d.id) { setOpen(null); return; }
+    setOpen(d.id); setSigning(null);
+    try { setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(d.id)}`)).signatures); } catch { setSigs([]); }
+  };
+
+  const sign = async () => {
+    if (!signing) return;
+    try {
+      await api(`/api/documents/${encodeURIComponent(signing.id)}/transition`, { action: signing.action, reason });
+      s().toast(`Signed: ${signing.action}`, 'success');
+      setSigning(null); setReason('');
+      await load();
+      const d = (await api<ListedDoc[]>('/api/documents')).find((x) => x.id === signing.id);
+      if (d) setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(d.id)}`)).signatures);
+    } catch (e) { s().toast((e as Error).message, 'error'); }
+  };
+
+  return (
+    <Modal title="Label library" onClose={close} wide footer={<>
+      <button class="btn" onClick={close}>{t('Close')}</button>
+      <button class="btn" title="Make the current label available in the New label wizard" onClick={async () => {
+        try { const r = await api<{ id: string }>('/api/templates', { document: s().doc }); s().toast(`Saved as template ${r.id}`, 'success'); } catch (e) { s().toast((e as Error).message, 'error'); }
+      }}>Save as template</button>
+      <button class="btn primary" onClick={() => void save()}><Icon name="save" size={15} /> {t('Save current label')}</button>
+    </>}>
+      {conflict !== null && (
+        <div class="callout warn-box" role="alert">
+          <b>Someone else saved this label (now revision {conflict}).</b> Saving would overwrite their changes.
+          <div class="btn-row">
+            <button class="btn small danger" onClick={() => void save(true)}>Overwrite with my version</button>
+            <button class="btn small" onClick={() => { const d = docs?.find((x) => x.id === s().doc.id); if (d) void openDoc(d); }}>Load theirs (discard mine)</button>
+            <button class="btn small" onClick={() => setConflict(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {error && <p class="warn">Library unavailable: {error}. Start the server with <code>openlabel serve</code>.</p>}
+      {docs && !docs.length && <p class="hint">No saved labels yet.</p>}
+      {docs && docs.length > 0 && (
+        <ul class="library">
+          {docs.map((d) => (
+            <li key={d.id} class={remote?.id === d.id ? 'current' : ''}>
+              <div class="lib-row">
+                <button class="lib-open" onClick={() => void openDoc(d)}>
+                  <Icon name="file" size={16} />
+                  <span><b>{d.name}</b><small>{new Date(d.updatedAt).toLocaleString()} · revision {d.rev}</small></span>
+                </button>
+                <span class={`badge ${d.status}`}>{d.status}</span>
+                <button class="btn small" aria-expanded={open === d.id} onClick={() => void expand(d)}>Approval</button>
+              </div>
+              {open === d.id && (
+                <div class="lib-detail">
+                  <div class="btn-row">
+                    {(NEXT[d.status] ?? []).map(([action, label]) => (
+                      <button key={action} class={`btn small${action === 'approve' ? ' primary' : ''}`} onClick={() => { setSigning({ id: d.id, action }); setReason(''); }}>{label}</button>
+                    ))}
+                  </div>
+                  {signing?.id === d.id && (
+                    <div class="sign-box">
+                      <TextField label={`Reason for “${signing.action}” (recorded with your name and the label’s fingerprint)`} value={reason} onChange={setReason} wide />
+                      <button class="btn small primary" disabled={!reason.trim()} onClick={() => void sign()}>Sign</button>
+                    </div>
+                  )}
+                  {sigs.length > 0 ? (
+                    <ul class="sigs">{sigs.map((g, i) => <li key={i}><b>{g.action}</b> by {g.by} · {new Date(g.at).toLocaleString()} · rev {g.rev}<br /><span class="muted">“{g.reason}” · <code>{g.documentHash.slice(0, 12)}…</code></span></li>)}</ul>
+                  ) : <p class="hint">No signatures yet.</p>}
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <details class="settings">
+        <summary>Server access token</summary>
+        <TokenField />
+      </details>
+    </Modal>
+  );
+}
+
+function TokenField() {
+  const [token, setToken] = useState(readLocal('openlabel:token') ?? '');
+  return <TextField label="Bearer token (only needed when the server uses OPENLABEL_TOKENS)" value={token} wide mono onChange={(v) => {
+    setToken(v);
+    if (v) writeLocal('openlabel:token', v); else removeLocal('openlabel:token');
+  }} />;
+}

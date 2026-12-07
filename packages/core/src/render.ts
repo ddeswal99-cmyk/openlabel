@@ -1,0 +1,389 @@
+import bwipjs from 'bwip-js';
+import type {
+  BarcodeObject, ImageObject, LabelDocument, LabelObject,
+  RenderOptions, RfidObject, ShapeObject, SymbolObject, TableObject, TextObject,
+} from './types.js';
+import { SHAPE_PRESETS, getSymbol } from './shapes.js';
+import { interpolate, type InterpolateContext } from './interpolate.js';
+import { mmToPx, normalizeDpi, sheetGrid, toMm } from './units.js';
+import { resolveSymbology } from './symbologies.js';
+import { applyInvert, parseColor } from './colors.js';
+import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
+
+const esc = (s: string): string => String(s ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+const num = (n: number): string => String(Math.round(n * 1000) / 1000);
+
+interface Box { x: number; y: number; w: number; h: number }
+
+/** Render scale helpers: lengths in mm or points to output pixels. */
+interface Scale { dpi: number; mm: (v: number) => number; pt: (v: number) => number }
+
+function scale(dpi: number): Scale {
+  const d = normalizeDpi(dpi);
+  return { dpi: d, mm: (v) => (v * d) / 25.4, pt: (v) => (v * d) / 72 };
+}
+
+function box(o: LabelObject, dpi: number): Box {
+  return {
+    x: mmToPx(toMm(o.x, o.unit), dpi),
+    y: mmToPx(toMm(o.y, o.unit), dpi),
+    w: mmToPx(toMm(o.width, o.unit), dpi),
+    h: mmToPx(toMm(o.height, o.unit), dpi),
+  };
+}
+
+function rotation(o: LabelObject, b: Box): string {
+  const deg = o.rotation ?? 0;
+  if (!deg) return '';
+  return ` transform="rotate(${num(deg)} ${num(b.x + b.w / 2)} ${num(b.y + b.h / 2)})"`;
+}
+
+function transformText(s: string, mode: TextObject['transform']): string {
+  switch (mode) {
+    case 'upper': return s.toUpperCase();
+    case 'lower': return s.toLowerCase();
+    case 'title': return s.replace(/\w\S*/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+    case 'sentence': return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+    default: return s;
+  }
+}
+
+/** Approximate glyph advance for sans fonts (0.55 em average). */
+const GLYPH = 0.55;
+
+function wrapLines(text: string, maxWidthPx: number, fontSizePx: number): string[] {
+  const out: string[] = [];
+  const maxChars = Math.max(1, Math.floor(maxWidthPx / (fontSizePx * GLYPH)));
+  for (const paragraph of text.split(/\r?\n/)) {
+    if (paragraph === '') { out.push(''); continue; }
+    let line = '';
+    for (const word of paragraph.split(/\s+/)) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (candidate.length > maxChars && line) { out.push(line); line = word; }
+      else line = candidate;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+function fitsBox(lines: string[], sizePx: number, lineHeight: number, b: Box): boolean {
+  const maxLen = Math.max(1, ...lines.map((l) => l.length));
+  return maxLen * sizePx * GLYPH <= b.w + 0.5 && lines.length * sizePx * lineHeight <= b.h + 0.5;
+}
+
+function textNode(o: TextObject, b: Box, s: Scale, ctx: InterpolateContext, pageInvert: boolean): string {
+  const raw = transformText(interpolate(o.text ?? '', ctx), o.transform);
+  const align = o.align ?? 'left';
+  const anchor = align === 'center' ? 'middle' : align === 'right' ? 'end' : 'start';
+  const x = anchor === 'start' ? b.x : anchor === 'end' ? b.x + b.w : b.x + b.w / 2;
+  const fill = applyInvert(o.color, pageInvert !== !!o.invert);
+  const lineHeight = o.lineHeight ?? 1.2;
+  const split = (size: number) => (o.wrap ? wrapLines(raw, b.w, size) : raw.split(/\r?\n/));
+
+  let sizePx = s.pt(o.fontSize ?? 10);
+  let lines = split(sizePx);
+  if (o.shrinkToFit && !fitsBox(lines, sizePx, lineHeight, b)) {
+    // Binary search the largest size that fits: ~8 iterations instead of up to 200.
+    let lo = s.pt(o.minFontSize ?? 4), hi = sizePx;
+    for (let i = 0; i < 10 && hi - lo > 0.25; i++) {
+      const mid = (lo + hi) / 2;
+      if (fitsBox(split(mid), mid, lineHeight, b)) lo = mid; else hi = mid;
+    }
+    sizePx = lo;
+    lines = split(sizePx);
+  }
+
+  const lh = sizePx * lineHeight;
+  const span = (lines.length - 1) * lh;
+  const va = o.verticalAlign ?? 'middle';
+  const y0 = va === 'top' ? b.y + sizePx * 0.8
+    : va === 'bottom' ? b.y + b.h - sizePx * 0.2 - span
+      : b.y + b.h / 2 + sizePx * 0.35 - span / 2;
+  const spans = lines.map((line, i) =>
+    `<tspan x="${num(x)}" y="${num(y0 + i * lh)}">${esc(line)}</tspan>`).join('');
+  const attrs = [
+    `fill="${fill}"`, `font-family="${esc(o.fontFamily ?? 'Arial, Helvetica, sans-serif')}"`,
+    `font-size="${num(sizePx)}"`, `font-weight="${o.bold ? 700 : 400}"`,
+    o.italic ? 'font-style="italic"' : '', `text-anchor="${anchor}"`,
+    o.underline ? 'text-decoration="underline"' : '',
+    o.charSpacing ? `letter-spacing="${num(s.pt(o.charSpacing))}"` : '',
+  ].filter(Boolean).join(' ');
+  return `<text ${attrs}>${spans}</text>`;
+}
+
+// --- barcode cache -------------------------------------------------------------
+interface CachedBarcode { viewBox: string; inner: string }
+const BARCODE_CACHE = new Map<string, CachedBarcode | Error>();
+const BARCODE_CACHE_LIMIT = 512;
+
+function encodeBarcode(opts: Record<string, unknown>): CachedBarcode {
+  const key = JSON.stringify(opts);
+  const hit = BARCODE_CACHE.get(key);
+  if (hit) {
+    BARCODE_CACHE.delete(key);
+    BARCODE_CACHE.set(key, hit); // refresh LRU position
+    if (hit instanceof Error) throw hit;
+    return hit;
+  }
+  let value: CachedBarcode | Error;
+  try {
+    const svg = bwipjs.toSVG(opts as never);
+    value = {
+      viewBox: /viewBox="([^"]+)"/.exec(svg)?.[1] ?? '0 0 100 100',
+      inner: svg.replace(/^<svg[^>]*>/, '').replace(/<\/svg>\s*$/, ''),
+    };
+  } catch (e) {
+    value = e instanceof Error ? e : new Error(String(e));
+  }
+  BARCODE_CACHE.set(key, value);
+  if (BARCODE_CACHE.size > BARCODE_CACHE_LIMIT) BARCODE_CACHE.delete(BARCODE_CACHE.keys().next().value!);
+  if (value instanceof Error) throw value;
+  return value;
+}
+
+export function clearBarcodeCache(): void { BARCODE_CACHE.clear(); }
+
+function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInvert: boolean, placeholders = false): string {
+  const data = interpolate(o.data, ctx);
+  const sym = resolveSymbology(o.symbology);
+  if (!data.trim()) {
+    // No data yet: a quiet placeholder while designing, nothing at all when printing/exporting.
+    if (!placeholders) return '';
+    const fs = Math.max(8, Math.min(14, b.h / 4));
+    return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="none" stroke="#8a93a3" stroke-width="1" stroke-dasharray="4 3"/>`
+      + `<text x="${num(b.x + b.w / 2)}" y="${num(b.y + b.h / 2 + fs * 0.35)}" font-size="${num(fs)}" font-family="sans-serif" fill="#8a93a3" text-anchor="middle">${esc(sym.label)}: ${esc(o.data || 'no data')}</text>`;
+  }
+  const color = applyInvert(o.color, pageInvert !== !!o.invert);
+  let code: CachedBarcode;
+  try {
+    const opts: Record<string, unknown> = {
+      bcid: sym.bwip,
+      text: data,
+      scale: sym.family === '2d' ? 4 : 2,
+      includetext: !!o.humanReadable,
+      textsize: o.fontSize ?? 8,
+      textfont: o.fontFamily ?? 'Helvetica',
+    };
+    if (sym.family === 'linear') opts.height = 10;
+    if (o.errorCorrection && sym.family === '2d') opts.eclevel = o.errorCorrection;
+    code = encodeBarcode(opts);
+  } catch (e) {
+    const msg = esc(String(e instanceof Error ? e.message : e));
+    return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="none" stroke="#e5484d"/><text x="${num(b.x + 2)}" y="${num(b.y + 12)}" fill="#e5484d" font-size="10">${msg}</text>`;
+  }
+  const body = color !== '#000000' ? code.inner.replace(/#000000/gi, color) : code.inner;
+  const bg = o.backgroundColor && o.backgroundColor !== 'transparent'
+    ? `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="${o.backgroundColor}"/>` : '';
+  return `${bg}<svg x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" viewBox="${code.viewBox}" preserveAspectRatio="xMidYMid meet">${body}</svg>`;
+}
+
+function dash(style: ShapeObject['lineStyle'], sw: number): string {
+  const u = Math.max(sw, 1);
+  if (style === 'dash') return ` stroke-dasharray="${num(u * 4)} ${num(u * 3)}"`;
+  if (style === 'dot') return ` stroke-dasharray="${num(u)} ${num(u * 2)}"`;
+  if (style === 'dashdot') return ` stroke-dasharray="${num(u * 5)} ${num(u * 2)} ${num(u)} ${num(u * 2)}"`;
+  return '';
+}
+
+function shapeNode(o: ShapeObject, b: Box, s: Scale, pageInvert: boolean): string {
+  const invert = pageInvert !== !!o.invert;
+  const fill = o.fill === undefined || o.fill === 'none' ? 'none' : applyInvert(o.fill, invert, '#ffffff');
+  const stroke = o.stroke === 'none' ? 'none' : applyInvert(o.stroke, invert);
+  // strokeWidth and radius are millimetres, consistent with ZPL and the inspector.
+  const sw = s.mm(o.strokeWidth ?? 0.3);
+  const extra = `${dash(o.lineStyle, sw)}${o.lineCap ? ` stroke-linecap="${o.lineCap}"` : ''}${o.opacity !== undefined ? ` opacity="${o.opacity}"` : ''}`;
+  const paint = `fill="${fill}" stroke="${stroke}" stroke-width="${num(sw)}"${extra}`;
+  switch (o.shape) {
+    case 'rect':
+      return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" rx="${num(s.mm(o.radius ?? 0))}" ${paint}/>`;
+    case 'ellipse':
+      return `<ellipse cx="${num(b.x + b.w / 2)}" cy="${num(b.y + b.h / 2)}" rx="${num(b.w / 2)}" ry="${num(b.h / 2)}" ${paint}/>`;
+    case 'triangle':
+      return `<polygon points="${num(b.x + b.w / 2)},${num(b.y)} ${num(b.x + b.w)},${num(b.y + b.h)} ${num(b.x)},${num(b.y + b.h)}" ${paint}/>`;
+    case 'polygon': {
+      const pts = (o.points ?? [[0, 0], [1, 0], [1, 1], [0, 1]])
+        .map(([px, py]) => `${num(b.x + px * b.w)},${num(b.y + py * b.h)}`).join(' ');
+      return `<polygon points="${pts}" ${paint}/>`;
+    }
+    case 'line': {
+      let x1 = b.x, y1 = b.y;
+      let x2 = o.x2 !== undefined ? mmToPx(toMm(o.x2, o.unit), s.dpi) : b.x + b.w;
+      let y2 = o.y2 !== undefined ? mmToPx(toMm(o.y2, o.unit), s.dpi) : b.y + b.h;
+      // A thin box is a straight horizontal/vertical rule through its centre.
+      if (o.x2 === undefined && o.y2 === undefined) {
+        const thin = Math.max(sw * 3, s.mm(1.5));
+        if (b.h <= thin) { y1 = y2 = b.y + b.h / 2; }
+        else if (b.w <= thin) { x1 = x2 = b.x + b.w / 2; }
+      }
+      return `<line x1="${num(x1)}" y1="${num(y1)}" x2="${num(x2)}" y2="${num(y2)}" stroke="${stroke}" stroke-width="${num(sw)}"${extra}/>`;
+    }
+    default: {
+      const preset = SHAPE_PRESETS[o.shape];
+      if (!preset) return '';
+      const pts = preset.map(([px, py]) => `${num(b.x + px * b.w)},${num(b.y + py * b.h)}`).join(' ');
+      return `<polygon points="${pts}" ${paint}/>`;
+    }
+  }
+}
+
+function symbolNode(o: SymbolObject, b: Box, s: Scale, pageInvert: boolean): string {
+  const def = getSymbol(o.symbol);
+  if (!def) return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="none" stroke="#e5484d" stroke-dasharray="3 2"/>`;
+  const ink = applyInvert(o.color, pageInvert !== !!o.invert);
+  const paint = o.fill ?? def.solid
+    ? `fill="${ink}" stroke="${ink}" stroke-width="0.6"`
+    : `fill="none" stroke="${ink}" stroke-width="${num(((o.strokeWidth ?? 0.4) * 24) / Math.max(1, Math.min(b.w, b.h) / s.mm(1)))}"`;
+  return `<svg x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet"><path d="${def.d}" ${paint} stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function imageFilterDef(o: ImageObject, id: string): { def: string; ref: string } {
+  const f = o.filters;
+  if (!f) return { def: '', ref: '' };
+  const prims: string[] = [];
+  if (f.brightness !== undefined || f.contrast !== undefined) {
+    // out = c*in + b + 0.5*(1-c): contrast pivots around mid-grey, brightness offsets.
+    const c = f.contrast ?? 1;
+    const icept = ((f.brightness ?? 0) + 0.5 * (1 - c)).toFixed(4);
+    const fn = (ch: string) => `<feFunc${ch} type="linear" slope="${c}" intercept="${icept}"/>`;
+    prims.push(`<feComponentTransfer>${fn('R')}${fn('G')}${fn('B')}</feComponentTransfer>`);
+  }
+  if (f.saturation !== undefined) prims.push(`<feColorMatrix type="saturate" values="${f.saturation}"/>`);
+  if (f.hue) prims.push(`<feColorMatrix type="hueRotate" values="${f.hue}"/>`);
+  if (f.grayscale) prims.push('<feColorMatrix type="saturate" values="0"/>');
+  if (f.blur) prims.push(`<feGaussianBlur stdDeviation="${f.blur}"/>`);
+  if (!prims.length) return { def: '', ref: '' };
+  return { def: `<filter id="${id}" x="-5%" y="-5%" width="110%" height="110%">${prims.join('')}</filter>`, ref: ` filter="url(#${id})"` };
+}
+
+function imageNode(o: ImageObject, b: Box, ctx: InterpolateContext, defs: string[]): string {
+  const src = interpolate(o.src, ctx);
+  if (!src) return '';
+  const fit = o.fit ?? 'contain';
+  const f = imageFilterDef(o, `f-${o.id.replace(/[^\w-]/g, '')}`);
+  if (f.def) defs.push(f.def);
+  const par = fit === 'fill' ? 'none' : fit === 'cover' ? 'xMidYMid slice' : 'xMidYMid meet';
+  return `<image href="${esc(src)}" x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" preserveAspectRatio="${par}"${o.opacity !== undefined ? ` opacity="${o.opacity}"` : ''}${f.ref}/>`;
+}
+
+/** Black or white, whichever reads better on the given background. */
+function contrastText(bg: string): string {
+  const c = parseColor(bg, { r: 255, g: 255, b: 255 });
+  return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b > 140 ? '#000000' : '#ffffff';
+}
+
+function tableNode(o: TableObject, b: Box, s: Scale, ctx: InterpolateContext, pageInvert: boolean): string {
+  const cw = b.w / o.columns;
+  const ch = b.h / o.rows;
+  // A repeating table draws the last template row once per record.
+  const repeat = o.repeat === 'records' && ctx.records?.length ? ctx.records.slice(0, o.maxRows ?? 200) : null;
+  const templateRow = o.rows - 1;
+  const totalRows = repeat ? templateRow + repeat.length : o.rows;
+  const pad = s.mm(o.padding ?? 1);
+  const invert = pageInvert !== !!o.invert;
+  const border = applyInvert(o.border, invert);
+  const bodyColor = applyInvert(o.color, invert);
+  const headerFill = o.headerFill ? applyInvert(o.headerFill, invert) : 'none';
+  const headerColor = o.headerColor ? applyInvert(o.headerColor, invert)
+    : headerFill !== 'none' ? contrastText(headerFill) : bodyColor;
+  const fs = s.pt(o.fontSize ?? 8);
+  const bw = s.mm(o.borderWidth ?? 0.2);
+  const out: string[] = [];
+  for (let r = 0; r < totalRows; r++) {
+    const isHeader = !!o.header && r === 0;
+    const rowCtx: InterpolateContext = repeat && r >= templateRow
+      ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat[r - templateRow]! }, index: r - templateRow }
+      : ctx;
+    const source = repeat && r >= templateRow ? templateRow : r;
+    for (let c = 0; c < o.columns; c++) {
+      const x = b.x + c * cw;
+      const y = b.y + r * ch;
+      out.push(`<rect x="${num(x)}" y="${num(y)}" width="${num(cw)}" height="${num(ch)}" fill="${isHeader ? headerFill : 'none'}" stroke="${border}" stroke-width="${num(bw)}"/>`);
+      const value = interpolate(o.cells?.[source]?.[c] ?? '', rowCtx);
+      if (value) out.push(`<text x="${num(x + pad)}" y="${num(y + ch / 2 + fs * 0.35)}" font-size="${num(fs)}" font-family="${esc(o.fontFamily ?? 'Arial')}" fill="${isHeader ? headerColor : bodyColor}" font-weight="${isHeader ? 700 : 400}">${esc(value)}</text>`);
+    }
+  }
+  return out.join('');
+}
+
+function rfidNode(o: RfidObject, b: Box, ctx: InterpolateContext, pageInvert: boolean): string {
+  const data = interpolate(o.data, ctx);
+  const ink = applyInvert('#000000', pageInvert !== !!o.invert);
+  return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="none" stroke="${ink}" stroke-width="0.5" stroke-dasharray="2 2"/><text x="${num(b.x + 2)}" y="${num(b.y + b.h / 2 + 3)}" font-size="${num(Math.min(12, b.h * 0.5))}" font-family="monospace" fill="${ink}">RFID ${esc(String(o.bank ?? 'epc').toUpperCase())}: ${esc(data)}</text>`;
+}
+
+function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInvert: boolean, defs: string[], placeholders = false): string {
+  const b = box(o, s.dpi);
+  let body: string;
+  switch (o.type) {
+    case 'text': body = textNode(o, b, s, ctx, pageInvert); break;
+    case 'barcode': body = barcodeNode(o, b, ctx, pageInvert, placeholders); break;
+    case 'shape': body = shapeNode(o, b, s, pageInvert); break;
+    case 'image': body = imageNode(o, b, ctx, defs); break;
+    case 'table': body = tableNode(o, b, s, ctx, pageInvert); break;
+    case 'rfid': body = rfidNode(o, b, ctx, pageInvert); break;
+    case 'symbol': body = symbolNode(o, b, s, pageInvert); break;
+    default: body = '';
+  }
+  return `<g id="${esc(o.id)}"${rotation(o, b)}>${body}</g>`;
+}
+
+/**
+ * Markup for a single object (defs inlined), or '' when hidden for this record.
+ * Lets interactive editors re-render only the objects that changed.
+ */
+export function renderObjectMarkup(doc: LabelDocument, o: LabelObject, ctx: InterpolateContext, dpi = 96, placeholders = true): string {
+  if (!isObjectVisible(o, ctx)) return '';
+  const defs: string[] = [];
+  const g = objectNode(o, scale(dpi), ctx, !!doc.page.invert, defs, placeholders);
+  return defs.length ? `<defs>${defs.join('')}</defs>${g}` : g;
+}
+
+/** Markup of one label cell, objects only (no background). */
+export function renderLabelContent(doc: LabelDocument, options: RenderOptions = {}): { defs: string; body: string } {
+  const s = scale(options.dpi ?? 96);
+  const ctx = contextFor(doc, options);
+  const pageInvert = !!doc.page.invert;
+  const defs: string[] = [];
+  const body = effectiveObjects(doc, ctx, options.side)
+    .filter((o) => isObjectVisible(o, ctx))
+    .map((o) => objectNode(o, s, ctx, pageInvert, defs))
+    .join('\n');
+  return { defs: defs.join(''), body };
+}
+
+export function renderSVG(doc: LabelDocument, options: RenderOptions = {}): string {
+  const dpi = normalizeDpi(options.dpi, 96);
+  const g = sheetGrid(doc.page, options.single);
+  const px = (mm: number) => mmToPx(mm, dpi);
+  const cellW = px(g.cellW), cellH = px(g.cellH), cols = g.cols, rows = g.rows;
+  const gapX = px(g.gapX), gapY = px(g.gapY), mL = px(g.left), mT = px(g.top);
+  const width = px(g.width);
+  const height = px(g.height);
+  const bg = doc.page.invert
+    ? (doc.page.background && doc.page.background !== '#ffffff' ? doc.page.background : '#000000')
+    : (doc.page.background ?? '#ffffff');
+
+  const { defs, body } = renderLabelContent(doc, options);
+  let content: string;
+  if (cols * rows === 1) {
+    content = `${defs ? `<defs>${defs}</defs>` : ''}${mL || mT ? `<g transform="translate(${num(mL)} ${num(mT)})">${body}</g>` : body}`;
+  } else {
+    // Encode the label once and stamp it into every cell.
+    const uses: string[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) uses.push(`<use href="#ol-cell" x="${num(mL + c * (cellW + gapX))}" y="${num(mT + r * (cellH + gapY))}"/>`);
+    }
+    content = `<defs>${defs}<g id="ol-cell">${body}</g></defs>${uses.join('')}`;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${num(width)}" height="${num(height)}" viewBox="0 0 ${num(width)} ${num(height)}"><rect width="100%" height="100%" fill="${bg}"/>${content}</svg>`;
+}
+
+/** Physical size (mm) of the whole sheet including columns, rows and gaps. */
+export function sheetSizeMM(doc: LabelDocument, single = false): { width: number; height: number } {
+  const g = sheetGrid(doc.page, single);
+  return { width: g.width, height: g.height };
+}

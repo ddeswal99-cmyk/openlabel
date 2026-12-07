@@ -1,0 +1,110 @@
+/**
+ * Database monitoring: poll a document's data source and hand every NEW record (by key
+ * field) to a callback. Seen keys persist on disk so a restart does not reprint old rows.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export interface MonitorConfig {
+  id: string;
+  documentId: string;
+  /** Record field that uniquely identifies a row. */
+  keyField: string;
+  intervalSec: number;
+  /** Print rows that already exist when the monitor first starts (default: only new ones). */
+  printExisting?: boolean;
+  /** Where to print; passed through to the print routine. */
+  target?: { transport: 'tcp' | 'cups' | 'windows' | 'file'; host?: string; port?: number; name?: string; path?: string };
+  format?: 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
+}
+
+export interface MonitorState { config: MonitorConfig; lastRun?: string; lastError?: string; printed: number; seen: number }
+
+type Fetch = (config: MonitorConfig) => Promise<Record<string, unknown>[]>;
+type Handle = (config: MonitorConfig, rows: Record<string, unknown>[]) => Promise<void>;
+
+export class Monitors {
+  private timers = new Map<string, ReturnType<typeof setInterval>>();
+  private state = new Map<string, MonitorState>();
+  private seen = new Map<string, Set<string>>();
+  private busy = new Set<string>();
+
+  constructor(private file: string, private fetchRows: Fetch, private handle: Handle) {
+    if (existsSync(file)) {
+      try {
+        const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, string[]>;
+        for (const [id, keys] of Object.entries(saved)) this.seen.set(id, new Set(keys));
+      } catch { /* start fresh */ }
+    }
+  }
+
+  private persist(): void {
+    mkdirSync(dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.tmp`;
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.seen].map(([k, v]) => [k, [...v].slice(-20_000)]))));
+    renameSync(tmp, this.file);
+  }
+
+  /** One poll. Exposed so tests (and a "check now" button) need no timers. */
+  async poll(id: string): Promise<number> {
+    const st = this.state.get(id);
+    if (!st || this.busy.has(id)) return 0;
+    this.busy.add(id);
+    const { config } = st;
+    try {
+      const rows = await this.fetchRows(config);
+      const known = this.seen.get(id);
+      const fresh: Record<string, unknown>[] = [];
+      const freshKeys = new Set<string>();
+      const keys = new Set(known ?? []);
+      for (const r of rows) {
+        const key = String(r[config.keyField] ?? '');
+        if (!key || keys.has(key) || freshKeys.has(key)) continue;
+        freshKeys.add(key);
+        fresh.push(r);
+      }
+      // First run establishes a baseline unless printExisting is set.
+      const toPrint = known === undefined && !config.printExisting ? [] : fresh;
+      // Rows count as seen only once they printed: a failed print is retried on the next poll.
+      if (toPrint.length) await this.handle(config, toPrint);
+      for (const k of freshKeys) keys.add(k);
+      this.seen.set(id, keys);
+      this.persist();
+      st.printed += toPrint.length;
+      st.seen = keys.size;
+      st.lastError = undefined;
+      return toPrint.length;
+    } catch (e) {
+      st.lastError = e instanceof Error ? e.message : String(e);
+      return 0;
+    } finally {
+      st.lastRun = new Date().toISOString();
+      this.busy.delete(id);
+    }
+  }
+
+  async start(config: MonitorConfig): Promise<MonitorState> {
+    this.stop(config.id);
+    const st: MonitorState = { config, printed: 0, seen: this.seen.get(config.id)?.size ?? 0 };
+    this.state.set(config.id, st);
+    // Run the first poll now so the returned state reports what actually happened.
+    const printed = await this.poll(config.id);
+    st.printed = printed;
+    // A non-numeric interval must not become a 1 ms polling loop (setInterval treats NaN as 1).
+    const seconds = Number(config.intervalSec);
+    const everyMs = (Number.isFinite(seconds) ? Math.max(1, seconds) : 30) * 1000;
+    this.timers.set(config.id, setInterval(() => void this.poll(config.id), everyMs));
+    return st;
+  }
+
+  stop(id: string): boolean {
+    const t = this.timers.get(id);
+    if (t) clearInterval(t);
+    this.timers.delete(id);
+    return this.state.delete(id);
+  }
+
+  list(): MonitorState[] { return [...this.state.values()]; }
+
+  stopAll(): void { for (const id of [...this.timers.keys()]) this.stop(id); }
+}

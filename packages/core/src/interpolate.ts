@@ -1,0 +1,229 @@
+/** Tiny, safe template evaluator for label fields. No eval(), no code execution. */
+
+export interface InterpolateContext {
+  record?: Record<string, unknown>;
+  /** Whole batch, for repeating tables. */
+  records?: Record<string, unknown>[];
+  defaults?: Record<string, unknown>;
+  variables?: Record<string, string>;
+  phrases?: Record<string, Record<string, string>>;
+  locale?: string;
+  index?: number;
+  count?: number;
+  now?: Date;
+  /** Persistent sequence counters, keyed by name. */
+  counters?: Record<string, number>;
+}
+
+const TOKEN = /\{([^{}]+)\}/g;
+
+/** User-authored token arguments are untrusted: bound them so a typo cannot throw or allocate a huge string. */
+const MAX_PAD = 1024;
+const clampInt = (value: unknown, min: number, max: number, fallback: number): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
+};
+
+function toStringValue(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+function parseArgs(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) {
+      if (part.trim()) out._ = part.trim();
+    } else {
+      out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+    }
+  }
+  return out;
+}
+
+function pad(value: string, len: number, char = '0', dir = 'left'): string {
+  const width = clampInt(len, 0, MAX_PAD, 0);
+  if (value.length >= width) return value;
+  const fill = String(char || '0').slice(0, 1).repeat(width - value.length);
+  return dir === 'right' ? value + fill : fill + value;
+}
+
+const DATE_TOKENS = ['YYYY', 'yyyy', 'MMMM', 'dddd', 'SSS', 'MMM', 'ddd', 'yy', 'dd', 'YY', 'MM', 'DD', 'HH', 'hh', 'mm', 'ss', 'M', 'D', 'd', 'A'];
+
+export function formatDate(date: Date, format: string): string {
+  const p2 = (n: number) => String(n).padStart(2, '0');
+  const p3 = (n: number) => String(n).padStart(3, '0');
+  const map: Record<string, string> = {
+    YYYY: String(date.getFullYear()),
+    yyyy: String(date.getFullYear()),
+    yy: p2(date.getFullYear() % 100),
+    dd: p2(date.getDate()),
+    d: String(date.getDate()),
+    YY: p2(date.getFullYear() % 100),
+    MMMM: date.toLocaleString('en', { month: 'long' }),
+    MMM: date.toLocaleString('en', { month: 'short' }),
+    MM: p2(date.getMonth() + 1),
+    M: String(date.getMonth() + 1),
+    DD: p2(date.getDate()),
+    D: String(date.getDate()),
+    dddd: date.toLocaleString('en', { weekday: 'long' }),
+    ddd: date.toLocaleString('en', { weekday: 'short' }),
+    HH: p2(date.getHours()),
+    hh: p2(date.getHours() % 12 || 12),
+    mm: p2(date.getMinutes()),
+    ss: p2(date.getSeconds()),
+    SSS: p3(date.getMilliseconds()),
+    A: date.getHours() < 12 ? 'AM' : 'PM',
+  };
+  // `[literal]` escapes text. A run of letters is only treated as tokens when it can be
+  // fully decomposed into them, so ordinary words ("Date", "March") are left untouched.
+  return format.replace(/\[([^\]]*)\]|[A-Za-z]+/g, (run, lit: string | undefined) => {
+    if (lit !== undefined) return lit;
+    const parts: string[] = [];
+    for (let i = 0; i < run.length;) {
+      const token = DATE_TOKENS.find((t) => run.startsWith(t, i));
+      if (!token) return run; // not fully decomposable: literal text
+      parts.push(map[token]!);
+      i += token.length;
+    }
+    return parts.join('');
+  });
+}
+
+function toBase(n: number, base: number): string {
+  const b = clampInt(base, 2, 36, 10);
+  if (b === 10) return String(n);
+  return n.toString(b).toUpperCase();
+}
+
+function titleCase(s: string): string {
+  return s.replace(/\w\S*/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+}
+
+function evalToken(token: string, ctx: InterpolateContext): string {
+  const t = token.trim();
+
+  // --- functions -------------------------------------------------------------
+  if (t.startsWith('$date[') && t.endsWith(']')) {
+    const a = parseArgs(t.slice(6, -1));
+    const d = new Date((ctx.now ?? new Date()).getTime());
+    const offset = Number(a.offset ?? 0);
+    if (offset) d.setDate(d.getDate() + offset);
+    const months = Number(a.months ?? 0);
+    if (months) d.setMonth(d.getMonth() + months);
+    return formatDate(d, a.format ?? 'YYYY-MM-DD');
+  }
+  if (t.startsWith('$time[') && t.endsWith(']')) {
+    const a = parseArgs(t.slice(6, -1));
+    return formatDate(ctx.now ?? new Date(), a.format ?? 'HH:mm:ss');
+  }
+  if (t.startsWith('$serial[') && t.endsWith(']')) {
+    const a = parseArgs(t.slice(8, -1));
+    const index = ctx.index ?? 0;
+    const start = a.key !== undefined && ctx.counters?.[a.key] !== undefined
+      ? ctx.counters[a.key]! : Number(a.start ?? 1);
+    const step = Number(a.step ?? 1);
+    const base = Number(a.base ?? 10);
+    const n = start + index * step;
+    let value = pad(toBase(n, base), Number(a.pad ?? 0), a.padchar ?? '0');
+    value = `${a.prefix ?? ''}${value}${a.suffix ?? ''}`;
+    return value;
+  }
+  if (t.startsWith('$seq[') && t.endsWith(']')) {
+    const a = t.slice(5, -1);
+    return evalToken(`$serial[${a}]`, ctx);
+  }
+  if (t.startsWith('$var:') || t.startsWith('$var[')) {
+    const name = t.startsWith('$var:') ? t.slice(5) : parseArgs(t.slice(5, -1))._;
+    return name ? (ctx.variables?.[name] ?? '') : '';
+  }
+  if (t.startsWith('$t:') || t.startsWith('$t[')) {
+    const key = t.startsWith('$t:') ? t.slice(3) : parseArgs(t.slice(3, -1))._;
+    if (!key) return '';
+    const entry = ctx.phrases?.[key];
+    if (!entry) return key;
+    const loc = ctx.locale ?? 'en';
+    const text = entry[loc] ?? entry[loc.split(/[-_]/)[0]!] ?? entry.en ?? entry[Object.keys(entry)[0]!] ?? key;
+    // Phrases may contain field tokens but not other phrase lookups (prevents recursion).
+    return interpolate(text, { ...ctx, phrases: undefined });
+  }
+  if (t === '$index') return String(ctx.index ?? 0);
+  if (t === '$record') return String((ctx.index ?? 0) + 1);
+  if (t === '$count') return String(ctx.count ?? 1);
+  if (t === '$guid' || t === '$uuid') return newIdValue();
+  if (t === '$now') return formatDate(ctx.now ?? new Date(), 'YYYY-MM-DD HH:mm:ss');
+
+  // --- fields & modifiers ----------------------------------------------------
+  const parts = t.split('|').map((p) => p.trim());
+  const name = parts[0]!;
+  const source = ctx.record && name in ctx.record
+    ? ctx.record[name]
+    : ctx.defaults?.[name] ?? ctx.variables?.[name];
+  let value = toStringValue(source);
+
+  for (const mod of parts.slice(1)) {
+    const ci = mod.indexOf(':');
+    const fn = ci < 0 ? mod : mod.slice(0, ci);
+    const arg = ci < 0 ? '' : mod.slice(ci + 1);
+    switch (fn) {
+      case 'upper': value = value.toUpperCase(); break;
+      case 'lower': value = value.toLowerCase(); break;
+      case 'trim': value = value.trim(); break;
+      case 'reverse': value = [...value].reverse().join(''); break;
+      case 'title': value = titleCase(value); break;
+      case 'pad': {
+        const [len, ch, dir] = arg.split(',');
+        value = pad(value, Number(len), ch ?? '0', dir === 'right' ? 'right' : 'left');
+        break;
+      }
+      case 'slice': {
+        const [a, b] = arg.split(',').map(Number);
+        value = value.slice(a, b);
+        break;
+      }
+      case 'left': value = value.slice(0, Number(arg)); break;
+      case 'right': { const n = Number(arg); value = n > 0 ? value.slice(-n) : ''; break; }
+      case 'mid': {
+        const [a, l] = arg.split(',').map(Number);
+        value = value.slice(a, a + (l ?? value.length));
+        break;
+      }
+      case 'default': if (!value) value = arg; break;
+      case 'replace': {
+        const [from, to] = arg.split(',');
+        value = value.split(from ?? '').join(to ?? '');
+        break;
+      }
+      case 'format': {
+        const n = Number(value);
+        if (!Number.isNaN(n)) value = n.toFixed(clampInt(arg || 2, 0, 100, 2));
+        break;
+      }
+      case 'json': value = JSON.stringify(source); break;
+      default: break;
+    }
+  }
+  return value;
+}
+
+function newIdValue(): string {
+  const g = globalThis as { crypto?: { randomUUID?: () => string } };
+  return g.crypto?.randomUUID?.() ?? `id-${Math.random().toString(36).slice(2)}`;
+}
+
+export function interpolate(template: string, ctx: InterpolateContext = {}): string {
+  return template.replace(TOKEN, (_m, token: string) => evalToken(token, ctx));
+}
+
+export function interpolateDeep<T>(value: T, ctx: InterpolateContext = {}): T {
+  if (typeof value === 'string') return interpolate(value, ctx) as T;
+  if (Array.isArray(value)) return value.map((v) => interpolateDeep(v, ctx)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = interpolateDeep(v, ctx);
+    return out as T;
+  }
+  return value;
+}

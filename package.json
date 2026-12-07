@@ -1,0 +1,42 @@
+{
+  "name": "openlabel",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Open-source, cross-platform label and barcode design/printing suite",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @openlabel/core -w @openlabel/btw -w @openlabel/server -w @openlabel/cli",
+    "test": "vitest run",
+    "dev:web": "npm run dev -w @openlabel/web",
+    "dev:server": "npm run dev -w @openlabel/server",
+    "typecheck": "tsc -b --pretty false",
+    "build:web": "npm run build -w @openlabel/web",
+    "build:binary": "npm run build && npm run build:web && bun build packages/cli/dist/index.js --compile --minify --outfile release/openlabel && rm -rf release/web && cp -r packages/web/dist release/web",
+    "start": "node packages/cli/dist/index.js serve",
+    "desktop": "node packages/cli/dist/index.js desktop"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pngjs": "^6.0.5",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.4.3",
+    "@fastify/static": "^11.0.0",
+    "@xmldom/xmldom": "^0.9.12",
+    "commander": "^15.1.0",
+    "exceljs": "^4.4.0",
+    "fastify": "^5.12.8",
+    "fflate": "^0.8.3",
+    "pdf-lib": "^1.17.1",
+    "pngjs": "^7.0.0"
+  }
+}

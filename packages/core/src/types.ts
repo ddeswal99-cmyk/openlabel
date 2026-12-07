@@ -1,0 +1,335 @@
+import { newId } from './id.js';
+
+/** OpenLabel document model v1 — deliberately simple, versioned and human readable. */
+
+export type RenderFormat = 'svg' | 'png' | 'pdf' | 'jpg' | 'bmp' | 'tiff' | 'pbm' | 'zpl' | 'epl' | 'tspl';
+
+export type Unit = 'mm' | 'in' | 'pt' | 'px';
+export type Align = 'left' | 'center' | 'right' | 'justify';
+export type VAlign = 'top' | 'middle' | 'bottom';
+export type TextTransform = 'none' | 'upper' | 'lower' | 'title' | 'sentence';
+export type LineStyle = 'solid' | 'dash' | 'dot' | 'dashdot';
+export type Side = 'front' | 'back';
+
+export interface PageDef {
+  width: number;
+  height: number;
+  unit: Unit;
+  margin: { top: number; right: number; bottom: number; left: number };
+  gap: { horizontal: number; vertical: number };
+  columns: number;
+  rows: number;
+  orientation?: 'portrait' | 'landscape';
+  background?: string;
+  /** 1 = single sided, 2 = front/back templates. */
+  sides?: 1 | 2;
+  /** White-on-black printing: invert the whole label. */
+  invert?: boolean;
+  rotation?: 0 | 90 | 180 | 270;
+}
+
+export interface BaseObject {
+  id: string;
+  name?: string;
+  type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  unit: Unit;
+  rotation?: number;
+  visible?: boolean | string;
+  locked?: boolean;
+  layer?: string;
+  /** Which side of a two-sided template this object belongs to. */
+  side?: Side;
+  /** Hide the object (and shift nothing) when its data resolves empty. */
+  hideIfEmpty?: boolean;
+  /** White-on-black: invert this object's colors. */
+  invert?: boolean;
+  /** Free-form conditional data; usable by `when` expressions. */
+  conditions?: Record<string, unknown>;
+  /** Property overrides applied when a condition holds (first to last, later wins). */
+  rules?: ObjectRule[];
+}
+
+/** "Scriptable object modification": set properties when a condition is true. */
+export interface ObjectRule {
+  when: string;
+  set: Record<string, unknown>;
+}
+
+export interface TextObject extends BaseObject {
+  type: 'text';
+  text: string;
+  fontFamily?: string;
+  fontSize?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  color?: string;
+  align?: Align;
+  verticalAlign?: VAlign;
+  lineHeight?: number;
+  charSpacing?: number;
+  transform?: TextTransform;
+  /** Word-wrap inside the object box. */
+  wrap?: boolean;
+  /** Shrink the font until the text fits the object box. */
+  shrinkToFit?: boolean;
+  minFontSize?: number;
+}
+
+export interface BarcodeObject extends BaseObject {
+  type: 'barcode';
+  symbology: string;
+  data: string;
+  humanReadable?: boolean;
+  fontFamily?: string;
+  fontSize?: number;
+  color?: string;
+  backgroundColor?: string;
+  moduleWidth?: number;
+  heightRatio?: number;
+  errorCorrection?: string;
+  quietZone?: number;
+}
+
+export type ShapeKind =
+  | 'rect' | 'ellipse' | 'line' | 'triangle' | 'polygon' | 'diamond' | 'pentagon' | 'hexagon'
+  | 'octagon' | 'star' | 'arrow' | 'chevron' | 'cross' | 'parallelogram' | 'trapezoid' | 'heart';
+
+export interface SymbolObject extends BaseObject {
+  type: 'symbol';
+  /** Id from SYMBOL_LIBRARY, e.g. `warning`, `fragile`, `recycle`. */
+  symbol: string;
+  color?: string;
+  strokeWidth?: number;
+  fill?: boolean;
+}
+
+export interface ShapeObject extends BaseObject {
+  type: 'shape';
+  shape: ShapeKind;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+  radius?: number;
+  x2?: number;
+  y2?: number;
+  lineStyle?: LineStyle;
+  lineCap?: 'butt' | 'round' | 'square';
+  opacity?: number;
+  /** Points (mm, relative to the object box) for `polygon`. */
+  points?: [number, number][];
+}
+
+export interface ImageFilters {
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  hue?: number;
+  grayscale?: boolean;
+  blur?: number;
+}
+
+export interface ImageObject extends BaseObject {
+  type: 'image';
+  src: string;
+  fit?: 'contain' | 'cover' | 'fill';
+  opacity?: number;
+  filters?: ImageFilters;
+}
+
+export interface TableObject extends BaseObject {
+  type: 'table';
+  columns: number;
+  rows: number;
+  cells: string[][];
+  fontFamily?: string;
+  fontSize?: number;
+  border?: string;
+  borderWidth?: number;
+  /** Body text colour. */
+  color?: string;
+  header?: boolean;
+  /** `records`: the last template row repeats once per data record (database-sourced table). */
+  repeat?: 'records';
+  /** Cap on repeated rows (default 200). */
+  maxRows?: number;
+  headerFill?: string;
+  headerColor?: string;
+  padding?: number;
+}
+
+export interface RfidObject extends BaseObject {
+  type: 'rfid';
+  /** Hex EPC/bank data; may contain {field} bindings. */
+  data: string;
+  bank?: 'epc' | 'tid' | 'user';
+  tagType?: string;
+  /** Number of data bits per word for ZPL ^RF. */
+  bits?: 16 | 32 | 64;
+}
+
+export type LabelObject =
+  | TextObject
+  | BarcodeObject
+  | ShapeObject
+  | ImageObject
+  | TableObject
+  | RfidObject
+  | SymbolObject;
+
+export interface DataSource {
+  kind: 'inline' | 'csv' | 'json' | 'xml' | 'xlsx' | 'sqlite' | 'sql' | 'rest';
+  name?: string;
+  path?: string;
+  url?: string;
+  delimiter?: string;
+  sheet?: string;
+  /** Named server-side connection (OPENLABEL_DB_<NAME>) for kind `sql`. */
+  connection?: string;
+  query?: string;
+  fields?: string[];
+  records?: Record<string, unknown>[];
+  filter?: string;
+  headers?: Record<string, string>;
+  method?: 'GET' | 'POST';
+  body?: unknown;
+}
+
+export interface FormField {
+  name: string;
+  label?: string;
+  type: 'text' | 'number' | 'date' | 'select' | 'checkbox' | 'barcode' | 'image' | 'scale';
+  required?: boolean;
+  default?: string;
+  options?: string[];
+  pattern?: string;
+  min?: number;
+  max?: number;
+  help?: string;
+}
+
+export interface FormDef {
+  title?: string;
+  fields: FormField[];
+}
+
+export interface TemplateDef {
+  id: string;
+  name: string;
+  /** Expression over the record; the first template whose `when` is truthy wins. */
+  when?: string;
+  objects: LabelObject[];
+}
+
+export type AutomationEvent = 'beforePrint' | 'afterPrint' | 'onError';
+
+export type AutomationAction =
+  | { type: 'set'; field: string; value: string }
+  | { type: 'require'; condition: string; message: string }
+  | { type: 'log'; message: string }
+  | { type: 'webhook'; url: string; method?: 'POST' | 'PUT'; body?: string }
+  | { type: 'email'; to: string; subject: string; body: string }
+  | { type: 'sql'; connection: string; statement: string; params?: string[] };
+
+export interface Automation {
+  on: AutomationEvent;
+  when?: string;
+  actions: AutomationAction[];
+}
+
+export interface DocumentSecurity {
+  /** `scrypt$salt$hash` produced by hashPassword(); printing then needs the password. */
+  printPassword?: string;
+}
+
+export interface Revision {
+  at: string;
+  by?: string;
+  note?: string;
+}
+
+export interface LabelDocument {
+  schema: 'openlabel/1';
+  id: string;
+  name: string;
+  page: PageDef;
+  objects: LabelObject[];
+  /** Extra objects selected by data (Intelligent Templates). */
+  templates?: TemplateDef[];
+  data?: DataSource;
+  defaults?: Record<string, unknown>;
+  variables?: Record<string, string>;
+  /** Multi-lingual phrase library: { phraseKey: { en: "…", de: "…" } }. */
+  phrases?: Record<string, Record<string, string>>;
+  locale?: string;
+  form?: FormDef;
+  automations?: Automation[];
+  security?: DocumentSecurity;
+  metadata?: {
+    source?: string;
+    importedFrom?: string;
+    fidelity?: 'native' | 'approximate';
+    originalVersion?: string;
+    notes?: string[];
+    revisions?: Revision[];
+    author?: string;
+  };
+}
+
+export interface RenderOptions {
+  record?: Record<string, unknown>;
+  /** All records of the batch, for tables that repeat rows per record. */
+  records?: Record<string, unknown>[];
+  /** Pre-rasterised 1-bit bitmaps (by object id) for objects printer languages cannot draw. */
+  bitmaps?: Record<string, Bitmap1>;
+  index?: number;
+  /** Total number of records in the batch (for {$count}). */
+  count?: number;
+  /** Identical copies; embedded in printer-language jobs (^PQ, P, PRINT). */
+  copies?: number;
+  dpi?: number;
+  /** Print only the first sheet cell instead of tiling the page grid. */
+  single?: boolean;
+  /** Which side to render for two-sided templates. */
+  side?: Side;
+  format?: RenderFormat;
+  /** Counter state for persistent serialization. */
+  counters?: Record<string, number>;
+  locale?: string;
+  /** Clock for {$date}/{$time}/{$now}; a reprint passes the original job's time. */
+  now?: Date;
+}
+
+/** 1-bit bitmap, row-major, MSB first, each row padded to whole bytes. */
+export interface Bitmap1 { width: number; height: number; bytes: Uint8Array }
+
+export function defaultPage(): PageDef {
+  return {
+    width: 100,
+    height: 50,
+    unit: 'mm',
+    margin: { top: 0, right: 0, bottom: 0, left: 0 },
+    gap: { horizontal: 0, vertical: 0 },
+    columns: 1,
+    rows: 1,
+    orientation: 'portrait',
+    background: '#ffffff',
+    sides: 1,
+    rotation: 0,
+  };
+}
+
+export function emptyDocument(name = 'Untitled label'): LabelDocument {
+  return {
+    schema: 'openlabel/1',
+    id: newId(),
+    name,
+    page: defaultPage(),
+    objects: [],
+    metadata: { fidelity: 'native' },
+  };
+}

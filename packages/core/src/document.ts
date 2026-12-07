@@ -1,0 +1,250 @@
+import type { LabelDocument, LabelObject, RenderOptions, Side, Unit } from './types.js';
+import { emptyDocument } from './types.js';
+import { interpolateDeep } from './interpolate.js';
+import { sheetGrid, toMm } from './units.js';
+import { newId } from './id.js';
+
+/** Largest printable label we accept. */
+export const MAX_DIMENSION_MM = 2000;
+import { mergeTemplateObjects, selectTemplate } from './templates.js';
+import { defaultValues, valuesToRecord, type FormValues } from './forms.js';
+
+export class DocumentError extends Error {
+  constructor(public readonly errors: string[]) {
+    super(`Invalid document: ${errors.join('; ')}`);
+  }
+}
+
+/** Parse and validate; throws DocumentError listing every problem. */
+export function parseDocument(text: string): LabelDocument {
+  let doc: LabelDocument;
+  try { doc = JSON.parse(text.replace(/^\uFEFF/, '')) as LabelDocument; }
+  catch (e) { throw new DocumentError([`Not valid JSON: ${e instanceof Error ? e.message : String(e)}`]); }
+  return assertDocument(doc);
+}
+
+export function assertDocument(doc: unknown): LabelDocument {
+  const errors = validateDocument(doc as LabelDocument);
+  if (errors.length) throw new DocumentError(errors);
+  return doc as LabelDocument;
+}
+
+/** Most cells per axis of a multi-up sheet, and rows/columns of a table. */
+export const MAX_GRID = 200;
+
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const gridCount = (v: unknown) => v === undefined || (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= MAX_GRID);
+
+function checkObjects(list: unknown[], errors: string[], where: string): void {
+  const ids = new Set<string>();
+  const push = (m: string) => errors.push(where + m);
+
+  /** The type rules shared by an object and by the object a rule produces (its `set` merged in). */
+  const fields = (o: Record<string, unknown>, id: string, depth = 0): void => {
+    if (!finite(o.width) || !finite(o.height) || !(o.width >= 0) || !(o.height >= 0)) push(`Object ${id} has invalid size`);
+    else {
+      // An unbounded object would rasterise (or build a printer bitmap) into gigabytes.
+      const mmW = toMm(o.width, (o.unit ?? 'mm') as Unit), mmH = toMm(o.height, (o.unit ?? 'mm') as Unit);
+      if (Math.max(mmW, mmH) > MAX_DIMENSION_MM) push(`Object ${id} is larger than the ${MAX_DIMENSION_MM} mm limit`);
+    }
+    if ((o.x !== undefined && !finite(o.x)) || (o.y !== undefined && !finite(o.y))) push(`Object ${id} has an invalid position`);
+    if (o.type === 'text' && typeof o.text !== 'string') push(`Object ${id}: text must be a string`);
+    if (o.type === 'text' && o.fontFamily !== undefined && typeof o.fontFamily !== 'string') push(`Object ${id}: fontFamily must be a string`);
+    if ((o.type === 'barcode' || o.type === 'rfid') && typeof o.data !== 'string') push(`Object ${id}: data must be a string`);
+    if (o.type === 'barcode' && typeof o.symbology !== 'string') push(`Object ${id}: symbology must be a string`);
+    if (o.type === 'image' && typeof o.src !== 'string') push(`Object ${id}: image src must be a string`);
+    if (o.type === 'rfid' && o.bank !== undefined && typeof o.bank !== 'string') push(`Object ${id}: bank must be a string`);
+    if (o.type === 'shape' && o.shape === 'polygon' && o.points !== undefined) {
+      // Destructuring a non-pair while drawing crashes the renderer, so a polygon must be pairs.
+      if (!Array.isArray(o.points) || !o.points.every((p) => Array.isArray(p) && p.length >= 2 && finite(p[0]) && finite(p[1]))) {
+        push(`Object ${id}: points must be a list of [x, y] pairs`);
+      }
+    }
+    if (o.type === 'table') {
+      if (!gridCount(o.columns) || !gridCount(o.rows) || o.columns === undefined || o.rows === undefined) push(`Object ${id}: table columns and rows must be whole numbers from 1 to ${MAX_GRID}`);
+      if (o.cells !== undefined && !(Array.isArray(o.cells) && o.cells.every((r) => Array.isArray(r) && r.every((c) => typeof c === 'string')))) {
+        push(`Object ${id}: cells must be an array of rows of strings`);
+      }
+    }
+    if (o.rules !== undefined) {
+      if (!Array.isArray(o.rules) || !o.rules.every(isObj)) push(`Object ${id}: rules must be an array of objects`);
+      else if (depth < 2) {
+        for (const [i, rule] of o.rules.entries()) {
+          if (rule.when !== undefined && typeof rule.when !== 'string') push(`Object ${id}: rules[${i}].when must be a string`);
+          if (rule.set !== undefined && !isObj(rule.set)) push(`Object ${id}: rules[${i}].set must be an object`);
+          // A rule may change any property; the merged result must still be renderable.
+          else if (isObj(rule.set)) fields({ ...o, ...rule.set, rules: undefined }, id, depth + 1);
+        }
+      }
+    }
+  };
+
+  for (const o of list) {
+    if (!isObj(o)) { push('Object must be an object'); continue; }
+    const id = typeof o.id === 'string' ? o.id : String(o.id ?? '');
+    // The id becomes an XML attribute, so it must be a non-empty string (not5, [] or {}).
+    if (typeof o.id !== 'string' || !o.id) push('Object id must be a non-empty string');
+    if (ids.has(id)) push(`Duplicate object id: ${id}`);
+    ids.add(id);
+    fields(o, id);
+  }
+}
+
+export function validateDocument(doc: LabelDocument): string[] {
+  const errors: string[] = [];
+  if (!isObj(doc)) return ['Document must be an object'];
+  if (doc.schema !== 'openlabel/1') errors.push(`Unsupported schema: ${String(doc.schema)}`);
+  if (typeof doc.id !== 'string' || !doc.id) errors.push('id must be a non-empty string');
+  if (typeof doc.name !== 'string') errors.push('name must be a string');
+  const page = doc.page as unknown;
+  if (!isObj(page) || !finite(page.width) || !finite(page.height) || !(page.width > 0) || !(page.height > 0)) errors.push('Invalid page size');
+  else {
+    if (!gridCount(page.columns) || !gridCount(page.rows)) errors.push(`page.columns and page.rows must be whole numbers from 1 to ${MAX_GRID}`);
+    for (const [key, fields] of [['margin', ['top', 'right', 'bottom', 'left']], ['gap', ['horizontal', 'vertical']]] as const) {
+      const v = page[key];
+      if (v === undefined) continue;
+      if (!isObj(v) || !fields.every((f) => v[f] === undefined || (finite(v[f]) && (v[f] as number) >= 0))) errors.push(`page.${key} must hold non-negative numbers`);
+    }
+    if (!errors.length) {
+      // Sanity limit: an unbounded page or sheet would rasterise to gigabytes.
+      const sheet = sheetGrid(doc.page);
+      if (Math.max(sheet.cellW, sheet.cellH) > MAX_DIMENSION_MM) errors.push(`Page is larger than the ${MAX_DIMENSION_MM} mm limit`);
+      else if (Math.max(sheet.width, sheet.height) > MAX_DIMENSION_MM) errors.push(`Sheet (all columns, rows, gaps and margins) is larger than the ${MAX_DIMENSION_MM} mm limit`);
+    }
+  }
+  if (!Array.isArray(doc.objects)) return [...errors, 'objects must be an array'];
+  checkObjects(doc.objects, errors, '');
+  if (doc.templates !== undefined && !(Array.isArray(doc.templates) && doc.templates.every((t) => isObj(t) && Array.isArray(t.objects)))) {
+    errors.push('templates must be an array of objects, each with an objects array');
+  } else (doc.templates ?? []).forEach((t, i) => {
+    if (t.when !== undefined && typeof t.when !== 'string') errors.push(`templates[${i}].when must be a string`);
+    checkObjects(t.objects, errors, `templates[${i}]: `);
+  });
+  if (doc.form !== undefined) {
+    if (!isObj(doc.form) || !Array.isArray(doc.form.fields)) errors.push('form.fields must be an array');
+    else {
+      doc.form.fields.forEach((f, i) => {
+        if (!isObj(f)) { errors.push(`form.fields[${i}] must be an object`); return; }
+        // Names may be empty while being edited; only the shapes that would crash rendering are rejected.
+        if (typeof f.name !== 'string') errors.push(`form.fields[${i}].name must be a string`);
+        if (typeof f.type !== 'string') errors.push(`form.fields[${i}].type must be a string`);
+        if (f.options !== undefined && !(Array.isArray(f.options) && f.options.every((o) => typeof o === 'string'))) errors.push(`form.fields[${i}].options must be a list of strings`);
+        for (const key of ['label', 'default', 'pattern', 'help'] as const) {
+          if (f[key] !== undefined && typeof f[key] !== 'string') errors.push(`form.fields[${i}].${key} must be a string`);
+        }
+      });
+    }
+  }
+  if (doc.defaults !== undefined && !isObj(doc.defaults)) errors.push('defaults must be an object');
+  if (doc.variables !== undefined && !isObj(doc.variables)) errors.push('variables must be an object');
+  if (doc.phrases !== undefined && (!isObj(doc.phrases) || Object.values(doc.phrases).some((p) => !isObj(p) || Object.values(p).some((t) => typeof t !== 'string')))) {
+    errors.push('phrases must map keys to { locale: text } objects with string text');
+  }
+  if (doc.security !== undefined) {
+    if (!isObj(doc.security)) errors.push('security must be an object');
+    else if (doc.security.printPassword !== undefined && typeof doc.security.printPassword !== 'string') errors.push('security.printPassword must be a string');
+  }
+  if (doc.automations !== undefined) {
+    if (!Array.isArray(doc.automations) || !doc.automations.every(isObj)) errors.push('automations must be an array of objects');
+    else doc.automations.forEach((a, i) => {
+      if (typeof a.on !== 'string') errors.push(`automations[${i}].on must be a string`);
+      if (a.when !== undefined && typeof a.when !== 'string') errors.push(`automations[${i}].when must be a string`);
+      if (!Array.isArray(a.actions) || !a.actions.every(isObj)) errors.push(`automations[${i}].actions must be an array of objects`);
+      else a.actions.forEach((act, j) => {
+        const at = `automations[${i}].actions[${j}]`;
+        if (typeof act.type !== 'string') { errors.push(`${at}.type must be a string`); return; }
+        const fields = act as unknown as Record<string, unknown>;
+        for (const key of ['field', 'value', 'condition', 'message', 'url', 'method', 'body', 'to', 'subject', 'connection', 'statement']) {
+          if (fields[key] !== undefined && typeof fields[key] !== 'string') errors.push(`${at}.${key} must be a string`);
+        }
+        if (fields.params !== undefined && !(Array.isArray(fields.params) && fields.params.every((p) => typeof p === 'string'))) errors.push(`${at}.params must be a list of strings`);
+      });
+    });
+  }
+  if (doc.data !== undefined && !isObj(doc.data)) errors.push('data must be an object');
+  return errors;
+}
+
+export function cloneDocument(doc: LabelDocument): LabelDocument {
+  return structuredClone(doc);
+}
+
+/** Produce one resolved document per data record (applying templates, side and bindings). */
+export function resolveDocuments(doc: LabelDocument, records: Record<string, unknown>[], options: RenderOptions = {}): LabelDocument[] {
+  return records.map((record, index) => resolveRecord(doc, record, index, options));
+}
+
+export function resolveRecord(doc: LabelDocument, record: Record<string, unknown>, index = 0, options: RenderOptions = {}): LabelDocument {
+  const copy = cloneDocument(doc);
+  const tpl = selectTemplate(doc.templates, record, { record, defaults: doc.defaults, variables: doc.variables });
+  const objects = mergeTemplateObjects(copy, tpl);
+  const ctx = {
+    record,
+    defaults: doc.defaults,
+    variables: doc.variables,
+    phrases: doc.phrases,
+    locale: options.locale ?? doc.locale,
+    index: options.index ?? index,
+    count: options.count,
+    counters: options.counters,
+    now: options.now,
+  };
+  copy.objects = objects
+    .filter((o) => !options.side || !o.side || o.side === options.side)
+    .map((o) => interpolateDeep(o, ctx) as LabelObject);
+  return copy;
+}
+
+/** Build a data record from submitted form values. */
+export function recordFromForm(doc: LabelDocument, values: FormValues): Record<string, unknown> {
+  if (!doc.form) return values as Record<string, unknown>;
+  return { ...defaultValues(doc.form), ...valuesToRecord(doc.form, { ...defaultValues(doc.form), ...values }) };
+}
+
+export function documentSides(doc: LabelDocument): Side[] {
+  return doc.page.sides === 2 ? ['front', 'back'] : ['front'];
+}
+
+export function pageMM(doc: LabelDocument): { width: number; height: number } {
+  return {
+    width: toMm(doc.page.width, doc.page.unit),
+    height: toMm(doc.page.height, doc.page.unit),
+  };
+}
+
+/** A small, useful starter label. */
+export function sampleLabel(): LabelDocument {
+  const doc = emptyDocument('Sample shipping label');
+  doc.page = {
+    width: 100, height: 50, unit: 'mm',
+    margin: { top: 0, right: 0, bottom: 0, left: 0 },
+    gap: { horizontal: 0, vertical: 0 },
+    columns: 1, rows: 1,
+    background: '#ffffff',
+  };
+  doc.defaults = { product: 'Demo product', sku: 'SKU-12345', price: '19.99' };
+  doc.objects = [
+    {
+      id: 'title', name: 'Title', type: 'text',
+      x: 5, y: 4, width: 90, height: 9, unit: 'mm',
+      text: '{product}', fontFamily: 'Arial', fontSize: 18, bold: true,
+    },
+    {
+      id: 'barcode', name: 'Barcode', type: 'barcode',
+      x: 5, y: 15, width: 60, height: 25, unit: 'mm',
+      symbology: 'code128', data: '{sku}', humanReadable: true, fontSize: 9,
+    },
+    {
+      id: 'price', name: 'Price', type: 'text',
+      x: 70, y: 20, width: 25, height: 10, unit: 'mm',
+      text: '${price}', fontFamily: 'Arial', fontSize: 14, bold: true, align: 'right',
+    },
+    {
+      id: 'frame', name: 'Frame', type: 'shape', shape: 'rect',
+      x: 2, y: 2, width: 96, height: 46, unit: 'mm',
+      fill: 'none', stroke: '#000000', strokeWidth: 0.4,
+    },
+  ];
+  return doc;
+}

@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+      - run: npm run build:web
+
+  # Real PostgreSQL and MySQL servers for the connection tests that are skipped locally.
+  databases:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: pw }
+        ports: ['55432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 12
+      mysql:
+        image: mysql:8
+        env: { MYSQL_ROOT_PASSWORD: pw, MYSQL_DATABASE: test }
+        ports: ['53306:3306']
+        options: --health-cmd "mysqladmin ping -uroot -ppw" --health-interval 5s --health-retries 20
+    env:
+      OPENLABEL_TEST_PG: postgres://postgres:pw@127.0.0.1:55432/postgres
+      OPENLABEL_TEST_MYSQL: mysql://root:pw@127.0.0.1:53306/test?allowPublicKeyRetrieval=true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npx vitest run packages/server/test/databases.integration.test.ts
+
+  # One self-contained binary per platform (native resvg is per-OS, so build natively).
+  binary:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: openlabel-linux-x64 }
+          - { os: ubuntu-24.04-arm, name: openlabel-linux-arm64 }
+          - { os: macos-latest, name: openlabel-macos-arm64 }
+          - { os: windows-latest, name: openlabel-windows-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build && npm run build:web
+      - shell: bash
+        run: |
+          mkdir -p dist/${{ matrix.name }}
+          bun build packages/cli/dist/index.js --compile --minify --outfile dist/${{ matrix.name }}/openlabel
+          cp -r packages/web/dist dist/${{ matrix.name }}/web
+          cp README.md LICENSE dist/${{ matrix.name }}/
+          ./dist/${{ matrix.name }}/openlabel new -o smoke.json
+          ./dist/${{ matrix.name }}/openlabel render smoke.json -o smoke.png
+      - uses: actions/upload-artifact@v4
+        with: { name: '${{ matrix.name }}', path: 'dist/${{ matrix.name }}' }
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t openlabel .
+      - run: |
+          docker run -d -p 3000:3000 --name openlabel openlabel
+          sleep 3
+          curl -fsS http://localhost:3000/health
+          docker rm -f openlabel

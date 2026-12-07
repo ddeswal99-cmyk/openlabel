@@ -1,0 +1,20 @@
+{
+  "name": "@openlabel/cli",
+  "version": "0.3.0",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "openlabel": "dist/index.js",
+    "bt": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@openlabel/core": "*",
+    "@openlabel/btw": "*",
+    "commander": "^14.0.0",
+    "@openlabel/server": "*"
+  }
+}

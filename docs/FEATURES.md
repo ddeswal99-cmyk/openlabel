@@ -1,0 +1,153 @@
+# BarTender feature inventory & OpenLabel coverage
+
+> Re-audited 2026-12-06 against the code: every ✅ below is implemented, reachable from the API, CLI or designer, and covered by an automated test (details in each row). 🟡 rows say exactly what is missing; ⬜ rows are deliberately not built.
+
+Compiled from Seagull Scientific's public feature-comparison, technical-specifications
+and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Automation,
+**E**=Enterprise, **C**=Cloud. Coverage: ✅ implemented · 🟡 partial · ⬜ planned.
+
+## 1. Label design (Create)
+
+| # | Feature | Editions | OpenLabel |
+|---|---|---|---|
+| 1.1 | 100% WYSIWYG designer | S–E | ✅ SVG web designer |
+| 1.2 | Local & online library of 400+ pre-built templates | S–E | 🟡 21 built-in templates plus unlimited user templates (*Save as template*, `<data>/templates/*.json`); not 400+ |
+| 1.3 | Step-by-step document wizards | S–E | ✅ New-label wizard: 21 stock presets (rolls, A4 and Letter sheets with margins/gaps) × 21 templates |
+| 1.4 | 100+ linear & 2D barcode symbologies | S–E | ✅ 55 curated (linear, stacked, 2D, postal, GS1) + any BWIPP encoder name |
+| 1.5 | 50+ shapes and 100+ line-style combinations | S–E | 🟡 16 shapes (incl. star, hexagon, arrow, heart), 4 dash styles, 3 line caps, opacity, plus 26 symbols; not 50+ |
+| 1.6 | Versatile font support (TrueType, printer fonts, font manager) | S–E | ✅ Font manager: upload .ttf/.otf, real family names read from the file, used identically by the designer and the server; system fonts limited to common label families (upload others) |
+| 1.7 | Text formatting & transformation | S–E | ✅ align, bold/italic/underline, color, transform, wrap, shrink-to-fit |
+| 1.8 | Graphic & image support for 70+ formats | S–E | 🟡 PNG, JPEG, GIF, WebP, SVG (what browsers and the renderer decode); not 70+ |
+| 1.9 | Symbols & symbol fonts | S–E | 🟡 26 built-in vector symbols (hazard, handling, recycling, WEEE…); symbol fonts work by uploading the font, no glyph picker |
+| 1.10 | Tables and grids | S–E | ✅ `table` object (header, borders, bindings) |
+| 1.11 | White-on-black (inverted) printing | S–E | ✅ `invert` on page or object |
+| 1.12 | Two-sided template printing | S–E | ✅ `side: front/back` |
+| 1.13 | Embedded template revision logging | S–E | ✅ Last 50 saves recorded in `metadata.revisions` of the document, plus the last 25 full revisions on the server |
+| 1.14 | Full color support | S–E | ✅ hex/RGB/CMYK |
+| 1.15 | UI in 20+ languages | S–E | 🟡 Designer chrome and main panels in 10 languages (en, de, fr, es, it, pt, nl, ru, ja, zh); other text falls back to English; phrase library + TMX for label content |
+| 1.16 | Content suppression (hide empty) | S–E | ✅ `visible` conditions / `hideIfEmpty`; a malformed condition hides one object and is reported by `/api/validate` |
+| 1.17 | Intelligent Templates | P–E | ✅ conditional objects + data-driven |
+| 1.18 | Template consolidation | P–E | ✅ one document, many records |
+| 1.19 | 1,000s of variations from one template | P–E | ✅ data binding |
+| 1.20 | Template selector | P–E | ✅ `templates[]` with `when` |
+| 1.21 | Template layers | P–E | ✅ object `layer` + layers panel |
+| 1.22 | Auto face detection & cropping | P–E | ⬜ Not planned (needs a computer-vision model) |
+| 1.23 | Scriptable object modifications (VB script) | P–E | ✅ Per-object **rules** (when a condition holds, override properties) plus document **automations**; no Visual Basic |
+| 1.24 | Remote label creation collaboration | A/E | ✅ Shared library with revisions, conflict detection (HTTP 409 on stale saves, overwrite or reload), live change notices (SSE); no simultaneous co-editing |
+
+## 2. Dynamic data & databases
+
+| # | Feature | Editions | OpenLabel |
+|---|---|---|---|
+| 2.1 | Dynamically sourced dates & times | S–E | ✅ `{$date[…]}` |
+| 2.2 | Data validation & processing | S–E | ✅ form validators + transforms |
+| 2.3 | Multi-source data objects | S–E | ✅ per-object bindings |
+| 2.4 | Basic DB connectivity (Excel/CSV) | S–E | ✅ CSV + XLSX |
+| 2.5 | Simple serialization | S–E | ✅ `{$serial[…]}` |
+| 2.6 | Database connection naming | S–E | ✅ `data.name` |
+| 2.7 | Print-time database filters | P–E | ✅ `data.filter` expression |
+| 2.8 | Database-sourced tables | P–E | ✅ Tables repeat their last row once per record (`repeat: "records"`), in SVG/PDF/PNG and ZPL |
+| 2.9 | Dynamic data preview | P–E | ✅ record preview in designer |
+| 2.10 | Dynamic graphics & image sourcing | P–E | ✅ image `src` binding |
+| 2.11 | Embedded database tables in templates | P–E | ✅ inline records |
+| 2.12 | 20+ pre-configured data sources | A/E | 🟡 8 source types: embedded, CSV, JSON, XML, Excel, SQLite, **PostgreSQL, MySQL** (named server-side connections), REST; no ODBC |
+| 2.13 | Advanced serialization (alphanumeric, hex, custom) | A/E | ✅ `sequence.ts` bases & patterns, persistent counters per document |
+| 2.14 | Database builder | P–E | ⬜ Not planned (write the SQL query instead) |
+| 2.15 | SQL database write-back | P–E | ✅ `sql` automation action: INSERT/UPDATE/DELETE with bound parameters after printing (Postgres, MySQL, SQLite) |
+| 2.16 | Visual Basic scripting | P–E | ⬜ Not planned: replaced by safe rules and automations (no script execution) |
+| 2.17 | Global / advanced database fields | P–E | ✅ `defaults` + `variables` |
+| 2.18 | Phrase Library (multi-lingual) | P–E | ✅ `i18n.ts` |
+
+## 3. Printing, marking & encoding
+
+| # | Feature | Editions | OpenLabel |
+|---|---|---|---|
+| 3.1 | 12,000+ printer drivers | S–E | 🟡 Native ZPL/EPL/TSPL (multi-up sheets, margins, white-on-black, control-character safe), raw TCP 9100, CUPS, **Windows spooler (not yet run on Windows)**; no vendor driver library |
+| 3.2 | Optimized printing | S–E | ✅ vector output, 203/300 dpi sizing |
+| 3.3 | Printer configuration & diagnostics | S–E | ✅ Reachability check, Zebra status (`~HS`: out of media, head open, ribbon, temperature…), test label, printer lists (CUPS / Windows) |
+| 3.4 | On-demand and batch printing | S–E | ✅ copies + records → jobs |
+| 3.5 | Print preview | S–E | ✅ live SVG preview |
+| 3.6 | Image export in 35+ formats | S–E | 🟡 10 export formats: PDF, PNG, JPEG, SVG, BMP, TIFF, PBM, ZPL, EPL, TSPL; not 35+ |
+| 3.7 | RFID encoding | P–E | ✅ `rfid` object → ZPL `^RS8^RFW,H` (EPC/TID/user bank) |
+| 3.8 | Native PDF generation | A/E | ✅ pdf-lib |
+| 3.9 | Remote, web-based printing | P–E | ✅ REST `/api/print` |
+| 3.10 | Driverless remote printing | C | ✅ raw TCP 9100 |
+| 3.11 | Printer code templates | A/E | ✅ ZPL/EPL/TSPL generators |
+| 3.12 | Reprint labels/documents | A/E | ✅ print history stores the job; `POST /api/reprints/:id` prints it again exactly (same records, serial numbers and dates) |
+| 3.13 | Printer failover | E | ✅ ordered printer list with retry |
+
+## 4. Data-driven printing forms
+
+| # | Feature | Editions | OpenLabel |
+|---|---|---|---|
+| 4.1 | Data entry forms | P–E | ✅ `form` section + web form |
+| 4.2 | Database record selection | P–E | ✅ record picker |
+| 4.3 | Powerful form controls | P–E | ✅ text/number/date/select/checkbox |
+| 4.4 | Scanner data input | P–E | ✅ barcode field (scanner types into it) |
+| 4.5 | Weighing scale data input | P–E | ✅ Serial weighing scales via Web Serial (Chrome/Edge): parses Ohaus/A&D/Mettler-style lines, takes the last *stable* reading. Verified with a simulated serial port, not real scale hardware |
+| 4.6 | Image capture | P–E | ✅ Camera capture (or file) into a form field, bound to image objects via `{field}`; verified with Chrome's test camera |
+| 4.7 | Form data validation | P–E | ✅ required/regex/range |
+| 4.8 | Web-based printing forms + no-code builder | A/E | ✅ Standalone operator page at `#/form/<label id>` (fields, validation, live preview, print) and a form builder in the designer |
+
+## 5. Integrations & automations
+
+| # | Feature | Editions | OpenLabel |
+|---|---|---|---|
+| 5.1 | Form-based process automation | A–E | ✅ form → print |
+| 5.2 | Document-level automations | A–E | ✅ `automations`: `beforePrint` (compute fields, block with a message), `afterPrint` / `onError` (webhook, email, SQL write-back, log) |
+| 5.3 | Integration with any business system | A–E | ✅ REST API + CLI |
+| 5.4 | REST API integrations | A–E | ✅ |
+| 5.5 | File Drop integrations | A–E | ✅ `control.ts` watcher: dropped CSV/JSON prints a stored document |
+| 5.6 | Email-based integrations | A–E | 🟡 Outgoing email (SMTP) from automations and failure alerts; reading incoming email is not supported |
+| 5.7 | TCP/IP socket integrations | A–E | ✅ `control.ts` listener: each JSON line prints a stored document |
+| 5.8 | Database monitoring | A–E | ✅ Monitors poll any data source and print new rows once (persistent seen keys, optional baseline) |
+| 5.9 | Structured data integration | A–E | ✅ JSON/CSV/XML/records |
+| 5.10 | 70+ integration actions | A–E | 🟡 6 automation actions + ~45 REST endpoints + CLI + File Drop/socket triggers; not 70+ |
+| 5.11 | .NET SDK | A–E | ✅ REST/SDK equivalent (`@openlabel/core`) |
+| 5.12 | BarTender / Print Portal REST API | A–E | ✅ Fastify API |
+
+## 6. Centralized management
+
+| # | Feature | Editions | OpenLabel |
+|---|---|---|---|
+| 6.1 | Role-based permission management | E | ✅ bearer tokens mapped to viewer/operator/designer/admin |
+| 6.2 | Centralized document storage | E | ✅ server document library on disk |
+| 6.3 | Revision control for documents | E | ✅ last 25 revisions per document, audit log |
+| 6.4 | Optimized label-design workflows | E | ✅ Layers, wizard, templates, library, approval workflow, rules |
+| 6.5 | Workflow Designer | E | 🟡 Signed approval workflow (draft → review → approved → retired; optional four-eyes); no visual workflow designer |
+| 6.6 | System audit trail | E | ✅ audit log |
+| 6.7 | On-prem ⇄ cloud content sync | C/E | ✅ `openlabel sync <url>` / `POST /api/sync`: push, pull or both between servers (newest wins), approvals travel along; on demand, not continuous |
+
+## 7. Security, monitoring & alerts
+
+| # | Feature | Editions | OpenLabel |
+|---|---|---|---|
+| 7.1 | Status monitoring | A–E | ✅ `/health`, job status |
+| 7.2 | Email notifications & alerts | A–E | ✅ Print-failure alerts and automation emails over SMTP (`OPENLABEL_SMTP_URL`) |
+| 7.3 | Role-based security | E | ✅ |
+| 7.4 | Password protection for documents & printing | E | ✅ Per-label print password (scrypt hash stored in the document, checked on the server's stored copy) and AES-256-GCM document encryption |
+| 7.5 | Electronic signatures (21 CFR Part 11) | E | 🟡 Signatures record user, reason, time and a SHA-256 of the exact label content in a hash-chained audit log that detects tampering; not validated for 21 CFR Part 11 |
+| 7.6 | Document encryption | E | ✅ |
+| 7.7 | Backup & resilient licensing server | E | ✅ stateless (no license server needed) |
+
+## 8. Licensing (intentionally different)
+
+| Feature | BarTender | OpenLabel |
+|---|---|---|
+| Users | 1 to unlimited | unlimited |
+| Printers | per-printer license | unlimited |
+| License server | Seagull License Server required for automation | none — MIT, self-hosted |
+
+## 9. Platform
+
+| Feature | BarTender | OpenLabel |
+|---|---|---|
+| OS | Windows only | Linux, Windows, macOS, Web (headless) |
+| Runtime | .NET Framework 4.8 + SQL Server | one self-contained binary (Bun), or Node ≥ 22 |
+| Deployment | installer + license server | single binary (CLI + server + `desktop` mode), Docker |
+| Database | SQL Server for history/reprint | JSON files in the data directory; no database server |
+
+## What OpenLabel deliberately does not clone
+- License enforcement, activation and the Seagull License Server.
+- VB Script (replaced by a safe, sandboxed expression language).
+- The proprietary `.btw` on-disk format (we import it; see BTW-REVERSE-ENGINEERING.md).

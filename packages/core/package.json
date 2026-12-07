@@ -1,0 +1,29 @@
+{
+  "name": "@openlabel/core",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "bwip-js": "^4.11.4",
+    "exceljs": "^4.4.0",
+    "jpeg-js": "^0.4.4",
+    "pdf-lib": "^1.17.1"
+  }
+}

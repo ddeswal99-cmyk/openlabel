@@ -1,0 +1,767 @@
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
+import fastifyStatic from '@fastify/static';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, type FSWatcher } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { timingSafeEqual } from 'node:crypto';
+import type { Server as NetServer } from 'node:net';
+import {
+  AUTOMATION_ACTIONS, STOCK_PRESETS, SYMBOLOGIES, TEMPLATE_LIBRARY, assertDocument, encodeGS1, interpolate, lintDocument, parseGS1, parseTMX,
+  pendingActions, recordFromForm, runBeforePrint, sampleLabel, toTMX, userTemplate, validateDocument, validateForm,
+  DocumentError, type AutomationAction, type LabelDocument, type RenderFormat, type TemplateEntry,
+} from '@openlabel/core';
+import {
+  addFontDir, decryptDocument, encryptDocument, fontFamilyOf, hasPermission, hashPassword, listFonts, listSystemPrinters,
+  parseDelimited, printLabel, probePrinter, recordsForDocument, renderBatch, startSocketTrigger, verifyPassword, watchFileDrop,
+  type PrintFormat, type PrinterTarget, type PrintJobRecord, type Role,
+} from '@openlabel/core/node';
+import { isBTW, parseBTW, parseBTXML, scanBlobs, scanStrings, summarize } from '@openlabel/btw';
+import { ConflictError, DocumentStore, hashDocument, TransitionError, type Signature } from './store.js';
+import { Connections } from './db.js';
+import { Mailer, mailConfigFromEnv, type MailConfig } from './mail.js';
+import { Monitors, type MonitorConfig } from './monitors.js';
+import { syncDocuments } from './sync.js';
+
+export interface ServerOptions {
+  host?: string;
+  /** Directory for documents, counters, print-to-file output and data files. */
+  dataDir?: string;
+  webDir?: string;
+  /** token → role (or role + display name). Without tokens only loopback clients are served (as admin). */
+  tokens?: Record<string, Role | { role: Role; name: string }>;
+  /** Printing a stored document requires it to be `approved` (and unchanged since approval). */
+  requireApproval?: boolean;
+  /** The user who submitted a document may not approve it. */
+  fourEyes?: boolean;
+  mail?: MailConfig;
+  /** Receives failure alerts and, if set, nothing else. */
+  alertEmail?: string;
+  /** Extra named database connections (in addition to OPENLABEL_DB_* variables). */
+  connections?: Record<string, string>;
+  /** Hostnames REST data sources may call. Empty = REST sources disabled. */
+  allowHosts?: string[];
+  logger?: boolean;
+}
+
+const MIME: Record<RenderFormat, string> = {
+  svg: 'image/svg+xml', png: 'image/png', pdf: 'application/pdf',
+  jpg: 'image/jpeg', bmp: 'image/bmp', tiff: 'image/tiff', pbm: 'image/x-portable-bitmap',
+  zpl: 'text/plain; charset=utf-8', epl: 'text/plain; charset=utf-8', tspl: 'text/plain; charset=utf-8',
+};
+const PRINT_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl', 'pdf', 'png']);
+
+class HttpError extends Error {
+  constructor(public statusCode: number, message: string, public code?: string) { super(message); }
+}
+
+/** A damaged or hostile .btw is a client error, not a server fault. */
+function btwOrBadRequest(bytes: Uint8Array) {
+  try { return parseBTW(bytes); } catch (e) { throw new HttpError(400, `Invalid BTW file: ${(e as Error).message}`); }
+}
+
+declare module 'fastify' {
+  interface FastifyRequest { role: Role; user?: string }
+}
+
+/** Locate the built web UI next to the binary, in the monorepo, or via env. */
+export function findWebDir(explicit?: string): string | undefined {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    explicit, process.env.OPENLABEL_WEB,
+    join(dirname(process.execPath), 'web'),
+    resolve(here, '../../web/dist'),
+    resolve(process.cwd(), 'packages/web/dist'),
+  ].filter(Boolean) as string[];
+  return candidates.find((d) => existsSync(join(d, 'index.html')));
+}
+
+const ROLES = new Set<Role>(['viewer', 'operator', 'designer', 'admin']);
+
+/** `token:role[:name]` entries, comma separated. The name is what signatures and the audit log record. */
+export function parseTokens(spec = ''): Record<string, { role: Role; name: string }> {
+  const out: Record<string, { role: Role; name: string }> = {};
+  for (const part of spec.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const [token, role = 'admin', name] = part.split(':');
+    if (!token) continue;
+    if (!ROLES.has(role as Role)) throw new Error(`Invalid role '${role}' in OPENLABEL_TOKENS (use viewer, operator, designer or admin)`);
+    out[token] = { role: role as Role, name: name || `${role}-${token.slice(0, 3)}` };
+  }
+  return out;
+}
+
+const isLoopback = (ip: string) => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a), y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+export function buildServer(options: ServerOptions = {}) {
+  const app = Fastify({ logger: options.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
+  const dataDir = resolve(options.dataDir ?? process.env.OPENLABEL_DATA_DIR ?? join(homedir(), '.openlabel'));
+  const outputDir = join(dataDir, 'output');
+  mkdirSync(outputDir, { recursive: true });
+  const store = new DocumentStore(dataDir);
+  const tokenList = Object.entries(options.tokens ?? {}).map(([t, v]) => [t, typeof v === 'string' ? { role: v, name: `${v}-${t.slice(0, 3)}` } : v] as const);
+  const connections = new Connections(process.env, dataDir, options.connections);
+  const mailer = new Mailer(options.mail ?? mailConfigFromEnv());
+  const alertEmail = options.alertEmail ?? process.env.OPENLABEL_ALERT_EMAIL;
+  const userTemplatesDir = join(dataDir, 'templates');
+  const fontsDir = join(dataDir, 'fonts');
+  mkdirSync(fontsDir, { recursive: true });
+  addFontDir(fontsDir);
+  const loadOpts = { sandbox: dataDir, allowHosts: options.allowHosts ?? [], sql: (c: string, q: string) => connections.select(c, q) };
+  const watchers = new Map<string, FSWatcher>();
+  let socketServer: NetServer | undefined;
+
+  // --- auth: only /api is protected; the static UI is public --------------------
+  app.decorateRequest('role', 'viewer');
+  app.addHook('onRequest', async (req, reply) => {
+    const path = req.url.split('?')[0]!;
+    if (!path.startsWith('/api/')) return;
+    const header = req.headers.authorization ?? '';
+    const given = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (tokenList.length) {
+      const match = tokenList.find(([t]) => safeEqual(t, given));
+      if (!match) return reply.code(401).send({ error: 'Unauthorized' });
+      req.role = match[1].role;
+      req.user = match[1].name;
+    } else {
+      if (!isLoopback(req.ip)) return reply.code(401).send({ error: 'Remote access requires OPENLABEL_TOKENS' });
+      req.role = 'admin';
+      req.user = 'local';
+    }
+  });
+
+  const need = (req: FastifyRequest, role: Role) => {
+    if (!hasPermission(req.role, role)) throw new HttpError(403, `Requires ${role} role`);
+  };
+
+  const asDoc = (input: unknown): LabelDocument => {
+    if (input === undefined || input === null) throw new HttpError(400, 'document is required');
+    if (typeof input === 'string') return assertDocument(JSON.parse(input));
+    return assertDocument(input);
+  };
+
+  /** A document given inline or by stored id. */
+  const docFrom = (body: { document?: unknown; documentId?: string }): LabelDocument => {
+    if (body.documentId) {
+      const stored = store.get(body.documentId);
+      if (!stored) throw new HttpError(404, `Document not found: ${body.documentId}`);
+      return stored.document;
+    }
+    return asDoc(body.document);
+  };
+
+  const loadRecords = (doc: LabelDocument) => recordsForDocument(doc, loadOpts)
+    .catch((e: unknown) => { throw new HttpError(400, `Data source: ${e instanceof Error ? e.message : String(e)}`); });
+
+  const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  const recordsFor = async (doc: LabelDocument, body: { record?: Record<string, unknown>; records?: Record<string, unknown>[]; allRecords?: boolean; formValues?: Record<string, string | number | boolean> }) => {
+    // A malformed record must be refused: silently printing a defaults-only label is worse than an error.
+    if (body.records !== undefined && !(Array.isArray(body.records) && body.records.every(isRecord))) throw new HttpError(400, 'records must be a list of objects');
+    if (body.record !== undefined && !isRecord(body.record)) throw new HttpError(400, 'record must be an object');
+    if (body.formValues !== undefined && !isRecord(body.formValues)) throw new HttpError(400, 'formValues must be an object');
+    if (body.formValues && doc.form) {
+      const errors = validateForm(doc.form, body.formValues);
+      if (errors.length) throw new HttpError(422, errors.map((e) => e.message).join('; '));
+      return [recordFromForm(doc, body.formValues)];
+    }
+    if (Array.isArray(body.records)) {
+      if (!body.records.length) throw new HttpError(422, 'No records to print: the record list is empty', 'NO_RECORDS');
+      return body.records;
+    }
+    if (body.allRecords) {
+      const all = await loadRecords(doc);
+      if (!all.length) throw new HttpError(422, 'No records to print: the data source returned nothing or the filter matched no record', 'NO_RECORDS');
+      return all;
+    }
+    return [{ ...(doc.defaults ?? {}), ...(body.record ?? {}) }];
+  };
+
+  /** Reserve serial numbers so persistent counters advance across jobs. */
+  const counterStart = (doc: LabelDocument, n: number) => store.counters.reserve(`doc:${doc.id}`, 0, 1, n);
+
+  type PrintBody = {
+    document?: unknown; documentId?: string; format?: PrintFormat; transport?: PrinterTarget['transport'];
+    host?: string; port?: number; printer?: string; path?: string; copies?: number; dpi?: number;
+    record?: Record<string, unknown>; records?: Record<string, unknown>[]; allRecords?: boolean;
+    failover?: PrinterTarget[]; formValues?: Record<string, string | number | boolean>;
+    printPassword?: string;
+  };
+
+  /** Run one side-effecting automation action; never throws (failures are returned). */
+  const runAction = async (doc: LabelDocument, action: AutomationAction, record: Record<string, unknown>, user?: string): Promise<string | undefined> => {
+    const ctx = { record: { ...(doc.defaults ?? {}), ...record }, defaults: doc.defaults, variables: doc.variables };
+    try {
+      switch (action.type) {
+        case 'log':
+          store.auditLog().record({ user, action: 'automation:log', documentId: doc.id, detail: interpolate(action.message, ctx) });
+          break;
+        case 'email':
+          await mailer.send({ to: interpolate(action.to, ctx), subject: interpolate(action.subject, ctx), text: interpolate(action.body, ctx) });
+          break;
+        case 'webhook': {
+          const url = new URL(interpolate(action.url, ctx));
+          if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Webhook URL must be http(s)');
+          if (!(options.allowHosts ?? []).includes(url.hostname)) throw new Error(`Webhook host not allowed: ${url.hostname} (add it to OPENLABEL_REST_HOSTS)`);
+          const res = await fetch(url, {
+            method: action.method ?? 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(8000),
+            body: action.body ? interpolate(action.body, ctx) : JSON.stringify({ document: doc.id, record: ctx.record }),
+          });
+          if (!res.ok) throw new Error(`Webhook answered HTTP ${res.status}`);
+          break;
+        }
+        case 'sql':
+          await connections.execute(action.connection, action.statement, (action.params ?? []).map((p) => interpolate(p, ctx)));
+          break;
+        default: break;
+      }
+      return undefined;
+    } catch (e) {
+      const msg = `${action.type}: ${e instanceof Error ? e.message : String(e)}`;
+      store.auditLog().record({ user, action: 'automation:failed', documentId: doc.id, detail: msg });
+      return msg;
+    }
+  };
+
+  /** `reprint` replays a stored job: same records, serial start and clock, no beforePrint rerun. */
+  const doPrint = async (body: PrintBody, user?: string, reprint?: { index: number; now: Date }) => {
+    const doc = docFrom(body);
+    const stored = store.get(doc.id);
+    // Security and approval are judged on the STORED copy, so an edited inline copy cannot bypass them.
+    const guard = stored?.document ?? doc;
+    if (options.requireApproval) {
+      if (!stored || stored.status !== 'approved') throw new HttpError(403, `Document '${doc.name}' is not approved for printing`, 'NOT_APPROVED');
+      if (hashDocument(stored.document) !== hashDocument(doc)) throw new HttpError(403, 'The document differs from the approved version', 'NOT_APPROVED');
+    }
+    if (guard.security?.printPassword && !(body.printPassword && verifyPassword(body.printPassword, guard.security.printPassword))) {
+      store.auditLog().record({ user, action: 'print-denied', documentId: doc.id, detail: 'wrong or missing print password' });
+      throw new HttpError(401, 'This label is protected: a print password is required', 'PRINT_PASSWORD');
+    }
+    const format = body.format ?? 'zpl';
+    if (!PRINT_FORMATS.has(format)) throw new HttpError(400, `Unsupported print format: ${format}`);
+    const transports = ['tcp', 'cups', 'windows', 'file'];
+    if (body.transport !== undefined && !transports.includes(body.transport)) throw new HttpError(400, `transport must be one of ${transports.join(', ')}`);
+    if (body.failover !== undefined) {
+      if (!Array.isArray(body.failover) || !body.failover.every((t) => isRecord(t) && transports.includes(t.transport as string))) {
+        throw new HttpError(400, `failover must be a list of printer targets with transport ${transports.join(', ')}`);
+      }
+    }
+    const first = await recordsFor(doc, body);
+    // A reprint's records already went through beforePrint (computed fields are stored).
+    const records = reprint ? first : first.map((r, i) => runBeforePrint(doc, r, i));
+    const transport = body.transport ?? 'file';
+    let job: PrintJobRecord;
+    try {
+      job = await printLabel(doc, format, {
+        transport, host: body.host, port: body.port, printer: body.printer,
+        path: transport === 'file' ? (body.path ?? `${(doc.name || 'label').replace(/[^\w.-]+/g, '-')}.${format}`) : undefined,
+        copies: body.copies, dpi: body.dpi, records, failover: body.failover, fileRoot: outputDir,
+        index: reprint ? reprint.index : counterStart(doc, records.length),
+        now: reprint?.now,
+      });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      store.auditLog().record({ user, action: 'print-failed', documentId: doc.id, detail: message.slice(0, 300) });
+      for (const a of pendingActions(doc, 'onError', records[0] ?? {})) await runAction(doc, a, { ...(records[0] ?? {}), error: message }, user);
+      if (alertEmail && mailer.enabled) {
+        void mailer.send({ to: alertEmail, subject: `OpenLabel print failed: ${doc.name}`, text: `${message}\n\nDocument: ${doc.id}\nUser: ${user ?? 'unknown'}` }).catch(() => undefined);
+      }
+      throw new HttpError(502, message);
+    }
+    store.printHistory().add(job);
+    store.auditLog().record({ user, action: 'print', documentId: doc.id, detail: `${job.labels} label(s) → ${job.target ?? job.transport}` });
+    const automationErrors: string[] = [];
+    for (let i = 0; i < records.length; i++) {
+      const rec = { ...records[i]!, job_id: job.id, labels: job.labels, printer: job.target ?? job.transport, user: user ?? '' };
+      for (const a of pendingActions(doc, 'afterPrint', rec, i)) {
+        const err = await runAction(doc, a, rec, user);
+        if (err) automationErrors.push(err);
+      }
+    }
+    const { document: _d, records: _r, ...summary } = job;
+    return automationErrors.length ? { ...summary, automationErrors } : summary;
+  };
+
+  // --- discovery ------------------------------------------------------------------
+  app.get('/health', async () => ({ ok: true, name: 'openlabel', version: '0.3.0' }));
+  app.get('/api/symbologies', async () => SYMBOLOGIES);
+  /** Built-in templates plus any `*.json` label documents in <data>/templates. */
+  const allTemplates = (): TemplateEntry[] => {
+    const custom: TemplateEntry[] = [];
+    if (existsSync(userTemplatesDir)) {
+      for (const f of readdirSync(userTemplatesDir).filter((n) => n.endsWith('.json')).slice(0, 500)) {
+        try {
+          const id = `user:${f.replace(/\.json$/, '')}`;
+          custom.push(userTemplate(id, assertDocument(JSON.parse(readFileSync(join(userTemplatesDir, f), 'utf8')))));
+        } catch { /* ignore invalid template files */ }
+      }
+    }
+    return [...TEMPLATE_LIBRARY, ...custom];
+  };
+  app.get('/api/templates', async () => allTemplates().map(({ id, name, description }) => ({ id, name, description })));
+  app.get('/api/templates/:id', async (req) => {
+    const entry = allTemplates().find((t) => t.id === (req.params as { id: string }).id);
+    if (!entry) throw new HttpError(404, 'Unknown template');
+    return entry.build();
+  });
+  app.post('/api/templates', async (req) => {
+    need(req, 'designer');
+    const body = req.body as { id?: unknown; document?: unknown };
+    if (body.id !== undefined && typeof body.id !== 'string') throw new HttpError(400, 'id must be a string');
+    const doc = asDoc(body.document);
+    const id = (body.id || doc.name).toLowerCase().replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+    if (!id) throw new HttpError(400, 'A template id or document name is required');
+    mkdirSync(userTemplatesDir, { recursive: true });
+    writeFileSync(join(userTemplatesDir, `${id}.json`), JSON.stringify(doc, null, 2));
+    store.auditLog().record({ user: req.user, action: 'template-saved', detail: id });
+    return { id: `user:${id}` };
+  });
+  app.get('/api/stock', async () => STOCK_PRESETS);
+  app.get('/api/actions', async () => AUTOMATION_ACTIONS);
+  app.get('/api/connections', async (req) => { need(req, 'operator'); return connections.list(); });
+  app.get('/api/printers', async () => {
+    const system = await listSystemPrinters();
+    return { system, cups: system, platform: process.platform };
+  });
+  app.post('/api/printers/status', async (req) => {
+    need(req, 'operator');
+    const body = req.body as { host?: unknown; port?: unknown; language?: 'zpl' | 'other' };
+    if (typeof body.host !== 'string' || !body.host) throw new HttpError(400, 'host must be a non-empty string');
+    const port = body.port ?? 9100;
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, 'port must be an integer from 1 to 65535');
+    return probePrinter(body.host, port, body.language ?? 'zpl');
+  });
+  app.post('/api/printers/test', async (req) => {
+    need(req, 'operator');
+    const body = req.body as { host?: string; port?: number; transport?: PrinterTarget['transport']; printer?: string; format?: PrintFormat };
+    const doc = sampleLabel();
+    doc.name = 'Printer test';
+    doc.objects = doc.objects.map((o) => (o.id === 'title' ? { ...o, text: 'OpenLabel test' } : o));
+    return doPrint({ document: doc, format: body.format ?? 'zpl', transport: body.transport ?? 'tcp', host: body.host, port: body.port, printer: body.printer, record: { sku: 'TEST-0001' } }, req.user);
+  });
+  app.get('/api/stats', async () => {
+    const m = process.memoryUsage();
+    return { rssMB: +(m.rss / 1048576).toFixed(1), heapMB: +(m.heapUsed / 1048576).toFixed(1), uptimeS: Math.round(process.uptime()) };
+  });
+
+  // --- rendering --------------------------------------------------------------------
+  app.post('/api/render', async (req, reply) => {
+    const body = req.body as PrintBody & { format?: RenderFormat; dpi?: number; side?: 'front' | 'back'; single?: boolean };
+    // Loading the data source reads databases/REST/files: the same right as /api/data/query.
+    if (body.allRecords) need(req, 'operator');
+    const doc = docFrom(body);
+    const format = body.format ?? 'svg';
+    if (!Object.prototype.hasOwnProperty.call(MIME, format)) throw new HttpError(400, `Unsupported format: ${format}`);
+    const records = await recordsFor(doc, body);
+    let out: string | Buffer;
+    try {
+      out = await renderBatch(doc, format, records, {
+        dpi: body.dpi ?? (format === 'svg' ? 96 : (['png', 'pdf', 'jpg', 'bmp', 'tiff', 'pbm'] as RenderFormat[]).includes(format) ? 300 : 203),
+        side: body.side, single: body.single, copies: body.copies,
+      });
+    } catch (e) {
+      // A requested output size we refuse is a bad request, not a server fault.
+      if (e instanceof Error && /^Output would be .* pixels \(limit/.test(e.message)) throw new HttpError(400, e.message);
+      throw e;
+    }
+    return reply.type(MIME[format]).send(out);
+  });
+
+  app.post('/api/validate', async (req) => {
+    const doc = (req.body as { document?: LabelDocument }).document;
+    if (!doc || typeof doc !== 'object') return { valid: false, errors: ['document is required'], warnings: [] };
+    // Structure and semantics: conditions, barcode data, symbols, automations.
+    const result = lintDocument(doc as LabelDocument);
+    const errors = [...new Set(result.errors.map((e) => (e.where === 'document' ? e.message : `${e.where}: ${e.message}`)))];
+    const warnings = result.warnings.map((w) => `${w.where}: ${w.message}`);
+    return { valid: errors.length === 0 && warnings.length === 0, errors, warnings };
+  });
+
+  // --- import -------------------------------------------------------------------------
+  app.post('/api/import', async (req) => {
+    const body = req.body as { content?: string; name?: string };
+    if (typeof body.content !== 'string' || !body.content) throw new HttpError(400, 'content (base64) is required');
+    if (body.name !== undefined && typeof body.name !== 'string') throw new HttpError(400, 'name must be a string');
+    const bytes = Buffer.from(body.content, 'base64');
+    if (isBTW(bytes)) {
+      const info = btwOrBadRequest(bytes);
+      const { importBTW } = await import('@openlabel/btw/node');
+      try { return assertDocument(importBTW(info, body.name)); } catch (e) { throw new HttpError(400, `Invalid BTW file: ${(e as Error).message}`); }
+    }
+    const text = bytes.toString('utf8');
+    if (text.trimStart().startsWith('<')) {
+      let job: ReturnType<typeof parseBTXML>;
+      try { job = parseBTXML(text); } catch (e) { throw new HttpError(400, (e as Error).message); }
+      const doc = sampleLabel();
+      doc.name = job.format ?? 'BTXML import';
+      doc.data = { kind: 'inline', records: job.records };
+      return doc;
+    }
+    return asDoc(text);
+  });
+
+  app.post('/api/btw/inspect', async (req) => {
+    const body = req.body as { content?: string; strings?: boolean };
+    if (typeof body.content !== 'string' || !body.content) throw new HttpError(400, 'content (base64) is required');
+    const data = Buffer.from(body.content, 'base64');
+    if (!isBTW(data)) throw new HttpError(400, 'Not a BTW file');
+    const info = btwOrBadRequest(data);
+    return {
+      ...summarize(info),
+      preview: { width: info.preview.width, height: info.preview.height },
+      metadata: info.metadata,
+      strings: body.strings ? scanStrings(info.container.data, 1) : undefined,
+      blobs: scanBlobs(info.container.data).map(({ offset, type, length }) => ({ offset, type, length })),
+    };
+  });
+
+  // --- centralized document store ---------------------------------------------------------
+  app.get('/api/documents', async () => store.list());
+  app.get('/api/documents/:id', async (req) => {
+    const { id } = req.params as { id: string };
+    const stored = store.get(id);
+    if (!stored) throw new HttpError(404, 'Document not found');
+    if ((req.query as { full?: string }).full) { need(req, 'admin'); return stored; }
+    return { ...stored, revisions: stored.revisions.map(({ at, by, note }) => ({ at, by, note })) };
+  });
+  app.get('/api/documents/:id/revisions/:n', async (req) => {
+    const { id, n } = req.params as { id: string; n: string };
+    const rev = store.get(id)?.revisions[Number(n)];
+    if (!rev) throw new HttpError(404, 'Revision not found');
+    return rev;
+  });
+  app.post('/api/documents', async (req) => {
+    need(req, 'designer');
+    const body = req.body as { document?: unknown; note?: string; baseRev?: number; force?: boolean };
+    const stored = store.put(asDoc(body.document), { by: req.user, note: body.note, baseRev: body.force ? undefined : body.baseRev });
+    return { id: stored.id, rev: stored.rev, revisions: stored.revisions.length, status: stored.status };
+  });
+  app.delete('/api/documents/:id', async (req) => {
+    need(req, 'admin');
+    return { deleted: store.delete((req.params as { id: string }).id, req.user) };
+  });
+
+  /** Signed workflow step: submit → review → approve/reject → retire. The caller's name is the signer. */
+  app.post('/api/documents/:id/transition', async (req) => {
+    const { id } = req.params as { id: string };
+    const body = req.body as { action?: Signature['action']; reason?: unknown };
+    const action = body.action;
+    if (!action || !['submit', 'approve', 'reject', 'retire'].includes(action)) throw new HttpError(400, 'action must be submit, approve, reject or retire');
+    if (body.reason !== undefined && typeof body.reason !== 'string') throw new HttpError(400, 'reason must be a string');
+    need(req, action === 'submit' ? 'designer' : 'admin');
+    const updated = store.transition(id, action, req.user ?? 'unknown', body.reason ?? '', options.fourEyes);
+    return { id, status: updated.status, signature: updated.signatures.at(-1) };
+  });
+
+  /** Server-sent events: one `change` event whenever the document is saved, signed, synced or deleted. */
+  app.get('/api/documents/:id/events', (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!store.get(id)) return reply.code(404).send({ error: `Document not found: ${id}` });
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'access-control-allow-origin': '*' });
+    res.write(': connected\n\n');
+    const onChange = (e: { id: string }) => { if (e.id === id) res.write(`event: change\ndata: ${JSON.stringify(e)}\n\n`); };
+    store.on('change', onChange);
+    const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
+    const close = () => { clearInterval(ping); store.off('change', onChange); };
+    req.raw.on('close', close);
+  });
+
+  app.get('/api/audit', async (req) => {
+    need(req, 'admin');
+    return store.auditLog().list(Number((req.query as { limit?: string }).limit ?? 100));
+  });
+  app.get('/api/audit/verify', async (req) => { need(req, 'admin'); return store.auditLog().verify(); });
+  app.post('/api/security/hash', async (req) => {
+    const password = (req.body as { password?: unknown }).password;
+    if (typeof password !== 'string' || !password) throw new HttpError(400, 'password must be a non-empty string');
+    return { hash: hashPassword(password) };
+  });
+
+  // --- fonts ----------------------------------------------------------------------------------
+  app.get('/api/fonts', async () => listFonts(fontsDir).map(({ family, custom, file }) => ({ family, custom, ...(custom ? { file: file.split(/[\\/]/).pop() } : {}) })));
+  app.get('/api/fonts/files', async () => readdirSync(fontsDir).filter((f) => /\.(ttf|otf)$/i.test(f)));
+  app.get('/api/fonts/file/:name', async (req, reply) => {
+    const name = (req.params as { name: string }).name;
+    if (!/^[\w. -]+\.(ttf|otf)$/i.test(name)) throw new HttpError(400, 'Invalid font file name');
+    const file = join(fontsDir, name);
+    if (!existsSync(file)) throw new HttpError(404, 'Font not found');
+    return reply.type('font/ttf').header('cache-control', 'public, max-age=3600').send(readFileSync(file));
+  });
+  app.post('/api/fonts', async (req) => {
+    need(req, 'designer');
+    const body = req.body as { name?: string; content?: string };
+    if (typeof body.name !== 'string' || typeof body.content !== 'string' || !body.name || !body.content) {
+      throw new HttpError(400, 'name and content (base64) are required');
+    }
+    const name = body.name.replace(/[^\w. -]/g, '_');
+    if (!/\.(ttf|otf)$/i.test(name)) throw new HttpError(400, 'Only .ttf and .otf fonts are supported');
+    const bytes = Buffer.from(body.content, 'base64');
+    if (bytes.length > 12 * 1024 * 1024) throw new HttpError(413, 'Font is larger than 12 MB');
+    const family = fontFamilyOf(bytes);
+    if (!family) throw new HttpError(400, 'Not a valid TrueType/OpenType font');
+    writeFileSync(join(fontsDir, name), bytes);
+    addFontDir(fontsDir);
+    store.auditLog().record({ user: req.user, action: 'font-added', detail: `${family} (${name})` });
+    return { family, file: name };
+  });
+  app.delete('/api/fonts/:name', async (req) => {
+    need(req, 'admin');
+    const name = (req.params as { name: string }).name;
+    if (!/^[\w. -]+\.(ttf|otf)$/i.test(name)) throw new HttpError(400, 'Invalid font file name');
+    rmSync(join(fontsDir, name), { force: true });
+    addFontDir(fontsDir);
+    return { deleted: name };
+  });
+
+  // --- sync between servers --------------------------------------------------------------------
+  app.post('/api/sync/receive', async (req) => {
+    need(req, 'admin');
+    const stored = (req.body as { stored?: import('./store.js').StoredDocument }).stored;
+    if (!stored?.id || !stored.document) throw new HttpError(400, 'stored document is required');
+    assertDocument(stored.document);
+    store.putSynced({ ...stored, status: stored.status ?? 'draft', signatures: stored.signatures ?? [], revisions: stored.revisions ?? [] }, req.user);
+    return { ok: true, id: stored.id };
+  });
+  app.post('/api/sync', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { url?: unknown; token?: unknown; direction?: unknown };
+    if (typeof body.url !== 'string' || !body.url) throw new HttpError(400, 'url of the other OpenLabel server is required');
+    if (body.token !== undefined && typeof body.token !== 'string') throw new HttpError(400, 'token must be a string');
+    const direction = body.direction ?? 'both';
+    if (direction !== 'push' && direction !== 'pull' && direction !== 'both') throw new HttpError(400, 'direction must be push, pull or both');
+    let protocol: string;
+    try { protocol = new URL(body.url).protocol; } catch { throw new HttpError(400, 'url must be a valid http(s) URL'); }
+    if (!['http:', 'https:'].includes(protocol)) throw new HttpError(400, 'url must be http(s)');
+    try { return await syncDocuments(store, body.url, body.token, direction, req.user); }
+    catch (e) { throw new HttpError(502, `Sync failed: ${(e as Error).message}`); }
+  });
+
+  // --- monitors (database polling) -----------------------------------------------------------------
+  const monitors = new Monitors(join(dataDir, 'monitors.json'),
+    async (c) => {
+      const stored = store.get(c.documentId);
+      if (!stored) throw new Error(`Document not found: ${c.documentId}`);
+      return recordsForDocument(stored.document, loadOpts);
+    },
+    async (c, rows) => {
+      await doPrint({ documentId: c.documentId, format: c.format, records: rows, failover: c.target ? [c.target] : undefined }, `monitor:${c.id}`);
+    });
+  app.get('/api/monitors', async (req) => { need(req, 'operator'); return monitors.list(); });
+  app.post('/api/monitors/start', async (req) => {
+    need(req, 'admin');
+    const c = req.body as Partial<MonitorConfig> & { intervalSec?: unknown };
+    if (typeof c.id !== 'string' || typeof c.documentId !== 'string' || typeof c.keyField !== 'string' || !c.id || !c.documentId || !c.keyField) {
+      throw new HttpError(400, 'id, documentId and keyField must be strings');
+    }
+    if (c.intervalSec !== undefined && (typeof c.intervalSec !== 'number' || !Number.isFinite(c.intervalSec) || c.intervalSec <= 0)) {
+      throw new HttpError(400, 'intervalSec must be a positive number');
+    }
+    if (!store.get(c.documentId)) throw new HttpError(404, `Document not found: ${c.documentId}`);
+    const state = await monitors.start({ intervalSec: 30, ...c } as MonitorConfig);
+    return state;
+  });
+  app.post('/api/monitors/:id/poll', async (req) => {
+    need(req, 'operator');
+    return { printed: await monitors.poll((req.params as { id: string }).id) };
+  });
+  app.post('/api/monitors/:id/stop', async (req) => { need(req, 'admin'); return { stopped: monitors.stop((req.params as { id: string }).id) }; });
+  app.delete('/api/monitors/:id', async (req) => { need(req, 'admin'); return { stopped: monitors.stop((req.params as { id: string }).id) }; });
+
+  // --- forms, GS1, i18n, encryption ---------------------------------------------------------
+  app.post('/api/forms/validate', async (req) => {
+    const body = req.body as { form?: { fields: [] }; values?: Record<string, string | number | boolean> };
+    if (!Array.isArray(body.form?.fields)) throw new HttpError(400, 'form with fields is required');
+    // validateForm dereferences each field, so a malformed definition would be a 500 instead of a clear refusal.
+    const fields = body.form!.fields as unknown[];
+    if (fields.some((f) => !isRecord(f) || typeof f.name !== 'string')) {
+      throw new HttpError(400, 'form.fields must be a list of objects with a string name');
+    }
+    if (body.values !== undefined && !isRecord(body.values)) throw new HttpError(400, 'values must be an object');
+    return { errors: validateForm(body.form, body.values ?? {}) };
+  });
+  app.post('/api/gs1/encode', async (req) => {
+    const values = (req.body as { values?: unknown }).values ?? {};
+    if (!isRecord(values) || !Object.values(values).every((v) => typeof v === 'string' || typeof v === 'number')) {
+      throw new HttpError(400, 'values must map AIs to strings');
+    }
+    return { data: encodeGS1(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)]))) };
+  });
+  app.post('/api/gs1/parse', async (req) => ({ values: parseGS1((req.body as { data?: string }).data ?? '') }));
+  app.post('/api/i18n/export', async (req) => {
+    const body = req.body as { phrases?: Record<string, Record<string, string>>; sourceLang?: string };
+    return { tmx: toTMX(body.phrases ?? {}, { sourceLang: body.sourceLang }) };
+  });
+  app.post('/api/i18n/import', async (req) => {
+    const tmx = (req.body as { tmx?: unknown }).tmx;
+    if (tmx !== undefined && typeof tmx !== 'string') throw new HttpError(400, 'tmx must be a string');
+    return { phrases: parseTMX(tmx ?? '') };
+  });
+  app.post('/api/documents/encrypt', async (req) => {
+    const body = req.body as { document?: unknown; password?: unknown };
+    if (typeof body.password !== 'string' || !body.password) throw new HttpError(400, 'password must be a non-empty string');
+    return { payload: encryptDocument(JSON.stringify(asDoc(body.document)), body.password) };
+  });
+  app.post('/api/documents/decrypt', async (req) => {
+    const body = req.body as { payload?: unknown; password?: unknown };
+    if (typeof body.payload !== 'string' || typeof body.password !== 'string' || !body.payload || !body.password) {
+      throw new HttpError(400, 'payload and password must be strings');
+    }
+    try { return { document: asDoc(decryptDocument(body.payload, body.password)) }; }
+    catch (e) { if (e instanceof DocumentError) throw e; throw new HttpError(401, 'Wrong password or corrupted payload'); }
+  });
+
+  // --- data ----------------------------------------------------------------------------------
+  app.post('/api/data/query', async (req) => {
+    need(req, 'operator');
+    const records = await loadRecords(docFrom(req.body as PrintBody));
+    return { count: records.length, records: records.slice(0, 1000) };
+  });
+
+  // --- printing -----------------------------------------------------------------------------
+  app.post('/api/print', async (req) => { need(req, 'operator'); return doPrint(req.body as PrintBody, req.user); });
+  app.get('/api/reprints', async (req) => store.printHistory().list(Number((req.query as { limit?: string }).limit ?? 50)));
+  app.post('/api/reprints/:id', async (req) => {
+    need(req, 'operator');
+    const job = store.printHistory().find((req.params as { id: string }).id);
+    if (!job?.document || !job.targetSpec) throw new HttpError(404, 'Print job not found');
+    return doPrint(
+      { document: job.document, format: job.format, records: job.records, copies: job.copies, failover: [job.targetSpec], printPassword: (req.body as { printPassword?: string } | undefined)?.printPassword },
+      req.user,
+      { index: job.index ?? 0, now: job.renderedAt ? new Date(job.renderedAt) : new Date(job.at) },
+    );
+  });
+
+  // --- integrations: File Drop and TCP socket --------------------------------------------------
+  type Trigger = { documentId: string; format?: PrintFormat; target?: PrinterTarget };
+  const triggerPrint = (t: Trigger, records: Record<string, unknown>[], source: string) =>
+    doPrint({ documentId: t.documentId, format: t.format, records, failover: t.target ? [t.target] : undefined }, source)
+      .catch((e: unknown) => store.auditLog().record({ user: source, action: 'print-failed', documentId: t.documentId, detail: String(e) }));
+
+  app.post('/api/watch/start', async (req) => {
+    need(req, 'admin');
+    const body = req.body as Trigger & { id?: unknown; directory?: unknown };
+    if (typeof body.documentId !== 'string' || !body.documentId || !store.get(body.documentId)) throw new HttpError(400, 'documentId of a stored document is required');
+    if (body.id !== undefined && typeof body.id !== 'string') throw new HttpError(400, 'id must be a string');
+    if (body.directory !== undefined && typeof body.directory !== 'string') throw new HttpError(400, 'directory must be a string');
+    const directory = resolve(dataDir, body.directory ?? 'drop');
+    if (directory !== dataDir && !directory.startsWith(dataDir + sep)) throw new HttpError(400, 'directory must be inside the data directory');
+    mkdirSync(directory, { recursive: true });
+    const id = body.id ?? `watch-${watchers.size + 1}`;
+    watchers.get(id)?.close();
+    watchers.set(id, watchFileDrop({
+      directory,
+      extensions: ['.csv', '.json'],
+      onFile: (path, contents) => {
+        const text = contents.toString('utf8');
+        const records = path.toLowerCase().endsWith('.json')
+          ? ((p) => (Array.isArray(p) ? p : [p]))(JSON.parse(text))
+          : parseDelimited(text, ',');
+        void triggerPrint(body, records, `file-drop:${id}`);
+      },
+    }));
+    return { id, directory };
+  });
+  app.post('/api/watch/stop', async (req) => {
+    need(req, 'admin');
+    const id = (req.body as { id?: string }).id ?? '';
+    const w = watchers.get(id);
+    w?.close();
+    watchers.delete(id);
+    return { stopped: !!w };
+  });
+  app.post('/api/socket/start', async (req) => {
+    need(req, 'admin');
+    const body = req.body as Trigger & { port?: unknown; host?: unknown };
+    if (typeof body.port !== 'number' || !Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+      throw new HttpError(400, 'port must be an integer from 1 to 65535');
+    }
+    if (body.host !== undefined && typeof body.host !== 'string') throw new HttpError(400, 'host must be a string');
+    socketServer?.close();
+    socketServer = undefined;
+    // Each line: a JSON record, a JSON array of records, or {"documentId":…, "records":[…]}
+    try {
+      socketServer = await startSocketTrigger({
+        port: body.port,
+        host: body.host ?? '127.0.0.1',
+        onLine: async (line) => {
+          try {
+            const msg = JSON.parse(line) as Record<string, unknown> | Record<string, unknown>[];
+            const records = Array.isArray(msg) ? msg : (msg.records as Record<string, unknown>[] | undefined) ?? [msg];
+            const docId = !Array.isArray(msg) && typeof msg.documentId === 'string' ? msg.documentId : body.documentId;
+            if (!docId) return 'ERR no documentId';
+            await triggerPrint({ ...body, documentId: docId }, records, 'socket');
+            return 'OK';
+          } catch (e) {
+            return `ERR ${e instanceof Error ? e.message : String(e)}`;
+          }
+        },
+      });
+    } catch (e) {
+      throw new HttpError(400, `Could not listen on port ${body.port}: ${(e as Error).message}`);
+    }
+    return { port: body.port };
+  });
+  app.post('/api/socket/stop', async (req) => {
+    need(req, 'admin');
+    socketServer?.close();
+    socketServer = undefined;
+    return { stopped: true };
+  });
+
+  // --- static web UI with SPA fallback ---------------------------------------------------------
+  const webDir = findWebDir(options.webDir);
+  if (webDir) {
+    void app.register(fastifyStatic, { root: webDir, prefix: '/', maxAge: '1h', immutable: false });
+    const indexHtml = readFileSync(join(webDir, 'index.html'));
+    app.setNotFoundHandler((req, reply) => {
+      if (req.method === 'GET' && !req.url.startsWith('/api/')) return reply.type('text/html').send(indexHtml);
+      return reply.code(404).send({ error: 'Not found' });
+    });
+  }
+
+  app.setErrorHandler((error: Error & { statusCode?: number; code?: string; validation?: unknown }, _req, reply: FastifyReply) => {
+    const status = error.statusCode ?? (error instanceof DocumentError || error instanceof SyntaxError ? 400 : 500);
+    if (status >= 500) app.log.error(error);
+    void reply.code(status).send({
+      error: status >= 500 && !(error.statusCode) ? `Internal error: ${error.message}` : error.message,
+      ...(error instanceof HttpError && error.code ? { code: error.code } : {}),
+      ...(error instanceof ConflictError ? { code: 'CONFLICT', currentRev: error.current } : {}),
+      ...(error instanceof TransitionError ? { code: 'TRANSITION' } : {}),
+    });
+  });
+
+  app.addHook('onClose', async () => {
+    monitors.stopAll();
+    for (const w of watchers.values()) w.close();
+    socketServer?.close();
+    await Promise.all([connections.close(), mailer.close()]);
+  });
+
+  return app;
+}
+
+/** Start with environment configuration; refuses insecure network exposure. */
+export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string } = {}) {
+  const host = opts.host ?? process.env.HOST ?? '127.0.0.1';
+  const tokens = parseTokens(process.env.OPENLABEL_TOKENS ?? (process.env.OPENLABEL_TOKEN ? `${process.env.OPENLABEL_TOKEN}:admin` : ''));
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host) && !Object.keys(tokens).length) {
+    console.warn(`Listening on ${host} without OPENLABEL_TOKENS: the API only answers loopback clients.`);
+  }
+  const app = buildServer({
+    dataDir: opts.dataDir, webDir: opts.webDir, tokens,
+    requireApproval: process.env.OPENLABEL_REQUIRE_APPROVAL === '1',
+    fourEyes: process.env.OPENLABEL_FOUR_EYES === '1',
+    allowHosts: (process.env.OPENLABEL_REST_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+  });
+  const port = opts.port ?? Number(process.env.PORT ?? 3000);
+  await app.listen({ port, host });
+  return { app, url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${(app.server.address() as { port: number }).port}` };
+}
+
+export { DocumentStore } from './store.js';
+export { syncDocuments } from './sync.js';

@@ -1,0 +1,194 @@
+import { unlink, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { LabelDocument, RenderOptions } from './types.js';
+import { renderBatch, renderEachPNG } from './output.js';
+import { printWindows } from './windows.js';
+import { normalizeCopies } from './units.js';
+
+export type PrintFormat = 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
+
+export interface PrinterTarget {
+  transport: 'tcp' | 'cups' | 'windows' | 'file';
+  host?: string;
+  port?: number;
+  name?: string;
+  path?: string;
+}
+
+export interface PrintOptions extends RenderOptions {
+  transport?: 'tcp' | 'cups' | 'windows' | 'file';
+  host?: string;
+  port?: number;
+  printer?: string;
+  path?: string;
+  /** Print every record in this list as one job (batch printing). */
+  records?: Record<string, unknown>[];
+  /** Ordered printers to try; later ones are used if earlier ones fail. */
+  failover?: PrinterTarget[];
+  /** Reject file targets outside this directory (server sandbox). */
+  fileRoot?: string;
+}
+
+export interface PrintJobRecord {
+  id: string;
+  at: string;
+  documentId: string;
+  documentName: string;
+  format: PrintFormat;
+  transport: string;
+  target?: string;
+  copies: number;
+  labels: number;
+  records?: Record<string, unknown>[];
+  /** Kept so the job can be reprinted exactly. */
+  document?: LabelDocument;
+  targetSpec?: PrinterTarget;
+  /** First serial index and the clock used for dates, so a reprint shows the same values. */
+  index?: number;
+  renderedAt?: string;
+}
+
+const RAW_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl']);
+
+function run(cmd: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (d) => { err += String(d); });
+    child.on('error', reject);
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} failed (${code}): ${err.trim()}`))));
+  });
+}
+
+/** Send bytes to a network printer on raw port 9100 in a single connection. */
+export function printRawTCP(bytes: Buffer, host: string, port = 9100, timeoutMs = 15_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host, port });
+    socket.setTimeout(timeoutMs, () => socket.destroy(new Error(`Printer ${host}:${port} timed out`)));
+    socket.once('error', reject);
+    socket.once('connect', () => socket.end(bytes));
+    socket.once('close', (hadError) => { if (!hadError) resolve(); });
+  });
+}
+
+/** `labels.png` → `labels-2.png` for the 2nd image of a batch. */
+const numbered = (path: string, n: number, total: number) => (total < 2 ? path : path.replace(/(\.[^./\\]*)?$/, (ext) => `-${n + 1}${ext}`));
+
+/**
+ * Send a job. `parts` is one payload, except PNG which has one image per record.
+ * Copies: printer languages embed them (^PQ / P / PRINT) and PDF has one page per copy,
+ * so those are sent once; a PNG is a single picture, so copies are requested per image.
+ */
+async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number, target: PrinterTarget, fileRoot?: string): Promise<void> {
+  const imageCopies = format === 'png' ? copies : 1;
+  if (target.transport === 'tcp') {
+    if (!target.host) throw new Error('TCP transport requires a host');
+    for (const bytes of parts) for (let c = 0; c < imageCopies; c++) await printRawTCP(bytes, target.host, target.port ?? 9100);
+    return;
+  }
+  if (target.transport === 'windows') {
+    if (!target.name) throw new Error('Windows transport requires a printer name');
+    const ext = format === 'pdf' ? 'pdf' : format === 'png' ? 'png' : 'prn';
+    // The shell's PrintTo verb has no copies argument, so each image copy is its own job.
+    for (const bytes of parts) for (let c = 0; c < imageCopies; c++) await printWindows(bytes, target.name, RAW_FORMATS.has(format), ext);
+    return;
+  }
+  if (target.transport === 'cups') {
+    const ext = format === 'pdf' ? 'pdf' : format === 'png' ? 'png' : 'prn';
+    for (const [i, bytes] of parts.entries()) {
+      const file = join(tmpdir(), `openlabel-${process.pid}-${Date.now()}-${i}.${ext}`);
+      await writeFile(file, bytes);
+      try {
+        const args: string[] = [];
+        if (target.name) args.push('-d', target.name);
+        if (RAW_FORMATS.has(format)) args.push('-o', 'raw');
+        else if (imageCopies > 1) args.push('-n', String(imageCopies));
+        args.push(file);
+        await run('lp', args);
+      } finally {
+        await unlink(file).catch(() => undefined);
+      }
+    }
+    return;
+  }
+  if (!target.path) throw new Error('File transport requires a path');
+  let base = target.path;
+  if (fileRoot) {
+    const { resolve, sep } = await import('node:path');
+    base = resolve(fileRoot, target.path);
+    if (base !== resolve(fileRoot) && !base.startsWith(resolve(fileRoot) + sep)) throw new Error('File path is outside the allowed output directory');
+  }
+  for (const [i, bytes] of parts.entries()) await writeFile(numbered(base, i, parts.length), bytes);
+}
+
+const newJobId = () => globalThis.crypto?.randomUUID?.() ?? `job-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+/** Print one record or a batch, trying each target in order (printer failover). */
+export async function printLabel(doc: LabelDocument, format: PrintFormat, options: PrintOptions = {}): Promise<PrintJobRecord> {
+  const requested: PrinterTarget[] = options.failover?.length
+    ? options.failover
+    : [{ transport: options.transport ?? 'file', host: options.host, port: options.port, name: options.printer, path: options.path }];
+  // A file target without a name uses the caller's default path (the server derives it from the label name).
+  const targets = requested.map((t) => (t.transport === 'file' && !t.path && options.path ? { ...t, path: options.path } : t));
+  // An explicit empty batch (a data source or filter that returned nothing) prints nothing.
+  if (options.records && !options.records.length) throw new Error('No records to print');
+  const records = options.records ?? [options.record ?? {}];
+  const copies = normalizeCopies(options.copies);
+  const now = options.now ?? new Date();
+  const renderOpts = { ...options, copies, now };
+  const parts = format === 'png'
+    ? await renderEachPNG(doc, records, renderOpts)
+    : [((d) => (Buffer.isBuffer(d) ? d : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, renderOpts))];
+
+  const errors: string[] = [];
+  for (const target of targets) {
+    try {
+      await sendToTarget(parts, format, copies, target, options.fileRoot);
+      // A PNG file holds one picture: copies only exist once it reaches a printer.
+      const fileImages = format === 'png' && target.transport === 'file';
+      return {
+        id: newJobId(),
+        at: new Date().toISOString(),
+        documentId: doc.id,
+        documentName: doc.name,
+        format,
+        transport: target.transport,
+        target: target.host ? `${target.host}:${target.port ?? 9100}` : target.name ?? target.path,
+        copies: fileImages ? 1 : copies,
+        labels: records.length * (fileImages ? 1 : copies),
+        records,
+        document: doc,
+        targetSpec: target,
+        index: options.index ?? 0,
+        renderedAt: now.toISOString(),
+      };
+    } catch (e) {
+      errors.push(`${target.transport}:${target.host ?? target.name ?? target.path ?? ''} → ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  throw new Error(`All printers failed: ${errors.join('; ')}`);
+}
+
+/** Bounded print history enabling reprint (BarTender's Reprint Console). */
+export class PrintHistory {
+  private jobs: PrintJobRecord[] = [];
+  constructor(private limit = 200) {}
+
+  add(job: PrintJobRecord): void {
+    this.jobs.push(job);
+    if (this.jobs.length > this.limit) this.jobs.splice(0, this.jobs.length - this.limit);
+  }
+
+  /** Summaries without the stored document, for listing. */
+  list(limit = 50): Omit<PrintJobRecord, 'document' | 'records'>[] {
+    const n = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+    return n ? this.jobs.slice(-n).reverse().map(({ document: _d, records: _r, ...rest }) => rest) : [];
+  }
+
+  find(id: string): PrintJobRecord | undefined {
+    return this.jobs.find((j) => j.id === id);
+  }
+}

@@ -1,0 +1,181 @@
+import type { PDFDocument } from 'pdf-lib';
+import type { LabelDocument, RenderFormat, RenderOptions } from './types.js';
+import { renderSVG, sheetSizeMM } from './render.js';
+import { toZPL, toEPL, toTSPL } from './printer-languages.js';
+import { defaultFontFamily, labelFontFiles } from './fonts.js';
+import { encodeBMP, encodePBM, encodeTIFF, toBitmap1, type Raster } from './encoders.js';
+import { needsBitmap } from './printer-languages.js';
+import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
+import { normalizeCopies, normalizeDpi, sheetGrid } from './units.js';
+
+// Native rasteriser and PDF writer load on first use, so the CLI, ZPL output and an
+// idle server never pay for them.
+let resvg: Promise<typeof import('@resvg/resvg-js')> | undefined;
+const Resvg = async () => (await (resvg ??= import('@resvg/resvg-js'))).Resvg;
+const pdfLib = () => import('pdf-lib');
+
+export type { RenderFormat };
+
+export function renderText(doc: LabelDocument, format: RenderFormat, options: RenderOptions = {}): string {
+  switch (format) {
+    case 'svg': return renderSVG(doc, options);
+    case 'zpl': return toZPL(doc, options);
+    case 'epl': return toEPL(doc, options);
+    case 'tspl': return toTSPL(doc, options);
+    default: throw new Error(`Format ${format} is binary`);
+  }
+}
+
+/**
+ * Rasterize to PNG. The SVG is laid out at 96 dpi (CSS px) and resvg scales it
+ * by dpi/96, so a 100 mm label at 300 dpi is exactly 1181 px wide.
+ */
+/** Largest raster we will allocate: 50 megapixels ≈ 200 MB RGBA. */
+export const MAX_RASTER_PIXELS = 50_000_000;
+
+async function rasterize(doc: LabelDocument, options: RenderOptions) {
+  const dpi = normalizeDpi(options.dpi, 300);
+  const grid = sheetGrid(doc.page, options.single);
+  const w = Math.ceil((grid.width * dpi) / 25.4), h = Math.ceil((grid.height * dpi) / 25.4);
+  if (w * h > MAX_RASTER_PIXELS) {
+    throw new Error(`Output would be ${w}×${h} pixels (limit ${MAX_RASTER_PIXELS}); lower the dpi`);
+  }
+  const svg = renderSVG(doc, { ...options, dpi: 96 });
+  const fontFiles = labelFontFiles();
+  const r = new (await Resvg())(svg, {
+    fitTo: { mode: 'zoom', value: dpi / 96 },
+    font: fontFiles.length
+      ? { loadSystemFonts: false, fontFiles, defaultFontFamily: defaultFontFamily(), sansSerifFamily: defaultFontFamily() }
+      : { loadSystemFonts: true },
+  });
+  return r.render();
+}
+
+export async function renderPNG(doc: LabelDocument, options: RenderOptions = {}): Promise<Buffer> {
+  return Buffer.from((await rasterize(doc, options)).asPng());
+}
+
+/** Raw RGBA pixels at the requested dpi. */
+export async function renderRaster(doc: LabelDocument, options: RenderOptions = {}): Promise<Raster> {
+  const img = await rasterize(doc, options);
+  return { width: img.width, height: img.height, rgba: new Uint8Array(img.pixels) };
+}
+
+/**
+ * Rasterise the objects ZPL cannot draw (images, symbols, preset shapes) into 1-bit bitmaps
+ * at printer resolution, keyed by object id, ready for `^GFA`.
+ */
+export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = {}): Promise<Record<string, import('./types.js').Bitmap1>> {
+  const dpi = normalizeDpi(options.dpi, 203);
+  const ctx = contextFor(doc, options);
+  const out: Record<string, import('./types.js').Bitmap1> = {};
+  for (const o of effectiveObjects(doc, ctx, options.side)) {
+    if (!needsBitmap(o) || !isObjectVisible(o, ctx)) continue;
+    const solo: LabelDocument = {
+      ...doc,
+      page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
+      objects: [{ ...o, x: 0, y: 0, rotation: 0, rules: undefined } as typeof o],
+      templates: undefined,
+    };
+    out[o.id] = toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined }));
+  }
+  return out;
+}
+
+const FORMAT_DPI: Partial<Record<RenderFormat, number>> = { jpg: 300, bmp: 300, tiff: 300, pbm: 300 };
+
+async function renderBinary(doc: LabelDocument, format: RenderFormat, options: RenderOptions): Promise<Buffer | undefined> {
+  const dpi = normalizeDpi(options.dpi, FORMAT_DPI[format] ?? 300);
+  if (format === 'jpg') {
+    const raster = await renderRaster(doc, { ...options, dpi });
+    const jpeg = await import('jpeg-js');
+    // Flatten transparency onto white; JPEG has no alpha.
+    const px = new Uint8Array(raster.rgba);
+    for (let i = 0; i < px.length; i += 4) {
+      const a = px[i + 3]! / 255;
+      for (let k = 0; k < 3; k++) px[i + k] = Math.round(px[i + k]! * a + 255 * (1 - a));
+      px[i + 3] = 255;
+    }
+    return Buffer.from(jpeg.encode({ data: px, width: raster.width, height: raster.height }, 92).data);
+  }
+  if (format === 'bmp') return Buffer.from(encodeBMP(await renderRaster(doc, { ...options, dpi })));
+  if (format === 'tiff') return Buffer.from(encodeTIFF(await renderRaster(doc, { ...options, dpi }), dpi));
+  if (format === 'pbm') return Buffer.from(encodePBM(await renderRaster(doc, { ...options, dpi })));
+  return undefined;
+}
+
+async function addPdfPage(pdf: PDFDocument, doc: LabelDocument, options: RenderOptions): Promise<void> {
+  const dpi = normalizeDpi(options.dpi, 300);
+  const png = await renderPNG(doc, { ...options, dpi: dpi > 96 ? dpi : 300 });
+  const img = await pdf.embedPng(png);
+  const size = sheetSizeMM(doc, options.single);
+  const page = pdf.addPage([(size.width * 72) / 25.4, (size.height * 72) / 25.4]);
+  page.drawImage(img, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
+}
+
+/** Single-page PDF at print resolution. */
+export async function renderPDF(doc: LabelDocument, options: RenderOptions = {}): Promise<Buffer> {
+  const pdf = await (await pdfLib()).PDFDocument.create();
+  await addPdfPage(pdf, doc, options);
+  return Buffer.from(await pdf.save());
+}
+
+export async function render(doc: LabelDocument, format: RenderFormat, options: RenderOptions = {}): Promise<string | Buffer> {
+  if (format === 'png') return renderPNG(doc, options);
+  if (format === 'pdf') return renderPDF(doc, options);
+  const bin = await renderBinary(doc, format, options);
+  if (bin) return bin;
+  if (format === 'zpl' && !options.bitmaps) {
+    return renderText(doc, format, { ...options, bitmaps: await buildBitmaps(doc, options) });
+  }
+  return renderText(doc, format, options);
+}
+
+export const BINARY_FORMATS: RenderFormat[] = ['png', 'pdf', 'jpg', 'bmp', 'tiff', 'pbm'];
+
+const batchOptions = (options: RenderOptions, list: Record<string, unknown>[]) =>
+  (record: Record<string, unknown>, index: number): RenderOptions => ({
+    ...options, record, records: list, index: (options.index ?? 0) + index, count: list.length,
+  });
+
+/**
+ * Batch output for many records: printer languages are concatenated into one job,
+ * PDF gets one page per record (and copy), SVG/PNG return the first record
+ * (use `renderEachPNG` for one image per record).
+ */
+export async function renderBatch(
+  doc: LabelDocument,
+  format: RenderFormat,
+  records: Record<string, unknown>[],
+  options: RenderOptions = {},
+): Promise<string | Buffer> {
+  const list = records.length ? records : [{}];
+  const at = batchOptions(options, list);
+  if (format === 'zpl' || format === 'epl' || format === 'tspl') {
+    // Bitmaps depend on the record (e.g. a bound image), so they are built per record for ZPL.
+    const parts: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const o = at(list[i]!, i);
+      parts.push(renderText(doc, format, format === 'zpl' ? { ...o, bitmaps: await buildBitmaps(doc, o) } : o));
+    }
+    return parts.join('\n');
+  }
+  if (format === 'pdf') {
+    const pdf = await (await pdfLib()).PDFDocument.create();
+    const copies = normalizeCopies(options.copies);
+    for (let i = 0; i < list.length; i++) {
+      for (let c = 0; c < copies; c++) await addPdfPage(pdf, doc, at(list[i]!, i));
+    }
+    return Buffer.from(await pdf.save());
+  }
+  return render(doc, format, at(list[0]!, 0));
+}
+
+/** One PNG per record (an image holds one label, so a batch is several images). */
+export async function renderEachPNG(doc: LabelDocument, records: Record<string, unknown>[], options: RenderOptions = {}): Promise<Buffer[]> {
+  const list = records.length ? records : [{}];
+  const at = batchOptions(options, list);
+  const out: Buffer[] = [];
+  for (let i = 0; i < list.length; i++) out.push(await renderPNG(doc, at(list[i]!, i)));
+  return out;
+}

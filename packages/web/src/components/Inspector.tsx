@@ -1,0 +1,492 @@
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import {
+  MAX_DIMENSION_MM, MAX_GRID, SHAPE_KINDS, SYMBOLOGIES, SYMBOL_LIBRARY, toMm, validateBarcodeData, type BarcodeObject, type ImageObject, type LabelObject,
+  type ObjectRule, type ShapeKind, type ShapeObject, type SymbolObject, type TableObject, type TextObject, type Unit,
+} from '@openlabel/core';
+import { api, useStore, type Tab } from '../store';
+import { COMMON_FONTS, loadServerFonts, uploadFont, type ServerFont } from '../fonts';
+import { useT } from '../i18n';
+import { ColorField, Field, Icon, IconButton, NumberField, Select, TextField, Toggle } from '../ui';
+import { DataTab } from './DataTab';
+
+const FAMILIES: Record<string, string> = { linear: 'Linear', stacked: 'Stacked', '2d': '2D', postal: 'Postal' };
+
+export function Inspector() {
+  const tab = useStore((s) => s.tab);
+  const set = useStore((s) => s.set);
+  const t = useT();
+  const tabs: [Tab, string, string][] = [['design', t('Design'), 'design'], ['data', t('Data'), 'data'], ['layers', t('Layers'), 'layers']];
+  return (
+    <aside class="inspector">
+      <nav class="tabs" role="tablist">
+        {tabs.map(([id, label, icon]) => (
+          <button key={id} role="tab" aria-selected={tab === id} class={tab === id ? 'active' : ''} onClick={() => set({ tab: id })}>
+            <Icon name={icon} size={15} /> {label}
+          </button>
+        ))}
+      </nav>
+      <div class="inspector-body">
+        {tab === 'design' && <DesignTab />}
+        {tab === 'data' && <DataTab />}
+        {tab === 'layers' && <LayersTab />}
+      </div>
+    </aside>
+  );
+}
+
+function DesignTab() {
+  const doc = useStore((s) => s.doc);
+  const selected = useStore((s) => s.selected);
+  const objects = doc.objects.filter((o) => selected.includes(o.id));
+  if (objects.length === 1) return <ObjectPanel o={objects[0]!} />;
+  if (objects.length > 1) return <MultiPanel count={objects.length} />;
+  return <PagePanel />;
+}
+
+function AlignBar() {
+  const align = useStore((s) => s.align);
+  return (
+    <div class="btn-row">
+      <IconButton icon="alignL" label="Align left" onClick={() => align('left')} />
+      <IconButton icon="alignC" label="Centre horizontally" onClick={() => align('hcenter')} />
+      <IconButton icon="alignR" label="Align right" onClick={() => align('right')} />
+      <IconButton icon="alignT" label="Align top" onClick={() => align('top')} />
+      <IconButton icon="alignM" label="Centre vertically" onClick={() => align('vcenter')} />
+      <IconButton icon="alignB" label="Align bottom" onClick={() => align('bottom')} />
+    </div>
+  );
+}
+
+function MultiPanel({ count }: { count: number }) {
+  const s = useStore.getState;
+  return (
+    <section>
+      <h3>{count} objects selected</h3>
+      <AlignBar />
+      <div class="btn-row">
+        <button class="btn" onClick={() => s().duplicateSelected()}><Icon name="copy" size={15} /> Duplicate</button>
+        <button class="btn danger" onClick={() => s().removeSelected()}><Icon name="trash" size={15} /> Delete</button>
+      </div>
+    </section>
+  );
+}
+
+function PagePanel() {
+  const doc = useStore((s) => s.doc);
+  const { patchPage, patchDoc } = useStore.getState();
+  const t = useT();
+  const p = doc.page;
+  const margin = { top: p.margin?.top ?? 0, right: p.margin?.right ?? 0, bottom: p.margin?.bottom ?? 0, left: p.margin?.left ?? 0 };
+  const gap = { horizontal: p.gap?.horizontal ?? 0, vertical: p.gap?.vertical ?? 0 };
+  const columns = p.columns ?? 1, rows = p.rows ?? 1;
+  const sheet = columns * rows > 1;
+  // The designer must not create a page the server's validator rejects (lost on reload/save).
+  const maxDim = MAX_DIMENSION_MM / toMm(1, p.unit);
+  const minDim = 1 / toMm(1, p.unit); // one millimetre, expressed in the page's unit
+  const [pw, setPw] = useState('');
+  return (
+    <>
+      <section>
+        <h3>{t('Document')}</h3>
+        <TextField label={t('Name')} value={doc.name} onChange={(v) => patchDoc({ name: v }, 'name')} wide />
+      </section>
+      <section>
+        <h3>{t('Label size')}</h3>
+        <div class="grid2">
+          <NumberField label={t('Width')} suffix={p.unit} value={p.width} min={minDim} max={maxDim} onChange={(v) => patchPage({ width: v })} />
+          <NumberField label={t('Height')} suffix={p.unit} value={p.height} min={minDim} max={maxDim} onChange={(v) => patchPage({ height: v })} />
+          <Select<Unit> label={t('Units')} value={p.unit} options={[['mm', 'Millimetres'], ['in', 'Inches'], ['pt', 'Points'], ['px', 'Pixels (96 dpi)']]} onChange={(v) => {
+            // Same physical label, new unit: convert every page measurement.
+            const k = toMm(1, p.unit) / toMm(1, v);
+            const c = (n: number) => +(n * k).toFixed(4);
+            patchPage({
+              unit: v, width: c(p.width), height: c(p.height),
+              margin: { top: c(margin.top), right: c(margin.right), bottom: c(margin.bottom), left: c(margin.left) },
+              gap: { horizontal: c(gap.horizontal), vertical: c(gap.vertical) },
+            });
+          }} />
+          <ColorField label={t('Background')} value={p.background} onChange={(v) => patchPage({ background: v })} />
+        </div>
+      </section>
+      <section>
+        <h3>{t('Sheet layout')}</h3>
+        <div class="grid2">
+          <NumberField label={t('Columns')} value={columns} step={1} min={1} max={MAX_GRID} onChange={(v) => patchPage({ columns: Math.round(v) })} />
+          <NumberField label={t('Rows')} value={rows} step={1} min={1} max={MAX_GRID} onChange={(v) => patchPage({ rows: Math.round(v) })} />
+          <NumberField label={t('Gap across')} suffix={p.unit} value={gap.horizontal} min={0} max={maxDim} onChange={(v) => patchPage({ gap: { ...gap, horizontal: v } })} />
+          <NumberField label={t('Gap down')} suffix={p.unit} value={gap.vertical} min={0} max={maxDim} onChange={(v) => patchPage({ gap: { ...gap, vertical: v } })} />
+        </div>
+        {(sheet || margin.top || margin.right || margin.bottom || margin.left) && (
+          <>
+            <h3 style="margin-top:12px">{t('Margins')}</h3>
+            <div class="grid2">
+              {(['top', 'right', 'bottom', 'left'] as const).map((side) => (
+                <NumberField key={side} label={side[0]!.toUpperCase() + side.slice(1)} suffix={p.unit} value={margin[side]} min={0} max={maxDim} onChange={(v) => patchPage({ margin: { ...margin, [side]: v } })} />
+              ))}
+            </div>
+          </>
+        )}
+      </section>
+      <section>
+        <h3>{t('Printing')}</h3>
+        <Toggle label={t('Two-sided (front and back)')} checked={p.sides === 2} onChange={(v) => patchPage({ sides: v ? 2 : 1 })} />
+        <Toggle label={t('White on black')} checked={!!p.invert} onChange={(v) => patchPage({ invert: v })} />
+      </section>
+      <section>
+        <h3>Print protection</h3>
+        <p class="hint">{doc.security?.printPassword ? 'Operators must enter a password to print this label.' : 'Anyone who can print may print this label.'}</p>
+        <div class="grid2">
+          <Field label="Print password"><input type="password" autoComplete="new-password" value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></Field>
+          <div class="btn-row" style="align-self:end;margin:0 0 8px">
+            <button class="btn small" disabled={!pw} onClick={async () => {
+              try { const r = await api<{ hash: string }>('/api/security/hash', { password: pw }); patchDoc({ security: { ...doc.security, printPassword: r.hash } }, 'security'); setPw(''); useStore.getState().toast('Print password set (stored as a hash)', 'success'); }
+              catch (e) { useStore.getState().toast(`Could not set password: ${(e as Error).message}`, 'error'); }
+            }}>Set</button>
+            {doc.security?.printPassword && <button class="btn small danger" onClick={() => patchDoc({ security: undefined }, 'security')}>Remove</button>}
+          </div>
+        </div>
+      </section>
+      <p class="hint">Tip: pick a tool on the left, then click or drag on the label to place it. Hold <kbd>Alt</kbd> to move without snapping, <kbd>Shift</kbd> to keep proportions while resizing.</p>
+    </>
+  );
+}
+
+function ObjectPanel({ o }: { o: LabelObject }) {
+  const doc = useStore((s) => s.doc);
+  const s = useStore.getState;
+  const up = (patch: Partial<LabelObject>) => s().updateObject(o.id, patch);
+  return (
+    <>
+      <section>
+        <div class="section-head">
+          <h3>{o.type}</h3>
+          <div class="btn-row tight">
+            <IconButton icon={o.locked ? 'lock' : 'unlock'} label={o.locked ? 'Unlock' : 'Lock'} active={o.locked} onClick={() => up({ locked: !o.locked })} />
+            <IconButton icon="copy" label="Duplicate (Ctrl+D)" onClick={() => s().duplicateSelected()} />
+            <IconButton icon="trash" label="Delete (Del)" kind="danger" onClick={() => s().removeSelected()} />
+          </div>
+        </div>
+        <TextField label="Name" value={o.name ?? ''} onChange={(v) => up({ name: v })} wide />
+        <div class="grid2">
+          <NumberField label="X" suffix={o.unit} value={o.x} onChange={(v) => up({ x: v })} />
+          <NumberField label="Y" suffix={o.unit} value={o.y} onChange={(v) => up({ y: v })} />
+          <NumberField label="Width" suffix={o.unit} value={o.width} min={0.1} max={MAX_DIMENSION_MM / toMm(1, o.unit)} onChange={(v) => up({ width: v })} />
+          <NumberField label="Height" suffix={o.unit} value={o.height} min={0.1} max={MAX_DIMENSION_MM / toMm(1, o.unit)} onChange={(v) => up({ height: v })} />
+          <NumberField label="Rotation" suffix="°" value={o.rotation ?? 0} step={90} onChange={(v) => up({ rotation: ((v % 360) + 360) % 360 })} />
+          {doc.page.sides === 2
+            ? <Select label="Side" value={o.side ?? 'front'} options={[['front', 'Front'], ['back', 'Back']]} onChange={(v) => up({ side: v as 'front' | 'back' })} />
+            : <TextField label="Layer" value={o.layer ?? ''} onChange={(v) => up({ layer: v || undefined })} />}
+        </div>
+        <AlignBar />
+      </section>
+      <section>
+        {o.type === 'text' && <TextProps o={o} />}
+        {o.type === 'barcode' && <BarcodeProps o={o} />}
+        {o.type === 'shape' && <ShapeProps o={o} />}
+        {o.type === 'image' && <ImageProps o={o} />}
+        {o.type === 'table' && <TableProps o={o} />}
+        {o.type === 'symbol' && <SymbolProps o={o} />}
+        {o.type === 'rfid' && (
+          <>
+            <h3>RFID</h3>
+            <TextField label="EPC / data (hex, may use {fields})" value={o.data} onChange={(v) => up({ data: v } as never)} mono wide />
+            <Select label="Memory bank" value={o.bank ?? 'epc'} options={[['epc', 'EPC'], ['tid', 'TID'], ['user', 'User']]} onChange={(v) => up({ bank: v } as never)} />
+          </>
+        )}
+      </section>
+      <section>
+        <h3>Behaviour</h3>
+        <TextField label="Show when (e.g. {country} == US)" value={typeof o.visible === 'string' ? o.visible : ''} onChange={(v) => up({ visible: v.trim() ? v : undefined })} mono wide />
+        <Toggle label="Hide when data is empty" checked={!!o.hideIfEmpty} onChange={(v) => up({ hideIfEmpty: v })} />
+        <Toggle label="Invert (white on black)" checked={!!o.invert} onChange={(v) => up({ invert: v })} />
+      </section>
+      <section>
+        <RulesEditor o={o} />
+      </section>
+    </>
+  );
+}
+
+function TextProps({ o }: { o: TextObject }) {
+  const up = (p: Partial<TextObject>) => useStore.getState().updateObject(o.id, p);
+  return (
+    <>
+      <h3>Text</h3>
+      <TextField label="Content — use {field}, {$date[format=YYYY-MM-DD]}, {$serial[start=1;pad=5]}" value={o.text} onChange={(v) => up({ text: v })} multiline wide />
+      <div class="grid2">
+        <FontPicker value={o.fontFamily ?? 'Arial'} onChange={(v) => up({ fontFamily: v })} />
+        <NumberField label="Size" suffix="pt" value={o.fontSize ?? 10} min={2} step={1} onChange={(v) => up({ fontSize: v })} />
+        <ColorField label="Colour" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
+        <NumberField label="Line height" value={o.lineHeight ?? 1.2} step={0.1} min={0.5} onChange={(v) => up({ lineHeight: v })} />
+      </div>
+      <div class="seg" role="group" aria-label="Style">
+        <button class={o.bold ? 'active' : ''} onClick={() => up({ bold: !o.bold })}><b>B</b></button>
+        <button class={o.italic ? 'active' : ''} onClick={() => up({ italic: !o.italic })}><i>I</i></button>
+        <button class={o.underline ? 'active' : ''} onClick={() => up({ underline: !o.underline })}><u>U</u></button>
+        <span class="sep" />
+        {(['left', 'center', 'right'] as const).map((a) => (
+          <button key={a} class={(o.align ?? 'left') === a ? 'active' : ''} title={`Align ${a}`} onClick={() => up({ align: a })}>
+            <Icon name={a === 'left' ? 'alignL' : a === 'center' ? 'alignC' : 'alignR'} size={15} />
+          </button>
+        ))}
+        <span class="sep" />
+        {(['top', 'middle', 'bottom'] as const).map((a) => (
+          <button key={a} class={(o.verticalAlign ?? 'middle') === a ? 'active' : ''} title={`Vertical ${a}`} onClick={() => up({ verticalAlign: a })}>
+            <Icon name={a === 'top' ? 'alignT' : a === 'middle' ? 'alignM' : 'alignB'} size={15} />
+          </button>
+        ))}
+      </div>
+      <Select label="Case" value={o.transform ?? 'none'} options={[['none', 'As typed'], ['upper', 'UPPERCASE'], ['lower', 'lowercase'], ['title', 'Title Case'], ['sentence', 'Sentence case']]} onChange={(v) => up({ transform: v as TextObject['transform'] })} />
+      <Toggle label="Wrap inside box" checked={!!o.wrap} onChange={(v) => up({ wrap: v })} />
+      <Toggle label="Shrink to fit" checked={!!o.shrinkToFit} onChange={(v) => up({ shrinkToFit: v })} />
+    </>
+  );
+}
+
+function BarcodeProps({ o }: { o: BarcodeObject }) {
+  const up = (p: Partial<BarcodeObject>) => useStore.getState().updateObject(o.id, p);
+  const grouped = useMemo(() => Object.entries(FAMILIES).map(([f, label]) => [label, SYMBOLOGIES.filter((s) => s.family === f)] as const), []);
+  const sym = SYMBOLOGIES.find((s) => s.id === o.symbology);
+  const data = o.data ?? '';
+  const warning = data.includes('{') ? null : validateBarcodeData(o.symbology, data);
+  return (
+    <>
+      <h3>Barcode</h3>
+      <Field label="Symbology" wide>
+        <select value={o.symbology} onChange={(e) => {
+          const id = (e.target as HTMLSelectElement).value;
+          const next = SYMBOLOGIES.find((s) => s.id === id);
+          up({ symbology: id, ...(next && validateBarcodeData(id, data) && !data.includes('{') ? { data: next.sample } : {}) });
+        }}>
+          {grouped.map(([label, list]) => (
+            <optgroup key={label} label={label}>{list.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</optgroup>
+          ))}
+        </select>
+      </Field>
+      <TextField label="Data" value={data} onChange={(v) => up({ data: v })} mono wide placeholder={sym?.sample} />
+      {warning && <p class="warn">{warning}</p>}
+      <div class="grid2">
+        <ColorField label="Bars" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
+        <ColorField label="Background" value={o.backgroundColor} allowNone onChange={(v) => up({ backgroundColor: v === 'none' ? undefined : v })} />
+        {sym?.family === '2d'
+          ? <Select label="Error correction" value={o.errorCorrection ?? 'M'} options={[['L', 'L · 7%'], ['M', 'M · 15%'], ['Q', 'Q · 25%'], ['H', 'H · 30%']]} onChange={(v) => up({ errorCorrection: v })} />
+          : <NumberField label="Text size" suffix="pt" value={o.fontSize ?? 8} step={1} min={4} onChange={(v) => up({ fontSize: v })} />}
+      </div>
+      {sym?.family !== '2d' && <Toggle label="Human-readable text" checked={!!o.humanReadable} onChange={(v) => up({ humanReadable: v })} />}
+    </>
+  );
+}
+
+function ShapeProps({ o }: { o: ShapeObject }) {
+  const up = (p: Partial<ShapeObject>) => useStore.getState().updateObject(o.id, p);
+  return (
+    <>
+      <h3>Shape</h3>
+      <div class="grid2">
+        <Select<ShapeKind> label="Shape" value={o.shape} options={SHAPE_KINDS.map((k) => [k, k[0]!.toUpperCase() + k.slice(1)] as [ShapeKind, string])} onChange={(v) => up({ shape: v })} />
+        <Select label="Line style" value={o.lineStyle ?? 'solid'} options={[['solid', 'Solid'], ['dash', 'Dashed'], ['dot', 'Dotted'], ['dashdot', 'Dash-dot']]} onChange={(v) => up({ lineStyle: v as ShapeObject['lineStyle'] })} />
+        {o.shape !== 'line' && <ColorField label="Fill" value={o.fill} allowNone onChange={(v) => up({ fill: v })} />}
+        <ColorField label="Stroke" value={o.stroke ?? '#000000'} allowNone onChange={(v) => up({ stroke: v })} />
+        <NumberField label="Stroke width" suffix="mm" value={o.strokeWidth ?? 0.3} step={0.1} min={0} onChange={(v) => up({ strokeWidth: v })} />
+        {o.shape === 'rect' && <NumberField label="Corner radius" suffix="mm" value={o.radius ?? 0} step={0.5} min={0} onChange={(v) => up({ radius: v })} />}
+      </div>
+    </>
+  );
+}
+
+function ImageProps({ o }: { o: ImageObject }) {
+  const up = (p: Partial<ImageObject>) => useStore.getState().updateObject(o.id, p);
+  const src = o.src ?? '';
+  const f = o.filters ?? {};
+  const setF = (p: Partial<NonNullable<ImageObject['filters']>>) => up({ filters: { ...f, ...p } });
+  return (
+    <>
+      <h3>Image</h3>
+      {/* An embedded image shows a placeholder, not a fake value: typing into "(embedded image)" used to overwrite the picture. */}
+      <TextField label="Source — URL, data URI or {field}" value={src.startsWith('data:') ? '' : src} placeholder={src.startsWith('data:') ? '(embedded image — type a URL or {field} to replace it)' : undefined} onChange={(v) => up({ src: v })} mono wide />
+      <label class="btn file-btn">
+        <Icon name="upload" size={15} /> Embed image…
+        <input type="file" accept="image/*" hidden onChange={(e) => {
+          const input = e.target as HTMLInputElement;
+          const file = input.files?.[0];
+          input.value = '';
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => up({ src: String(reader.result) });
+          reader.onerror = () => useStore.getState().toast(`Could not read ${file.name}`, 'error');
+          reader.readAsDataURL(file);
+        }} />
+      </label>
+      <div class="grid2">
+        <Select label="Fit" value={o.fit ?? 'contain'} options={[['contain', 'Contain'], ['cover', 'Cover'], ['fill', 'Stretch']]} onChange={(v) => up({ fit: v as ImageObject['fit'] })} />
+        <NumberField label="Opacity" value={o.opacity ?? 1} step={0.1} min={0} max={1} onChange={(v) => up({ opacity: v })} />
+        <NumberField label="Brightness" value={f.brightness ?? 0} step={0.05} min={-1} max={1} onChange={(v) => setF({ brightness: v })} />
+        <NumberField label="Contrast" value={f.contrast ?? 1} step={0.1} min={0} max={4} onChange={(v) => setF({ contrast: v })} />
+        <NumberField label="Saturation" value={f.saturation ?? 1} step={0.1} min={0} max={4} onChange={(v) => setF({ saturation: v })} />
+        <NumberField label="Hue" suffix="°" value={f.hue ?? 0} step={5} onChange={(v) => setF({ hue: v })} />
+        <NumberField label="Blur" value={f.blur ?? 0} step={0.5} min={0} onChange={(v) => setF({ blur: v })} />
+      </div>
+      <Toggle label="Greyscale" checked={!!f.grayscale} onChange={(v) => setF({ grayscale: v })} />
+    </>
+  );
+}
+
+function TableProps({ o }: { o: TableObject }) {
+  const up = (p: Partial<TableObject>) => useStore.getState().updateObject(o.id, p);
+  const cellGrid = o.cells ?? [];
+  const resize = (rows: number, columns: number) => up({
+    rows, columns,
+    cells: Array.from({ length: rows }, (_, r) => Array.from({ length: columns }, (_, c) => cellGrid[r]?.[c] ?? '')),
+  });
+  return (
+    <>
+      <h3>Table</h3>
+      <div class="grid2">
+        <NumberField label="Rows" value={o.rows} step={1} min={1} max={50} onChange={(v) => resize(Math.round(v), o.columns)} />
+        <NumberField label="Columns" value={o.columns} step={1} min={1} max={20} onChange={(v) => resize(o.rows, Math.round(v))} />
+        <NumberField label="Font size" suffix="pt" value={o.fontSize ?? 8} step={1} min={3} onChange={(v) => up({ fontSize: v })} />
+        <NumberField label="Border" suffix="mm" value={o.borderWidth ?? 0.2} step={0.1} min={0} onChange={(v) => up({ borderWidth: v })} />
+        <ColorField label="Text" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
+        <ColorField label="Header fill" value={o.headerFill} allowNone onChange={(v) => up({ headerFill: v === 'none' ? undefined : v })} />
+      </div>
+      <Toggle label="First row is a header" checked={!!o.header} onChange={(v) => up({ header: v })} />
+      <Toggle label="One row per record (last row repeats)" checked={o.repeat === 'records'} onChange={(v) => up({ repeat: v ? 'records' : undefined })} />
+      {o.repeat === 'records' && <NumberField label="Maximum rows" value={o.maxRows ?? 200} step={1} min={1} max={500} onChange={(v) => up({ maxRows: Math.round(v) })} />}
+      <div class="cells" style={{ gridTemplateColumns: `repeat(${o.columns}, minmax(0, 1fr))` }}>
+        {Array.from({ length: o.rows }, (_, r) => Array.from({ length: o.columns }, (_, c) => (
+          <input key={`${r}-${c}`} value={cellGrid[r]?.[c] ?? ''} aria-label={`Row ${r + 1} column ${c + 1}`} onInput={(e) => {
+            const cells = cellGrid.map((row) => (Array.isArray(row) ? [...row] : []));
+            (cells[r] ??= [])[c] = (e.target as HTMLInputElement).value;
+            useStore.getState().updateObject(o.id, { cells } as never, `cell:${o.id}:${r}:${c}`);
+          }} />
+        )))}
+      </div>
+    </>
+  );
+}
+
+function LayersTab() {
+  const doc = useStore((s) => s.doc);
+  const selected = useStore((s) => s.selected);
+  const s = useStore.getState;
+  const list = [...doc.objects].reverse();
+  if (!list.length) return <p class="hint">No objects yet. Pick a tool on the left and click the label.</p>;
+  return (
+    <ul class="layers">
+      {list.map((o) => (
+        <li key={o.id} class={selected.includes(o.id) ? 'active' : ''}>
+          <button class="layer-name" onClick={(e) => s().select(o.id, e.shiftKey)}>
+            <Icon name={o.type === 'shape' ? (o.shape === 'ellipse' ? 'ellipse' : o.shape === 'line' ? 'line' : 'rect') : o.type === 'barcode' ? 'barcode' : o.type} size={15} />
+            <span>{o.name ?? o.type}</span>
+            {o.layer && <em>{o.layer}</em>}
+          </button>
+          <IconButton icon="up" label="Bring forward" onClick={() => s().reorder(o.id, 'up')} />
+          <IconButton icon="down" label="Send backward" onClick={() => s().reorder(o.id, 'down')} />
+          <IconButton
+            icon={o.visible === false ? 'eyeOff' : 'eye'}
+            label={typeof o.visible === 'string' ? 'Visibility is controlled by the “Show when” condition' : o.visible === false ? 'Show' : 'Hide'}
+            disabled={typeof o.visible === 'string'}
+            onClick={() => s().updateObject(o.id, { visible: o.visible === false ? undefined : false })}
+          />
+          <IconButton icon={o.locked ? 'lock' : 'unlock'} label={o.locked ? 'Unlock' : 'Lock'} active={o.locked} onClick={() => s().updateObject(o.id, { locked: !o.locked })} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function SymbolProps({ o }: { o: SymbolObject }) {
+  const up = (p: Partial<SymbolObject>) => useStore.getState().updateObject(o.id, p);
+  return (
+    <>
+      <h3>Symbol</h3>
+      <div class="symbols" role="listbox" aria-label="Symbols">
+        {SYMBOL_LIBRARY.map((sym) => (
+          <button key={sym.id} type="button" role="option" aria-selected={o.symbol === sym.id} class={o.symbol === sym.id ? 'active' : ''} title={sym.label} onClick={() => up({ symbol: sym.id })}>
+            <svg viewBox="0 0 24 24" width="22" height="22" fill={sym.solid ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d={sym.d} /></svg>
+          </button>
+        ))}
+      </div>
+      <div class="grid2">
+        <ColorField label="Colour" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
+        <NumberField label="Line weight" suffix="mm" value={o.strokeWidth ?? 0.4} step={0.1} min={0.05} onChange={(v) => up({ strokeWidth: v })} />
+      </div>
+      <Toggle label="Solid fill" checked={!!o.fill} onChange={(v) => up({ fill: v })} />
+    </>
+  );
+}
+
+/** Font name input with suggestions from the server and an upload button for brand fonts. */
+function FontPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [fonts, setFonts] = useState<ServerFont[]>([]);
+  useEffect(() => { void loadServerFonts().then(setFonts); }, []);
+  const names = useMemo(() => [...new Set([...fonts.map((f) => f.family), ...COMMON_FONTS])], [fonts]);
+  return (
+    <Field label="Font">
+      <div class="color">
+        <input list="ol-fonts" value={value} onInput={(e) => onChange((e.target as HTMLInputElement).value)} />
+        <label class="icon-btn" title="Upload a .ttf / .otf font" style="cursor:pointer">
+          <Icon name="upload" size={16} />
+          <input type="file" accept=".ttf,.otf" hidden onChange={async (e) => {
+            const f = (e.target as HTMLInputElement).files?.[0];
+            (e.target as HTMLInputElement).value = '';
+            if (!f) return;
+            try { onChange(await uploadFont(f)); setFonts(await loadServerFonts()); }
+            catch (err) { useStore.getState().toast(`Font upload failed: ${(err as Error).message}`, 'error'); }
+          }} />
+        </label>
+      </div>
+      <datalist id="ol-fonts">{names.map((n) => <option key={n} value={n} />)}</datalist>
+    </Field>
+  );
+}
+
+/** The typed text while it is still being edited (invalid, or meaning the same as the rule); otherwise the rule's JSON. */
+function shownDraft(draft: string | undefined, set: unknown): string {
+  const current = JSON.stringify(set ?? {});
+  if (draft === undefined) return current;
+  try { return JSON.stringify(JSON.parse(draft)) === current ? draft : current; } catch { return draft; }
+}
+
+/** "When this condition holds, change these properties" — the no-script replacement for VB object scripting. */
+function RulesEditor({ o }: { o: LabelObject }) {
+  const up = (rules: ObjectRule[] | undefined) => useStore.getState().updateObject(o.id, { rules } as never, `rules:${o.id}`);
+  const rules = Array.isArray(o.rules) ? o.rules.filter((r) => !!r && typeof r === 'object') : [];
+  const [errors, setErrors] = useState<Record<number, string>>({});
+  // Only text that does not parse yet is kept as a draft; everything else is shown from the rule itself,
+  // so undo/redo and removing a rule can never leave the wrong JSON next to a rule.
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  useEffect(() => { setDrafts({}); setErrors({}); }, [o.id, rules.length]);
+  const without = <T,>(m: Record<number, T>, i: number) => Object.fromEntries(Object.entries(m).filter(([k]) => Number(k) !== i)) as Record<number, T>;
+  return (
+    <>
+      <div class="section-head">
+        <h3>Rules</h3>
+        <IconButton icon="plus" label="Add rule" onClick={() => up([...rules, { when: '{field} == value', set: { color: '#d00000' } }])} />
+      </div>
+      {!rules.length && <p class="hint">Change colour, size or content when data matches, e.g. <code>{'{qty} > 100'}</code> → <code>{'{"color":"#d00000","bold":true}'}</code>.</p>}
+      {rules.map((r, i) => (
+        <div key={i} class="rule">
+          <TextField label="When" value={r.when} mono wide onChange={(v) => up(rules.map((x, j) => (j === i ? { ...x, when: v } : x)))} />
+          <Field label="Set properties (JSON)" wide>
+            <input class="mono" value={shownDraft(drafts[i], r.set)} onInput={(e) => {
+              const v = (e.target as HTMLInputElement).value;
+              try {
+                const parsed = JSON.parse(v);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Must be an object');
+                up(rules.map((x, j) => (j === i ? { ...x, set: parsed } : x)));
+                setDrafts({ ...drafts, [i]: v });
+                setErrors(without(errors, i));
+              } catch (err) {
+                setDrafts({ ...drafts, [i]: v });
+                setErrors({ ...errors, [i]: (err as Error).message });
+              }
+            }} />
+            {errors[i] && <small class="warn">{errors[i]}</small>}
+          </Field>
+          <button class="btn small danger" onClick={() => up(rules.filter((_, j) => j !== i).length ? rules.filter((_, j) => j !== i) : undefined)}>Remove rule</button>
+        </div>
+      ))}
+    </>
+  );
+}

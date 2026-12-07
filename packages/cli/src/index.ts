@@ -1,0 +1,393 @@
+#!/usr/bin/env node
+import { Command } from 'commander';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { basename, dirname } from 'node:path';
+import {
+  SYMBOLOGIES, assertDocument, parseDocument, sampleLabel,
+  type LabelDocument, type RenderFormat,
+} from '@openlabel/core';
+import { isBTW, parseBTW, parseBTXML, scanBlobs, scanStrings, summarize } from '@openlabel/btw';
+
+// Heavy modules (resvg, pdf-lib, fastify) load only for the commands that need them,
+// keeping start-up fast and memory low.
+const nodeCore = () => import('@openlabel/core/node');
+const importBTW: typeof import('@openlabel/btw/node').importBTW = (...a) => btwNode!.importBTW(...a);
+let btwNode: typeof import('@openlabel/btw/node') | undefined;
+
+const program = new Command();
+program.name('openlabel').description('OpenLabel — open-source label and barcode software').version('0.3.0');
+program.hook('preAction', async (_cmd, action) => {
+  if (['import', 'info', 'extract'].includes(action.name())) btwNode = await import('@openlabel/btw/node');
+});
+
+function parseRecord(values: string[] | undefined): Record<string, string> {
+  const rec: Record<string, string> = {};
+  for (const v of values ?? []) {
+    const i = v.indexOf('=');
+    if (i > 0) rec[v.slice(0, i)] = v.slice(i + 1);
+  }
+  return rec;
+}
+
+const ENCRYPTED = 'OPENLABEL-ENC1:';
+
+async function readDoc(path: string, password?: string): Promise<LabelDocument> {
+  let text = await readFile(path, 'utf8');
+  if (text.startsWith(ENCRYPTED)) {
+    const { decryptDocument } = await nodeCore();
+    const pw = password ?? process.env.OPENLABEL_PASSWORD;
+    if (!pw) throw new Error('Document is encrypted: pass --password or set OPENLABEL_PASSWORD');
+    try { text = decryptDocument(text, pw); } catch { throw new Error(`Cannot decrypt ${path}: wrong password or damaged file`); }
+  }
+  return parseDocument(text);
+}
+
+const RENDER_FORMATS = ['svg', 'png', 'pdf', 'jpg', 'bmp', 'tiff', 'pbm', 'zpl', 'epl', 'tspl'];
+const PRINT_FORMATS = ['zpl', 'epl', 'tspl', 'pdf', 'png'];
+const TRANSPORTS = ['tcp', 'cups', 'windows', 'file'];
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+function oneOf(name: string, value: string, allowed: string[]): void {
+  if (!allowed.includes(value)) throw new Error(`${name} must be one of ${allowed.join(', ')} (got '${value}')`);
+}
+
+function positiveInt(name: string, value: string, max = Number.MAX_SAFE_INTEGER): number {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > max) throw new Error(`${name} must be a whole number from 1 to ${max} (got '${value}')`);
+  return n;
+}
+
+async function recordsFrom(doc: LabelDocument, opts: { record?: string[]; data?: string; all?: boolean }) {
+  if (opts.all) {
+    const { recordsForDocument } = await nodeCore();
+    const records = await recordsForDocument(doc);
+    if (!records.length) throw new Error('No records: the data source returned nothing or the filter matched no record');
+    return records;
+  }
+  let record: Record<string, unknown> = parseRecord(opts.record);
+  if (opts.data) {
+    const parsed = JSON.parse(await readFile(opts.data, 'utf8'));
+    if (Array.isArray(parsed)) {
+      if (!parsed.length) throw new Error(`${opts.data}: the record array is empty`);
+      if (!parsed.every(isObj)) throw new Error(`${opts.data}: every record must be a JSON object`);
+      return parsed.map((r) => ({ ...(doc.defaults ?? {}), ...r, ...record }));
+    }
+    if (!isObj(parsed)) throw new Error(`${opts.data}: expected a JSON object or a list of objects`);
+    record = { ...parsed, ...record };
+  }
+  return [{ ...(doc.defaults ?? {}), ...record }];
+}
+
+async function writeOut(path: string | undefined, data: string | Buffer): Promise<void> {
+  if (!path) {
+    process.stdout.write(data);
+    return;
+  }
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, data);
+  console.error(`Wrote ${path}`);
+}
+
+program.command('new')
+  .description('Create a label document: the sample, or an empty one sized to a stock preset')
+  .option('-o, --out <path>', 'output file', 'label.json')
+  .option('--stock <id>', 'start from a stock preset (see `openlabel stock`)')
+  .action(async (opts) => {
+    if (opts.stock) {
+      const { getStock, documentFromStock } = await import('@openlabel/core');
+      const stock = getStock(opts.stock);
+      if (!stock) throw new Error(`Unknown stock '${opts.stock}'. Run \`openlabel stock\` for the list.`);
+      await writeOut(opts.out, `${JSON.stringify(documentFromStock(stock, stock.label), null, 2)}\n`);
+      return;
+    }
+    await writeOut(opts.out, `${JSON.stringify(sampleLabel(), null, 2)}\n`);
+  });
+
+program.command('symbologies')
+  .description('List supported barcode symbologies')
+  .action(() => {
+    for (const s of SYMBOLOGIES) console.log(`${s.id.padEnd(20)} ${s.family.padEnd(8)} ${s.label}`);
+  });
+
+program.command('templates')
+  .description('List built-in label templates, or write one with --out')
+  .option('-o, --out <path>', 'write a template document')
+  .option('-i, --id <id>', 'template id')
+  .action(async (opts) => {
+    if (opts.out) {
+      const { TEMPLATE_LIBRARY } = await import('@openlabel/core');
+      const entry = TEMPLATE_LIBRARY.find((t) => t.id === (opts.id ?? 'address'));
+      if (!entry) throw new Error(`Unknown template: ${opts.id}`);
+      await writeOut(opts.out, `${JSON.stringify(entry.build(), null, 2)}\n`);
+      return;
+    }
+    const { TEMPLATE_LIBRARY } = await import('@openlabel/core');
+    for (const t of TEMPLATE_LIBRARY) console.log(`${t.id.padEnd(16)} ${t.name.padEnd(28)} ${t.description}`);
+  });
+
+program.command('gs1 <action>')
+  .description('GS1 helpers: encode or parse application identifiers')
+  .option('-a, --ai <kv...>', 'AI=value pairs for encode, e.g. -a 01=09501101530003 10=BATCH')
+  .option('-d, --data <data>', 'GS1 data string for parse')
+  .action(async (action, opts) => {
+    const gs1 = await import('@openlabel/core');
+    if (action === 'encode') {
+      const values: Record<string, string> = {};
+      for (const kv of opts.ai ?? []) { const i = kv.indexOf('='); if (i > 0) values[kv.slice(0, i)] = kv.slice(i + 1); }
+      console.log(gs1.encodeGS1(values).replace(/\x1d/g, '<FNC1>'));
+    } else if (action === 'parse') {
+      const parsed = gs1.parseGS1(opts.data ?? '');
+      for (const [ai, value] of Object.entries(parsed)) console.log(`${ai}\t${value}`);
+    } else if (action === 'gtin') {
+      console.log(gs1.makeGtin(opts.data ?? ''));
+    } else {
+      throw new Error('action must be encode, parse or gtin');
+    }
+  });
+
+program.command('info <file>')
+  .description('Inspect a BarTender .btw file')
+  .option('--strings', 'dump recovered strings')
+  .action(async (file, opts) => {
+    const data = await readFile(file);
+    if (!isBTW(data)) throw new Error('Not a BTW file');
+    const info = parseBTW(data);
+    console.log(`Version:       ${info.metadata.Version ?? 'unknown'}`);
+    console.log(`Format version:${info.metadata['Format Version'] ?? 'unknown'}`);
+    console.log(`Preview:       ${info.preview.width}x${info.preview.height} px`);
+    console.log(`Container:     ${info.container.length} bytes (${info.container.compressed ? 'zlib' : 'raw'})`);
+    console.log(`Objects:       ${summarize(info).objects.join(', ')}`);
+    if (opts.strings) {
+      for (const s of scanStrings(info.container.data, 1)) console.log(`${s.offset.toString(16).padStart(8, '0')}  ${s.value}`);
+    }
+  });
+
+program.command('extract <file>')
+  .description('Extract BTW internals into a directory')
+  .requiredOption('-o, --out <dir>', 'output directory')
+  .action(async (file, opts) => {
+    const data = await readFile(file);
+    const info = parseBTW(data);
+    await mkdir(opts.out, { recursive: true });
+    await writeFile(`${opts.out}/header.txt`, info.header);
+    await writeFile(`${opts.out}/preview.png`, info.preview.data);
+    await writeFile(`${opts.out}/mask.png`, info.mask.data);
+    await writeFile(`${opts.out}/container.bin`, info.container.data);
+    await writeFile(`${opts.out}/strings.txt`, scanStrings(info.container.data, 1)
+      .map((s) => `${s.offset.toString(16)}\t${s.value}`).join('\n'));
+    await writeFile(`${opts.out}/blobs.txt`, scanBlobs(info.container.data)
+      .map((b) => `${b.offset}\t${b.type}\t${b.length}`).join('\n'));
+    console.log(`Extracted to ${opts.out}`);
+  });
+
+program.command('import <file>')
+  .description('Import a .btw or BTXML script into an OpenLabel document')
+  .requiredOption('-o, --out <path>', 'output document')
+  .action(async (file, opts) => {
+    const text = await readFile(file);
+    let doc: LabelDocument;
+    if (isBTW(text)) {
+      doc = assertDocument(importBTW(parseBTW(text), basename(file).replace(/\.btw$/i, '')));
+    } else if (file.toLowerCase().endsWith('.xml') || text.toString('utf8').trimStart().startsWith('<')) {
+      const job = parseBTXML(text.toString('utf8'));
+      doc = sampleLabel();
+      doc.name = job.format ?? 'BTXML import';
+      doc.data = { kind: 'inline', records: job.records };
+      doc.metadata = { fidelity: 'approximate', importedFrom: 'BTXML', notes: ['Replace the sample objects with your label design.'] };
+    } else throw new Error('Unsupported input: expected .btw or BTXML .xml');
+    await writeOut(opts.out, `${JSON.stringify(doc, null, 2)}\n`);
+  });
+
+program.command('render <file>')
+  .description('Render a label to svg, png, pdf, zpl, epl or tspl')
+  .requiredOption('-o, --out <path>', 'output file')
+  .option('-f, --format <format>', 'override format from extension')
+  .option('-d, --data <json>', 'record JSON file (object, or array for a batch)')
+  .option('-r, --record <kv...>', 'record key=value pairs')
+  .option('-a, --all', 'render every record from the document data source (PDF: one page each)')
+  .option('--dpi <dpi>', 'output dpi (default 96 svg, 300 png/pdf, 203 printer languages)')
+  .option('--side <side>', 'front | back for two-sided templates')
+  .option('--locale <locale>', 'phrase-library locale')
+  .option('--single', 'render one label cell, not the whole sheet')
+  .option('--password <pw>', 'password for an encrypted document')
+  .action(async (file, opts) => {
+    const doc = await readDoc(file, opts.password);
+    const ext = (opts.format ?? opts.out.split('.').pop() ?? 'svg').toLowerCase();
+    const fmt = (({ jpeg: 'jpg', tif: 'tiff' } as Record<string, string>)[ext] ?? ext) as RenderFormat;
+    oneOf('format', fmt, RENDER_FORMATS);
+    if (opts.side !== undefined) oneOf('--side', opts.side, ['front', 'back']);
+    if (opts.dpi !== undefined) positiveInt('--dpi', opts.dpi, 4800);
+    const records = await recordsFrom(doc, opts);
+    const dpi = opts.dpi ? Number(opts.dpi) : fmt === 'svg' ? 96 : ['png', 'pdf', 'jpg', 'bmp', 'tiff', 'pbm'].includes(fmt) ? 300 : 203;
+    const { renderBatch } = await nodeCore();
+    const result = await renderBatch(doc, fmt, records, { dpi, side: opts.side, single: opts.single, locale: opts.locale });
+    await writeOut(opts.out, result);
+  });
+
+program.command('form <file>')
+  .description('Show the data-entry form fields of a document')
+  .option('--password <pw>', 'password for an encrypted document')
+  .action(async (file, opts) => {
+    const doc = await readDoc(file, opts.password);
+    if (!doc.form) { console.error('This document has no form'); return; }
+    console.log(`Form: ${doc.form.title ?? doc.name}`);
+    for (const f of doc.form.fields) {
+      console.log(`  ${f.name.padEnd(16)} ${f.type.padEnd(9)} ${f.required ? 'required ' : '         '}${f.label ?? ''}`);
+    }
+  });
+
+program.command('data <file>')
+  .description('Load and print the records bound to a document (CSV/JSON/XML/XLSX/SQLite/REST)')
+  .option('--limit <n>', 'maximum records to print', '20')
+  .option('--password <pw>', 'password for an encrypted document')
+  .action(async (file, opts) => {
+    const { recordsForDocument } = await nodeCore();
+    const doc = await readDoc(file, opts.password);
+    const records = await recordsForDocument(doc);
+    console.log(`${records.length} record(s)`);
+    for (const rec of records.slice(0, Number(opts.limit))) console.log(JSON.stringify(rec));
+  });
+
+program.command('print <file>')
+  .description('Print a label via network printer, CUPS, or to a file')
+  .option('-t, --transport <t>', 'tcp | cups | file', 'file')
+  .option('-H, --host <host>', 'printer host for tcp')
+  .option('-p, --port <port>', 'printer port for tcp', '9100')
+  .option('--printer <name>', 'CUPS printer name')
+  .option('-o, --out <path>', 'output path for file transport')
+  .option('-f, --format <format>', 'zpl | epl | tspl | pdf | png', 'zpl')
+  .option('-n, --copies <n>', 'copies', '1')
+  .option('-r, --record <kv...>', 'record key=value pairs')
+  .option('-d, --data <json>', 'record JSON file (object, or array for a batch)')
+  .option('-a, --all', 'print every record from the document data source')
+  .option('--dpi <dpi>', 'printer resolution in dpi', '203')
+  .option('--failover <hosts...>', 'fallback network printers, host[:port]')
+  .option('--password <pw>', 'password for an encrypted document')
+  .action(async (file, opts) => {
+    oneOf('--format', opts.format, PRINT_FORMATS);
+    oneOf('--transport', opts.transport, TRANSPORTS);
+    const port = positiveInt('--port', opts.port, 65535);
+    const copies = positiveInt('--copies', opts.copies, 9999);
+    const dpi = positiveInt('--dpi', opts.dpi, 4800);
+    if (opts.transport === 'tcp' && !opts.host) throw new Error('--host is required for tcp');
+    const doc = await readDoc(file, opts.password);
+    const { printLabel } = await nodeCore();
+    const failover = (opts.failover ?? []).map((h: string) => {
+      const [host, p] = h.split(':');
+      return { transport: 'tcp' as const, host, port: p ? positiveInt('--failover port', p, 65535) : 9100 };
+    });
+    const job = await printLabel(doc, opts.format, {
+      transport: opts.transport,
+      host: opts.host,
+      port,
+      printer: opts.printer,
+      path: opts.out,
+      copies,
+      dpi,
+      records: await recordsFrom(doc, opts),
+      // The failover list is the full ordered target list: the primary printer first, then the backups.
+      failover: failover.length ? [{ transport: opts.transport, host: opts.host, port, name: opts.printer, path: opts.out }, ...failover] : undefined,
+    });
+    console.log(`Printed ${job.labels} label(s) via ${job.transport} → ${job.target ?? ''}`);
+  });
+
+program.command('encrypt <file>')
+  .description('Encrypt a document with a password (AES-256-GCM)')
+  .requiredOption('-o, --out <path>', 'output file')
+  .option('--password <pw>', 'password (or OPENLABEL_PASSWORD)')
+  .action(async (file, opts) => {
+    const pw = opts.password ?? process.env.OPENLABEL_PASSWORD;
+    if (!pw) throw new Error('A password is required');
+    const { encryptDocument } = await nodeCore();
+    const doc = await readDoc(file);
+    await writeOut(opts.out, encryptDocument(JSON.stringify(doc), pw));
+  });
+
+program.command('decrypt <file>')
+  .description('Decrypt an encrypted document')
+  .requiredOption('-o, --out <path>', 'output file')
+  .option('--password <pw>', 'password (or OPENLABEL_PASSWORD)')
+  .action(async (file, opts) => {
+    const doc = await readDoc(file, opts.password);
+    await writeOut(opts.out, `${JSON.stringify(doc, null, 2)}\n`);
+  });
+
+program.command('stock')
+  .description('List label stock presets (rolls and sheets) usable with `new --stock`')
+  .action(async () => {
+    const { STOCK_PRESETS } = await import('@openlabel/core');
+    for (const s of STOCK_PRESETS) console.log(`${s.id.padEnd(14)} ${s.group.padEnd(12)} ${s.label}`);
+  });
+
+program.command('printer-status <host>')
+  .description('Check that a network printer is reachable and, for Zebra/ZPL printers, read its status')
+  .option('-p, --port <port>', 'port', '9100')
+  .option('--other', 'not a ZPL printer: only test the connection')
+  .action(async (host, opts) => {
+    const { probePrinter } = await nodeCore();
+    const st = await probePrinter(host, Number(opts.port), opts.other ? 'other' : 'zpl');
+    console.log(st.reachable ? `reachable (${st.latencyMs} ms)` : `UNREACHABLE: ${st.error}`);
+    if (st.error && st.reachable) console.log(`note: ${st.error}`);
+    if (st.zebra) console.log(st.zebra.ready ? 'status: ready' : `status: ${st.zebra.problems.join(', ')}`, `· labels waiting: ${st.zebra.labelsRemaining}`);
+    process.exitCode = st.reachable && (st.zebra?.ready ?? true) ? 0 : 2;
+  });
+
+program.command('protect <file>')
+  .description('Require a password to print this label (stored as a scrypt hash inside the document)')
+  .requiredOption('--print-password <pw>', 'password operators must enter to print')
+  .option('-o, --out <path>', 'output file (default: overwrite)')
+  .option('--password <pw>', 'password for an encrypted document (or OPENLABEL_PASSWORD); the output stays encrypted')
+  .action(async (file, opts) => {
+    const { hashPassword, encryptDocument } = await nodeCore();
+    const encrypted = (await readFile(file, 'utf8')).startsWith(ENCRYPTED);
+    const doc = await readDoc(file, opts.password);
+    doc.security = { ...doc.security, printPassword: hashPassword(opts.printPassword) };
+    // Never write an encrypted label back out in plain text.
+    const json = `${JSON.stringify(doc, null, 2)}\n`;
+    await writeOut(opts.out ?? file, encrypted ? encryptDocument(json, (opts.password ?? process.env.OPENLABEL_PASSWORD)!) : json);
+  });
+
+program.command('sync <url>')
+  .description('Synchronise the document library with another OpenLabel server (last writer wins)')
+  .option('-t, --token <token>', 'bearer token of the other server (or OPENLABEL_SYNC_TOKEN)')
+  .option('-d, --direction <dir>', 'push | pull | both', 'both')
+  .option('--data-dir <dir>', 'local data directory (default ~/.openlabel)')
+  .action(async (url, opts) => {
+    if (!['push', 'pull', 'both'].includes(opts.direction)) throw new Error('--direction must be push, pull or both');
+    const { DocumentStore, syncDocuments } = await import('@openlabel/server');
+    const { homedir } = await import('node:os');
+    const { join } = await import('node:path');
+    const store = new DocumentStore(opts.dataDir ?? process.env.OPENLABEL_DATA_DIR ?? join(homedir(), '.openlabel'));
+    const r = await syncDocuments(store, url, opts.token ?? process.env.OPENLABEL_SYNC_TOKEN, opts.direction, 'cli-sync');
+    console.log(`pushed ${r.pushed.length}, pulled ${r.pulled.length}, unchanged ${r.skipped}`);
+    for (const e of r.errors) console.error(`error: ${e}`);
+    process.exitCode = r.errors.length ? 1 : 0;
+  });
+
+program.command('serve')
+  .description('Run the headless REST server and web designer')
+  .option('-p, --port <port>', 'port', process.env.PORT ?? '3000')
+  .option('-H, --host <host>', 'bind address (use 0.0.0.0 with OPENLABEL_TOKENS for remote access)', process.env.HOST ?? '127.0.0.1')
+  .option('--data-dir <dir>', 'documents, counters and print-to-file output (default ~/.openlabel)')
+  .action(async (opts) => {
+    const { startServer } = await import('@openlabel/server');
+    const { url } = await startServer({ port: Number(opts.port), host: opts.host, dataDir: opts.dataDir });
+    console.log(`OpenLabel listening on ${url}`);
+  });
+
+program.command('desktop')
+  .description('Start the designer locally and open it in an app window (system Chrome/Edge/Chromium, or the default browser)')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .action(async (opts) => {
+    const { startServer } = await import('@openlabel/server');
+    const { url } = await startServer({ port: 0, host: '127.0.0.1', dataDir: opts.dataDir });
+    const { openAppWindow } = await import('./desktop.js');
+    console.log(`OpenLabel running at ${url} — close this terminal or press Ctrl+C to quit`);
+    const child = openAppWindow(url);
+    child?.on('exit', () => { if (process.env.OPENLABEL_EXIT_WITH_WINDOW) process.exit(0); });
+  });
+
+program.parseAsync().catch((e: unknown) => {
+  console.error(e instanceof Error ? e.message : e);
+  process.exitCode = 1;
+});

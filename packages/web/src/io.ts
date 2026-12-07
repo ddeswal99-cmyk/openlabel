@@ -1,0 +1,121 @@
+import { assertDocument, encodeBMP, encodePBM, encodeTIFF, parseDocument, renderSVG, sheetSizeMM, toEPL, toTSPL, toZPL, type LabelDocument, type RenderFormat } from '@openlabel/core';
+
+export function download(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+const slug = (s: string) => s.trim().replace(/[^\w.-]+/g, '-').toLowerCase() || 'label';
+
+/** Match the server's raster limit so a huge export fails cleanly instead of exhausting the tab. */
+const MAX_EXPORT_PIXELS = 50_000_000;
+
+/** Rasterise an SVG (laid out at 96 dpi) onto a white canvas at the target dpi. */
+async function toCanvas(svg: string, dpi: number): Promise<HTMLCanvasElement> {
+  const vb = /viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(svg);
+  const w = vb ? Number(vb[1]) : 800, h = vb ? Number(vb[2]) : 400;
+  const k = dpi / 96;
+  const width = Math.max(1, Math.round(w * k)), height = Math.max(1, Math.round(h * k));
+  if (width * height > MAX_EXPORT_PIXELS) throw new Error(`Export would be ${width}×${height} pixels; use a smaller label or lower dpi`);
+  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+const toBlob = (c: HTMLCanvasElement, type: string, quality?: number) =>
+  new Promise<Blob>((ok, fail) => c.toBlob((b) => (b ? ok(b) : fail(new Error('Rasterizing failed'))), type, quality));
+
+export const EXPORT_FORMATS: { format: RenderFormat; hint: string }[] = [
+  { format: 'pdf', hint: '300 dpi' }, { format: 'png', hint: '300 dpi' }, { format: 'jpg', hint: '300 dpi' },
+  { format: 'svg', hint: 'vector' }, { format: 'bmp', hint: '300 dpi' }, { format: 'tiff', hint: '300 dpi' }, { format: 'pbm', hint: '1-bit' },
+  { format: 'zpl', hint: 'printer code' }, { format: 'epl', hint: 'printer code' }, { format: 'tspl', hint: 'printer code' },
+];
+
+export async function exportDocument(doc: LabelDocument, format: RenderFormat, record: Record<string, unknown>, dpi = 300, records?: Record<string, unknown>[]): Promise<void> {
+  const base = slug(doc.name);
+  if (format === 'svg') return download(new Blob([renderSVG(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
+  if (format === 'zpl' || format === 'epl' || format === 'tspl') {
+    const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : toTSPL;
+    // Images and symbols need the server's bitmap conversion; the browser export keeps vector objects only.
+    return download(new Blob([fn(doc, { record, records, dpi: 203 })], { type: 'text/plain' }), `${base}.${format}`);
+  }
+  const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
+  if (format === 'png') return download(await toBlob(canvas, 'image/png'), `${base}.png`);
+  if (format === 'jpg') return download(await toBlob(canvas, 'image/jpeg', 0.92), `${base}.jpg`);
+  if (format === 'bmp' || format === 'tiff' || format === 'pbm') {
+    const img = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
+    const raster = { width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) };
+    const bytes = format === 'bmp' ? encodeBMP(raster) : format === 'tiff' ? encodeTIFF(raster, dpi) : encodePBM(raster);
+    const type = format === 'bmp' ? 'image/bmp' : format === 'tiff' ? 'image/tiff' : 'image/x-portable-bitmap';
+    return download(new Blob([bytes as BlobPart], { type }), `${base}.${format}`);
+  }
+  const { PDFDocument } = await import('pdf-lib');
+  const pdf = await PDFDocument.create();
+  const image = await pdf.embedPng(await (await toBlob(canvas, 'image/png')).arrayBuffer());
+  const size = sheetSizeMM(doc);
+  const page = pdf.addPage([(size.width * 72) / 25.4, (size.height * 72) / 25.4]);
+  page.drawImage(image, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
+  download(new Blob([(await pdf.save()) as BlobPart], { type: 'application/pdf' }), `${base}.pdf`);
+}
+
+export function saveJson(doc: LabelDocument): void {
+  download(new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' }), `${slug(doc.name)}.label.json`);
+}
+
+async function decode(bytes: Uint8Array): Promise<ImageBitmap> {
+  return createImageBitmap(new Blob([bytes as BlobPart], { type: 'image/png' }));
+}
+
+/** Import .btw (cropped to the label's used area), BTXML data, or OpenLabel JSON. */
+export async function importFile(file: File): Promise<{ doc?: LabelDocument; records?: Record<string, unknown>[]; note: string }> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const btw = await import('@openlabel/btw');
+  if (btw.isBTW(bytes)) {
+    const info = btw.parseBTW(bytes);
+    // Find the used area from the mask, then crop the preview to it.
+    const mask = await decode(info.mask.data);
+    const c = new OffscreenCanvas(mask.width, mask.height);
+    const ctx = c.getContext('2d')!;
+    ctx.drawImage(mask, 0, 0);
+    const px = ctx.getImageData(0, 0, mask.width, mask.height).data;
+    let x0 = mask.width, y0 = mask.height, x1 = -1, y1 = -1;
+    for (let y = 0; y < mask.height; y++) {
+      for (let x = 0; x < mask.width; x++) {
+        const i = (y * mask.width + x) * 4;
+        if (px[i]! < 128 && px[i + 1]! < 128 && px[i + 2]! < 128) {
+          if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+      }
+    }
+    const bounds = x1 < 0 ? { x: 0, y: 0, width: mask.width, height: mask.height } : { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 };
+    const preview = await decode(info.preview.data);
+    const out = new OffscreenCanvas(bounds.width, bounds.height);
+    out.getContext('2d')!.drawImage(preview, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height);
+    const cropped = new Uint8Array(await (await out.convertToBlob({ type: 'image/png' })).arrayBuffer());
+    const doc = assertDocument(btw.importBTW(info, file.name.replace(/\.btw$/i, ''), { bounds, crop: () => cropped }));
+    return { doc, note: `Imported ${file.name}. Recovered objects are hidden in the “recovered” layer.` };
+  }
+  const text = new TextDecoder().decode(bytes);
+  if (text.trimStart().startsWith('<')) {
+    const job = btw.parseBTXML(text);
+    return { records: job.records, note: `Loaded ${job.records.length} record(s) from BTXML` };
+  }
+  return { doc: parseDocument(text), note: `Opened ${file.name}` };
+}
