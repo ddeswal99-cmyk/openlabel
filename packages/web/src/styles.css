@@ -82,7 +82,13 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 
 /* ------------------------------------------------------------------ shell */
 .app { display: flex; flex-direction: column; height: 100%; }
-.workspace { display: grid; grid-template-columns: 70px minmax(0, 1fr) 342px; min-height: 0; flex: 1 1 auto; }
+.workspace { position: relative; display: grid; grid-template-columns: 70px minmax(0, 1fr) var(--inspw, 342px); min-height: 0; flex: 1 1 auto; }
+.panel-splitter {
+  position: absolute; top: 0; bottom: 0; right: calc(var(--inspw, 342px) - 4px); width: 8px; z-index: 15;
+  cursor: col-resize; touch-action: none; outline: none;
+}
+.panel-splitter:hover, .panel-splitter:focus-visible { background: var(--accent-ring); }
+.inspector.collapsed { align-items: center; padding-top: 10px; }
 
 /* ----------------------------------------------------------------- topbar */
 .topbar {
@@ -100,6 +106,12 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
   display: flex; align-items: center; gap: 7px; padding-left: 8px; border-left: 1px solid var(--border); height: 26px;
 }
 .doc-title .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent); }
+.doc-name {
+  border: 0; background: none; padding: 3px 6px; margin-left: -6px; border-radius: 6px;
+  font: inherit; font-weight: 600; color: inherit; min-width: 0; max-width: 30ch;
+}
+.doc-name:hover { background: var(--surface-3); }
+.doc-name:focus { outline: none; background: var(--surface-2); box-shadow: 0 0 0 2px var(--accent); }
 .spacer { flex: 1; }
 
 /* ---------------------------------------------------------------- buttons */
@@ -178,6 +190,8 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
   background-image: radial-gradient(var(--canvas-dot) 1.1px, transparent 1.1px); background-size: 22px 22px;
 }
 .canvas-scroll { position: absolute; inset: 0; overflow: auto; }
+.canvas-scroll.space-pan .page { cursor: grab; }
+.canvas-scroll.panning .page { cursor: grabbing; }
 .canvas-stage { position: relative; margin: auto; min-width: 100%; min-height: 100%; display: grid; place-items: center; padding: 60px; }
 .page-wrap { position: relative; }
 .page { position: relative; box-shadow: var(--shadow-lg); border-radius: 3px; touch-action: none; background: var(--surface); }
@@ -384,10 +398,17 @@ input[type='color'] { width: 44px; height: 32px; padding: 2px; border: 1px solid
 
 .toasts { position: fixed; right: 16px; bottom: 50px; z-index: 60; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; max-width: calc(100vw - 32px); }
 .toast {
-  max-width: min(420px, calc(100vw - 32px)); padding: 10px 14px; border-radius: var(--radius);
+  display: flex; align-items: flex-start; gap: 8px; max-width: min(420px, calc(100vw - 32px)); padding: 10px 8px 10px 14px; border-radius: var(--radius);
   background: var(--text); color: var(--surface); box-shadow: var(--shadow-lg); cursor: pointer;
   animation: pop .18s ease-out; border-left: 4px solid var(--accent-2);
 }
+.toast-x { flex: none; display: grid; place-items: center; width: 20px; height: 20px; margin: -2px 0 0; padding: 0; border: 0; border-radius: 6px; background: none; color: inherit; opacity: .65; cursor: pointer; }
+.toast-x:hover { opacity: 1; background: rgb(127 127 127 / 22%); }
+.shortcuts { display: grid; gap: 2px; margin: 4px 0 0; }
+.shortcuts div { display: grid; grid-template-columns: minmax(128px, 38%) 1fr; gap: 10px; align-items: baseline; padding: 5px 6px; border-radius: 6px; }
+.shortcuts div:nth-child(odd) { background: var(--surface-2); }
+.shortcuts dt { margin: 0; }
+.shortcuts dd { margin: 0; color: var(--text-2); }
 .toast.success { border-left-color: var(--success); }
 .toast.error { border-left-color: var(--danger); }
 
@@ -439,11 +460,14 @@ input[type='color'] { width: 44px; height: 32px; padding: 2px; border: 1px solid
 /* --------------------------------------------------------------- responsive */
 @media (max-width: 1180px) {
   .workspace { grid-template-columns: 54px minmax(0, 1fr) 312px; }
+  .workspace.insp-collapsed { grid-template-columns: 54px minmax(0, 1fr) 38px; }
+  .panel-splitter { display: none; }
   .toolrail button span { display: none; }
   .toolrail button { padding: 9px 2px; }
 }
 @media (max-width: 960px) {
   .workspace { grid-template-columns: 54px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 44%; }
+  .workspace.insp-collapsed { grid-template-columns: 54px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 38px; }
   .inspector { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--border); }
   .doc-title { display: none; }
 }

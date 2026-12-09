@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
-  contextFor, effectiveObjects, isObjectVisible, newId, MAX_DIMENSION_MM, renderObjectMarkup, toMm,
-  type LabelDocument, type LabelObject, type Unit,
+  contextFor, effectiveObjects, isObjectVisible, newId, MAX_DIMENSION_MM, toMm,
+  type InterpolateContext, type LabelDocument, type LabelObject, type Unit,
 } from '@openlabel/core';
 import { useStore } from '../store';
 import { IconButton } from '../ui';
@@ -20,17 +20,32 @@ const clampZoom = (z: number) => Math.min(12, Math.max(0.25, z));
  * which keeps dragging/typing from re-running the barcode engine over the whole label.
  */
 const htmlCache = new WeakMap<LabelObject, { sig: string; html: string }>();
+const usesCache = new WeakMap<LabelObject, boolean>();
+
+/** Box outline shown while the (heavy) barcode renderer chunk is still loading. */
+function placeholderMarkup(o: LabelObject): string {
+  const x = mmOf(o.x, o.unit) * PX_PER_MM, y = mmOf(o.y, o.unit) * PX_PER_MM;
+  const w = Math.max(1, mmOf(o.width, o.unit) * PX_PER_MM), h = Math.max(1, mmOf(o.height, o.unit) * PX_PER_MM);
+  const rot = o.rotation ? ` transform="rotate(${o.rotation} ${x + w / 2} ${y + h / 2})"` : '';
+  const label = String(o.name ?? o.type).replace(/[<>&"]/g, '');
+  return `<g${rot}><rect x="${x}" y="${y}" width="${w}" height="${h}" fill="none" stroke="#4f46e5" stroke-dasharray="5 4"/><text x="${x + 4}" y="${y + 14}" font-size="11" fill="#4f46e5">${label}</text></g>`;
+}
+type MarkupFn = (doc: LabelDocument, o: LabelObject, ctx: InterpolateContext, dpi?: number, placeholders?: boolean) => string;
 
 function objectUsesContext(o: LabelObject): boolean {
+  const cached = usesCache.get(o);
+  if (cached !== undefined) return cached;
   const has = (v: unknown): boolean => typeof v === 'string' && v.length < 10_000 && v.includes('{');
-  if (o.type === 'text' && has(o.text)) return true;
-  if (o.type === 'barcode' && has(o.data)) return true;
-  if (o.type === 'image' && has(o.src)) return true;
-  if (o.type === 'table' && (o.cells?.some((row) => row?.some(has)) || o.repeat === 'records')) return true;
-  if (has(o.visible) || has(o.name)) return true;
-  if (o.rules?.length && has(JSON.stringify(o.rules))) return true;
-  if (o.hideIfEmpty) return true;
-  return false;
+  const result =
+    (o.type === 'text' && has(o.text)) ||
+    (o.type === 'barcode' && has(o.data)) ||
+    (o.type === 'image' && has(o.src)) ||
+    (o.type === 'table' && (o.cells?.some((row) => row?.some(has)) || o.repeat === 'records')) ||
+    has(o.visible) || has(o.name) ||
+    (!!o.rules?.length && has(JSON.stringify(o.rules))) ||
+    !!o.hideIfEmpty;
+  usesCache.set(o, result);
+  return result;
 }
 
 type Handle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
@@ -38,7 +53,8 @@ type Gesture =
   | { kind: 'move'; x0: number; y0: number; start: Record<string, { x: number; y: number }> }
   | { kind: 'resize'; id: string; handle: Handle; x0: number; y0: number; box: { x: number; y: number; w: number; h: number } }
   | { kind: 'marquee'; x0: number; y0: number; x1: number; y1: number }
-  | { kind: 'create'; tool: ToolId; x0: number; y0: number; x1: number; y1: number };
+  | { kind: 'create'; tool: ToolId; x0: number; y0: number; x1: number; y1: number }
+  | { kind: 'pan'; x0: number; y0: number; sl: number; st: number };
 
 interface Mods { altKey: boolean; shiftKey: boolean }
 interface Pt { x: number; y: number }
@@ -58,10 +74,21 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const hostRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [gesture, setGesture] = useState<Gesture | null>(null);
+  // The barcode engine (bwip-js, ~940 kB) loads as its own chunk in the background: the
+  // designer shell paints and is interactive first, objects pop in when it arrives.
+  const [markupFn, setMarkupFn] = useState<MarkupFn | null>(null);
+  useEffect(() => {
+    let live = true;
+    import('../../../core/dist/index.js').then((m) => { if (live) setMarkupFn(() => m.renderObjectMarkup); })
+      .catch(() => { if (live) st().toast('The label renderer failed to load — check the connection and reload.', 'error'); });
+    return () => { live = false; };
+  }, []);
   const gestureRef = useRef<Gesture | null>(null);
   gestureRef.current = gesture;
   const pendingRef = useRef<{ p: Pt; mods: Mods } | null>(null);
   const rafRef = useRef<number | undefined>(undefined);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const spaceRef = useRef(false);
 
   const pageW = mmOf(doc.page.width, doc.page.unit);
   const pageH = mmOf(doc.page.height, doc.page.unit);
@@ -69,10 +96,13 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const pageInvert = !!doc.page.invert;
 
   const mergedRecord = useMemo(() => ({ ...(doc.defaults ?? {}), ...(record ?? {}) }), [doc.defaults, record]);
-  const hasRepeatTable = useMemo(() => doc.objects.some((o) => o.type === 'table' && o.repeat === 'records'), [doc.objects]);
+  const hasRepeatTable = useMemo(
+    () => doc.objects.some((o) => o.type === 'table' && o.repeat === 'records') || (doc.templates?.length ?? 0) > 0,
+    [doc.objects, doc.templates],
+  );
   const recordsMerged = useMemo(
-    () => records.map((r) => ({ ...(doc.defaults ?? {}), ...r })),
-    [records, doc.defaults],
+    () => (hasRepeatTable ? records.map((r) => ({ ...(doc.defaults ?? {}), ...r })) : undefined),
+    [hasRepeatTable, records, doc.defaults],
   );
   const ctx = useMemo(
     () => contextFor(doc, { record: mergedRecord, records: recordsMerged, side }),
@@ -97,12 +127,30 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   }, [pageInvert, doc.locale, doc.variables, doc.phrases, side]);
   const recordSig = useMemo(() => JSON.stringify(mergedRecord), [mergedRecord]);
   const recordsSig = useMemo(() => (hasRepeatTable ? JSON.stringify(recordsMerged) : ''), [hasRepeatTable, recordsMerged]);
+  const sigPrefix = useMemo(() => ctxSig.parts.join('\0'), [ctxSig]);
+
+  // Space (or middle-mouse) held down pans the canvas instead of editing.
+  useEffect(() => {
+    const mark = (down: boolean) => (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      const t = e.target as HTMLElement | null;
+      if (t && typeof t.closest === 'function' && t.closest('input, textarea, select, button, a, [contenteditable]')) return;
+      if (down) e.preventDefault();
+      spaceRef.current = down;
+      setSpaceHeld(down);
+    };
+    const on = mark(true), off = mark(false);
+    addEventListener('keydown', on);
+    addEventListener('keyup', off);
+    return () => { removeEventListener('keydown', on); removeEventListener('keyup', off); };
+  }, []);
 
   const markupFor = (o: LabelObject): string => {
-    const sig = [...ctxSig.parts, ctxSig.uses(o) ? recordSig : '', o.type === 'table' && o.repeat === 'records' ? recordsSig : ''].join('\0');
+    if (!markupFn) return placeholderMarkup(o);
+    const sig = `${sigPrefix}\0${ctxSig.uses(o) ? recordSig : ''}\0${o.type === 'table' && o.repeat === 'records' ? recordsSig : ''}`;
     const hit = htmlCache.get(o);
     if (hit && hit.sig === sig) return hit.html;
-    const html = renderObjectMarkup(markupDoc, o, ctx, 96);
+    const html = markupFn(markupDoc, o, ctx, 96);
     htmlCache.set(o, { sig, html });
     return html;
   };
@@ -164,7 +212,13 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       if (!o) return;
       const { box, handle } = g;
       let { x, y, w, h } = box;
-      const dx = p.x - g.x0, dy = p.y - g.y0;
+      const dxPage = p.x - g.x0, dyPage = p.y - g.y0;
+      // Handles live in the object's rotated frame: convert the pointer delta into that
+      // frame so dragging the visual "east" handle of a 90° object resizes along its width.
+      const th = (((o.rotation ?? 0) % 360) * Math.PI) / 180;
+      const cos = Math.cos(th), sin = Math.sin(th);
+      const dx = dxPage * cos + dyPage * sin;
+      const dy = -dxPage * sin + dyPage * cos;
       if (handle.includes('e')) w = snapV(box.x + box.w + dx, mods) - x;
       if (handle.includes('s')) h = snapV(box.y + box.h + dy, mods) - y;
       if (handle.includes('w')) { x = snapV(box.x + dx, mods); w = box.x + box.w - x; }
@@ -192,7 +246,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   };
 
   const onObjectDown = (e: PointerEvent, o: LabelObject) => {
-    if (tool !== 'select' || e.button !== 0) return;
+    if (spaceRef.current || tool !== 'select' || e.button !== 0) return; // let pan see it
     e.stopPropagation();
     const s = st();
     const additive = e.shiftKey || e.metaKey || e.ctrlKey;
@@ -208,6 +262,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   };
 
   const onHandleDown = (e: PointerEvent, o: LabelObject, handle: Handle) => {
+    if (spaceRef.current) return; // pan instead
     e.stopPropagation();
     const p = toPage(e);
     st().begin();
@@ -216,6 +271,14 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   };
 
   const onBackgroundDown = (e: PointerEvent) => {
+    if (spaceRef.current || e.button === 1) {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      e.preventDefault();
+      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+      setGesture({ kind: 'pan', x0: e.clientX, y0: e.clientY, sl: scroller.scrollLeft, st: scroller.scrollTop });
+      return;
+    }
     if (e.button !== 0) return;
     const p = toPage(e);
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
@@ -227,6 +290,14 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const onMove = (e: PointerEvent) => {
     const g = gestureRef.current;
     if (!g) return;
+    if (g.kind === 'pan') {
+      const scroller = scrollRef.current;
+      if (scroller) {
+        scroller.scrollLeft = g.sl - (e.clientX - g.x0);
+        scroller.scrollTop = g.st - (e.clientY - g.y0);
+      }
+      return;
+    }
     const p = toPage(e);
     if (g.kind === 'move' || g.kind === 'resize') {
       // Coalesce to animation frames: pointermove can fire far faster than the frame rate,
@@ -301,10 +372,13 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
 
   const rect = gesture && (gesture.kind === 'marquee' || gesture.kind === 'create') ? gesture : null;
   const single = selected.length === 1 ? doc.objects.find((o) => o.id === selected[0]) : undefined;
+  // Compute each object's markup once per render and share it between the SVG and hit layers.
+  const htmlById = new Map<string, string>();
+  for (const o of drawn) htmlById.set(o.id, markupFor(o));
 
   return (
     <>
-      <div class="canvas-scroll" ref={scrollRef}>
+      <div class={`canvas-scroll${spaceHeld ? ' space-pan' : ''}${gesture?.kind === 'pan' ? ' panning' : ''}`} ref={scrollRef}>
         <div class="canvas-stage" style={{ width: `${pageW * k + 120}px`, height: `${pageH * k + 120}px` }}>
           <div class="page-wrap">
             <Ruler length={pageW} k={k} axis="x" />
@@ -321,10 +395,10 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
             >
               <svg class="page-svg" viewBox={`0 0 ${pageW * PX_PER_MM} ${pageH * PX_PER_MM}`} width="100%" height="100%">
                 <rect width="100%" height="100%" fill={bg} />
-                {drawn.map((o) => <g key={o.id} dangerouslySetInnerHTML={{ __html: markupFor(o) }} />)}
+                {drawn.map((o) => <g key={o.id} dangerouslySetInnerHTML={{ __html: htmlById.get(o.id) ?? '' }} />)}
               </svg>
               {showGrid && grid * k >= 5 && <div class="grid-overlay" />}
-              {drawn.filter((o) => own.has(o.id) && isObjectVisible(o, ctx)).map((o) => {
+              {drawn.filter((o) => own.has(o.id) && (markupFn ? (htmlById.get(o.id) ?? '') !== '' : isObjectVisible(o, ctx))).map((o) => {
                 const sel = selectedSet.has(o.id);
                 // Hollow shapes are only grabbable on their outline, so objects inside stay clickable.
                 const hollow = o.type === 'shape' && (o.shape === 'line' || !o.fill || o.fill === 'none');

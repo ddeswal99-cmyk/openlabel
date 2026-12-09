@@ -1,3 +1,4 @@
+import { useMemo } from 'preact/hooks';
 import { useStore } from './store';
 
 /**
@@ -49,7 +50,7 @@ export const translate = (lang: string, text: string): string => DICT[lang]?.[te
 /** Hook returning `t(englishText)` for the active language; re-renders when the language changes. */
 export function useT(): (text: string) => string {
   const lang = useStore((s) => s.lang);
-  return (text) => translate(lang, text);
+  return useMemo(() => (text: string) => translate(lang, text), [lang]);
 }
 
 export const translatedKeys = KEYS;

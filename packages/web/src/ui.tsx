@@ -50,6 +50,7 @@ const PATHS: Record<string, string> = {
   data: 'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
   design: 'M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z',
   logo: 'M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4',
+  help: 'M12 21a9 9 0 110-18 9 9 0 010 18zM9.6 9.4a2.6 2.6 0 114.8 1.1c-.7.8-2.4 1.3-2.4 3M12 17h.01',
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof PATHS | string; size?: number }) {

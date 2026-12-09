@@ -1,8 +1,14 @@
 import { defineConfig } from 'vite';
+import { fileURLToPath } from 'node:url';
 import preact from '@preact/preset-vite';
 
 export default defineConfig({
   plugins: [preact()],
+  resolve: {
+    // The designer uses a lean barrel without the SVG renderer (see src/coreBarrel.ts) so
+    // the barcode engine is not in the initial bundle; the renderer loads lazily.
+    alias: { '@openlabel/core': fileURLToPath(new URL('./src/coreBarrel.ts', import.meta.url)) },
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

@@ -25,7 +25,7 @@ interface State {
   future: HistoryEntry[];
   dirty: boolean;
   toasts: Toast[];
-  dialog: null | 'print' | 'library' | 'export' | 'wizard';
+  dialog: null | 'print' | 'library' | 'export' | 'wizard' | 'help';
   lang: string;
   /** Server revision the open document was loaded from / last saved as (for conflict detection). */
   remote: { id: string; rev: number } | null;

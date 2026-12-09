@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
-import { readLocal, useStore } from './store';
+import { readLocal, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
 import { LANGUAGES, useT } from './i18n';
-import { loadServerFonts } from './fonts';
+import { ensureFontFaces } from './fonts';
 import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
 import { Inspector } from './components/Inspector';
@@ -52,9 +52,66 @@ function Designer() {
   const dialog = useStore((s) => s.dialog);
   const [tool, setTool] = useState<ToolId>('select');
   const [dialogs, setDialogs] = useState<DialogsModule | null>(null);
+  const [inspW, setInspW] = useState<number>(() => {
+    const v = Number(readLocal('openlabel:inspw'));
+    return v >= 260 && v <= 560 ? v : 342;
+  });
+  const [inspOpen, setInspOpen] = useState(() => readLocal('openlabel:inspopen') !== '0');
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const splitWRef = useRef(inspW);
   const s = useStore.getState;
 
-  useEffect(() => { void loadServerFonts(); }, []);
+  const toggleInspector = () => {
+    const next = !inspOpen;
+    setInspOpen(next);
+    writeLocal('openlabel:inspopen', next ? '1' : '0');
+  };
+  const startSplit = (e: PointerEvent) => {
+    e.preventDefault();
+    const x0 = e.clientX;
+    splitWRef.current = inspW;
+    const move = (ev: PointerEvent) => {
+      const w = Math.min(560, Math.max(260, inspW + (x0 - ev.clientX)));
+      splitWRef.current = w;
+      workspaceRef.current?.style.setProperty('--inspw', `${w}px`);
+    };
+    const up = () => {
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', up);
+      removeEventListener('pointercancel', up);
+      setInspW(splitWRef.current);
+      writeLocal('openlabel:inspw', String(splitWRef.current));
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
+  };
+  const splitKey = (e: KeyboardEvent) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const w = Math.min(560, Math.max(260, inspW + (e.key === 'ArrowLeft' ? 16 : -16)));
+    setInspW(w);
+    writeLocal('openlabel:inspw', String(w));
+  };
+
+  useEffect(() => {
+    // Load uploaded font FILES only for families this document actually uses (the list is
+    // cached separately): a library of brand fonts must not tax every startup.
+    let lastKey = '';
+    const ensure = (doc: import('@openlabel/core').LabelDocument) => {
+      const fams = new Set<string>();
+      for (const o of doc.objects) {
+        const ff = (o as { fontFamily?: string }).fontFamily;
+        if (ff) fams.add(ff);
+      }
+      const key = [...fams].sort().join('|');
+      if (key === lastKey) return;
+      lastKey = key;
+      void ensureFontFaces(fams);
+    };
+    ensure(useStore.getState().doc);
+    return useStore.subscribe((s, prev) => { if (s.doc !== prev.doc) ensure(s.doc); });
+  }, []);
 
   // Dialogs are big and rarely open: fetch their chunk only when one is first requested.
   useEffect(() => {
@@ -91,6 +148,7 @@ function Designer() {
           .map((o) => [o.id, { x: +(o.x + dx / toMm(1, o.unit)).toFixed(3), y: +(o.y + dy / toMm(1, o.unit)).toFixed(3) }]));
         st.updateObjects(patches, 'nudge');
       } else if (!mod && !e.altKey) {
+        if (key === '?') { st.set({ dialog: 'help' }); return; }
         const t = tools.find((x) => x.key === key);
         if (t) setTool(t.id);
       }
@@ -119,16 +177,26 @@ function Designer() {
     <div class="app">
       <TopBar />
       <StaleBanner />
-      <div class="workspace">
+      <div class={`workspace${inspOpen ? '' : ' insp-collapsed'}`} ref={workspaceRef} style={{ '--inspw': inspOpen ? `${inspW}px` : '38px' } as never}>
         <ToolRail tool={tool} setTool={setTool} />
         <main class="canvas-area"><Canvas tool={tool} setTool={setTool} /></main>
-        <Inspector />
+        {inspOpen
+          ? <Inspector />
+          : <div class="inspector collapsed"><IconButton icon="chevL" label="Show inspector" onClick={toggleInspector} /></div>}
+        {inspOpen && (
+          <div
+            class="panel-splitter" role="separator" aria-orientation="vertical" aria-label="Resize inspector panel"
+            tabIndex={0} title="Drag to resize · double-click to collapse · arrow keys resize"
+            onPointerDown={startSplit as never} onDblClick={toggleInspector} onKeyDown={splitKey as never}
+          />
+        )}
       </div>
       <StatusBar />
       <Toasts />
       {dialog === 'print' && (dialogs ? <dialogs.PrintDialog /> : <DialogLoading title="Print" />)}
       {dialog === 'library' && (dialogs ? <dialogs.LibraryDialog /> : <DialogLoading title="Label library" />)}
       {dialog === 'wizard' && (dialogs ? <dialogs.WizardDialog /> : <DialogLoading title="New label" />)}
+      {dialog === 'help' && <HelpDialog />}
     </div>
   );
 }
@@ -136,6 +204,29 @@ function Designer() {
 function DialogLoading({ title }: { title: string }) {
   const close = () => useStore.getState().set({ dialog: null });
   return <Modal title={title} onClose={close}><p class="hint">Loading…</p></Modal>;
+}
+
+const SHORTCUTS: [string, string][] = [
+  ['Ctrl/⌘ S', 'Open the library (save)'], ['Ctrl/⌘ P', 'Print dialog'],
+  ['Ctrl/⌘ Z · Ctrl/⌘ ⇧ Z', 'Undo · redo'], ['Ctrl/⌘ C · Ctrl/⌘ V', 'Copy · paste'],
+  ['Ctrl/⌘ D', 'Duplicate selection'], ['Ctrl/⌘ A', 'Select all on this side'],
+  ['Delete / Backspace', 'Remove selection'], ['Arrow keys', 'Nudge (⇧ ×5 · ⌥ ×0.1 mm)'],
+  ['Esc', 'Clear selection, select tool'], ['Ctrl/⌘ + wheel', 'Zoom at pointer'],
+  ['Space / middle-drag', 'Pan the canvas'], ['Alt (while dragging)', 'Move without snapping'],
+  ['Shift (while resizing)', 'Keep proportions'], ['? ', 'This shortcuts list'],
+  ['V T B Q R E L Y I G', 'Tools: select, text, barcode, QR, rect, ellipse, line, symbol, image, table'],
+];
+
+function HelpDialog() {
+  const close = () => useStore.getState().set({ dialog: null });
+  return (
+    <Modal title="Keyboard shortcuts" onClose={close} footer={<button class="btn primary" onClick={close}>Done</button>}>
+      <dl class="shortcuts">
+        {SHORTCUTS.map(([k, what]) => <div key={k}><dt><kbd>{k}</kbd></dt><dd>{what}</dd></div>)}
+      </dl>
+      <p class="hint">Hold <kbd>Alt</kbd> to move without snapping and double-click the inspector divider to collapse it.</p>
+    </Modal>
+  );
 }
 
 async function handleImport(file: File, confirmDrop = false) {
@@ -219,8 +310,16 @@ function TopBar() {
         <IconButton icon="undo" label={`${t('Undo')} (Ctrl+Z)`} disabled={!canUndo} onClick={() => s().undo()} />
         <IconButton icon="redo" label={`${t('Redo')} (Ctrl+Shift+Z)`} disabled={!canRedo} onClick={() => s().redo()} />
       </div>
-      <div class="doc-title" title={docName}>{docName}{dirty && <span class="dot" title="Unsaved changes" />}</div>
+      <div class="doc-title" title={docName}>
+        <input
+          class="doc-name" value={docName} aria-label="Document name" spellcheck={false}
+          style={{ width: `${Math.max(6, docName.length + 1)}ch` }}
+          onInput={(e) => s().patchDoc({ name: (e.target as HTMLInputElement).value }, 'name')}
+        />
+        {dirty && <span class="dot" title="Unsaved changes" />}
+      </div>
       <div class="spacer" />
+      <IconButton icon="help" label="Keyboard shortcuts (?)" onClick={() => s().set({ dialog: 'help' })} />
       <select class="mini lang" value={uiLang} aria-label={t('Language')} title={t('Language')} onChange={(e) => s().set({ lang: (e.target as HTMLSelectElement).value })}>
         {LANGUAGES.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
       </select>
@@ -263,12 +362,14 @@ function StatusBar() {
   const page = useStore((s) => s.doc.page);
   const count = useStore((s) => s.doc.objects.length);
   const sel = useStore((s) => s.selected.length);
+  const selObj = useStore((s) => (s.selected.length === 1 ? s.doc.objects.find((o) => o.id === s.selected[0]) : undefined));
   const s = useStore.getState;
   const t = useT();
   return (
     <footer class="statusbar">
       <span class="status-size">{+page.width.toFixed(2)} × {+page.height.toFixed(2)} {page.unit}{page.columns * page.rows > 1 ? ` · ${page.columns}×${page.rows} sheet` : ''}</span>
       <span>{count} {t('objects')}{sel ? ` · ${sel} ${t('selected')}` : ''}</span>
+      {selObj && <span class="status-size">{selObj.name ?? selObj.type}: {+selObj.width.toFixed(2)} × {+selObj.height.toFixed(2)} {selObj.unit}</span>}
       {sides === 2 && (
         <div class="seg small" role="group" aria-label="Label side">
           <button class={side === 'front' ? 'active' : ''} aria-pressed={side === 'front'} onClick={() => s().set({ side: 'front' })}>{t('Front')}</button>
@@ -291,7 +392,12 @@ function Toasts() {
   return (
     <div class="toasts" role="status" aria-live="polite">
       {toasts.map((t) => (
-        <div key={t.id} class={`toast ${t.kind}`} onClick={() => useStore.getState().dismiss(t.id)}>{t.text}</div>
+        <div key={t.id} class={`toast ${t.kind}`} onClick={() => useStore.getState().dismiss(t.id)}>
+          <span>{t.text}</span>
+          <button type="button" class="toast-x" aria-label="Dismiss notification" onClick={(e) => { e.stopPropagation(); useStore.getState().dismiss(t.id); }}>
+            <Icon name="x" size={13} />
+          </button>
+        </div>
       ))}
     </div>
   );

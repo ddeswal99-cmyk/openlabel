@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, type LabelDocument, type StockPreset } from '@openlabel/core';
 import { ApiError, api, readLocal, removeLocal, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
@@ -228,6 +228,7 @@ export function LibraryDialog() {
   const [docs, setDocs] = useState<ListedDoc[] | null>(null);
   const [error, setError] = useState('');
   const [open, setOpen] = useState<string | null>(null);
+  const openRef = useRef<string | null>(null);
   const [sigs, setSigs] = useState<Sig[]>([]);
   const [signing, setSigning] = useState<{ id: string; action: string } | null>(null);
   const [reason, setReason] = useState('');
@@ -262,9 +263,12 @@ export function LibraryDialog() {
   };
 
   const expand = async (d: ListedDoc) => {
-    if (open === d.id) { setOpen(null); return; }
-    setOpen(d.id); setSigning(null);
-    try { setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(d.id)}`)).signatures); } catch { setSigs([]); }
+    if (open === d.id) { setOpen(null); openRef.current = null; return; }
+    setOpen(d.id); openRef.current = d.id; setSigning(null);
+    try {
+      const sigs = (await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(d.id)}`)).signatures;
+      if (openRef.current === d.id) setSigs(sigs); // a slower earlier fetch must not overwrite this one
+    } catch { if (openRef.current === d.id) setSigs([]); }
   };
 
   const sign = async () => {
@@ -275,7 +279,7 @@ export function LibraryDialog() {
       s().toast(`Signed: ${target.action}`, 'success');
       setSigning(null); setReason('');
       await load();
-      setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(target.id)}`)).signatures);
+      if (openRef.current === target.id) setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(target.id)}`)).signatures);
     } catch (e) { s().toast((e as Error).message, 'error'); }
   };
 

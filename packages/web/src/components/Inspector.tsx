@@ -4,7 +4,7 @@ import {
   type ObjectRule, type ShapeKind, type ShapeObject, type SymbolObject, type TableObject, type TextObject, type Unit,
 } from '@openlabel/core';
 import { api, useStore, type Tab } from '../store';
-import { COMMON_FONTS, loadServerFonts, uploadFont, type ServerFont } from '../fonts';
+import { COMMON_FONTS, fetchServerFonts, uploadFont, type ServerFont } from '../fonts';
 import { useT } from '../i18n';
 import { ColorField, Field, Icon, IconButton, NumberField, Select, TextField, Toggle } from '../ui';
 
@@ -210,6 +210,12 @@ function ObjectPanel({ o }: { o: LabelObject }) {
             ? <Select label="Side" value={o.side ?? 'front'} options={[['front', 'Front'], ['back', 'Back']]} onChange={(v) => up({ side: v as 'front' | 'back' })} />
             : <TextField label="Layer" value={o.layer ?? ''} onChange={(v) => up({ layer: v || undefined })} />}
         </div>
+        <Select<Unit> label="Units" value={o.unit} options={[['mm', 'Millimetres'], ['in', 'Inches'], ['pt', 'Points'], ['px', 'Pixels (96 dpi)']]} onChange={(v) => {
+          // Same physical object, new unit: convert its geometry (the <Select> is wide below).
+          const k = toMm(1, o.unit) / toMm(1, v);
+          const c = (n: number) => +(n * k).toFixed(4);
+          up({ unit: v, x: c(o.x), y: c(o.y), width: c(o.width), height: c(o.height) });
+        }} />
         <AlignBar />
       </section>
       <section>
@@ -380,7 +386,11 @@ function TableProps({ o }: { o: TableObject }) {
         {Array.from({ length: o.rows }, (_, r) => Array.from({ length: o.columns }, (_, c) => (
           <input key={`${r}-${c}`} value={cellGrid[r]?.[c] ?? ''} aria-label={`Row ${r + 1} column ${c + 1}`} onInput={(e) => {
             const cells = cellGrid.map((row) => (Array.isArray(row) ? [...row] : []));
-            (cells[r] ??= [])[c] = (e.target as HTMLInputElement).value;
+            const target = (cells[r] ??= []);
+            // Pad first: assigning past the end would leave sparse holes that serialise to
+            // null and then fail document validation on the next load.
+            while (target.length < c) target.push('');
+            target[c] = (e.target as HTMLInputElement).value;
             useStore.getState().updateObject(o.id, { cells } as never, `cell:${o.id}:${r}:${c}`);
           }} />
         )))}
@@ -414,6 +424,8 @@ function LayersTab() {
             onClick={() => s().updateObject(o.id, { visible: o.visible === false ? undefined : false })}
           />
           <IconButton icon={o.locked ? 'lock' : 'unlock'} label={o.locked ? 'Unlock' : 'Lock'} active={o.locked} onClick={() => s().updateObject(o.id, { locked: !o.locked })} />
+          <IconButton icon="copy" label="Duplicate this layer" onClick={() => { s().select(o.id); s().duplicateSelected(); }} />
+          <IconButton icon="trash" label="Delete this layer" kind="danger" disabled={o.locked} onClick={() => { s().select(o.id); s().removeSelected(); }} />
         </li>
       ))}
     </ul>
@@ -446,7 +458,7 @@ function FontPicker({ value, onChange }: { value: string; onChange: (v: string) 
   const [fonts, setFonts] = useState<ServerFont[]>(COMMON_FONTS.map((family) => ({ family, custom: false })));
   useEffect(() => {
     let live = true;
-    void loadServerFonts().then((f) => { if (live) setFonts(f); });
+    void fetchServerFonts().then((f) => { if (live && f.length) setFonts(f); });
     return () => { live = false; };
   }, []);
   const names = useMemo(() => [...new Set([...fonts.map((f) => f.family), ...COMMON_FONTS])], [fonts]);
@@ -460,7 +472,7 @@ function FontPicker({ value, onChange }: { value: string; onChange: (v: string) 
             const f = (e.target as HTMLInputElement).files?.[0];
             (e.target as HTMLInputElement).value = '';
             if (!f) return;
-            try { onChange(await uploadFont(f)); setFonts(await loadServerFonts()); }
+            try { onChange(await uploadFont(f)); setFonts(await fetchServerFonts(true)); }
             catch (err) { useStore.getState().toast(`Font upload failed: ${(err as Error).message}`, 'error'); }
           }} />
         </label>

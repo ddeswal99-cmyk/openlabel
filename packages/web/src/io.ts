@@ -1,4 +1,10 @@
-import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, renderSVG, printerLanguageGaps, sheetSizeMM, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat } from '@openlabel/core';
+import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
+
+type RenderSvgFn = (doc: LabelDocument, options?: RenderOptions) => string;
+let renderSvgPromise: Promise<RenderSvgFn> | undefined;
+/** Loads the SVG/barcode renderer chunk on first export instead of at startup. */
+const loadRenderSVG = (): Promise<RenderSvgFn> =>
+  (renderSvgPromise ??= import('../../core/dist/index.js').then((m) => m.renderSVG).catch((err: unknown) => { renderSvgPromise = undefined; throw err; }));
 
 export function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -56,6 +62,7 @@ export const EXPORT_FORMATS: { format: RenderFormat; hint: string }[] = [
 /** Rasterise the objects a printer language cannot draw natively, mirroring the server's buildBitmaps. */
 async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', record: Record<string, unknown>, records: Record<string, unknown>[] | undefined, dpi: number): Promise<Record<string, Bitmap1>> {
   const ctx = contextFor(doc, { record, records, dpi });
+  const renderSVG = await loadRenderSVG();
   const bitmaps: Record<string, Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, undefined)) {
     if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
@@ -74,7 +81,7 @@ async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | '
 
 export async function exportDocument(doc: LabelDocument, format: RenderFormat, record: Record<string, unknown>, dpi = 300, records?: Record<string, unknown>[]): Promise<void> {
   const base = slug(doc.name);
-  if (format === 'svg') return download(new Blob([renderSVG(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
+  if (format === 'svg') return download(new Blob([ (await loadRenderSVG())(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
   if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
     const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : format === 'tspl2' ? toTSPL2 : toTSPL;
     // Tables are emitted natively; bitmap objects are rasterised here on canvas.
@@ -87,6 +94,7 @@ export async function exportDocument(doc: LabelDocument, format: RenderFormat, r
     const part = format === 'zpl' ? text : printerBytes(text);
     return download(new Blob([part as BlobPart], { type: 'text/plain' }), `${base}.${format}`);
   }
+  const renderSVG = await loadRenderSVG();
   const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
   if (format === 'png') return download(await toBlob(canvas, 'image/png'), `${base}.png`);
   if (format === 'jpg') return download(await toBlob(canvas, 'image/jpeg', 0.92), `${base}.jpg`);
@@ -100,7 +108,7 @@ export async function exportDocument(doc: LabelDocument, format: RenderFormat, r
   const { PDFDocument } = await import('pdf-lib');
   const pdf = await PDFDocument.create();
   const image = await pdf.embedPng(await (await toBlob(canvas, 'image/png')).arrayBuffer());
-  const size = sheetSizeMM(doc);
+  const size = sheetGrid(doc.page); // whole-sheet size in mm (same value sheetSizeMM returns)
   const page = pdf.addPage([(size.width * 72) / 25.4, (size.height * 72) / 25.4]);
   page.drawImage(image, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
   download(new Blob([(await pdf.save()) as BlobPart], { type: 'application/pdf' }), `${base}.pdf`);

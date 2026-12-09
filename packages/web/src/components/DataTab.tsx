@@ -60,11 +60,8 @@ export function DataTab() {
   const active = useStore((s) => s.activeRecord);
   const s = useStore.getState;
   const record = records[active] ?? {};
-  const fields = useMemo(() => {
-    const keys = new Set<string>(Object.keys(record));
-    for (const k of collectFields(doc.objects)) keys.add(k);
-    return [...keys];
-  }, [doc.objects, record]);
+  const tokenFields = useMemo(() => collectFields(doc.objects), [doc.objects]);
+  const fields = useMemo(() => [...new Set([...Object.keys(record), ...tokenFields])], [record, tokenFields]);
 
   return (
     <>
@@ -134,7 +131,22 @@ function DataSourcePanel({ source }: { source?: DataSource }) {
     <section>
       <h3>Data source</h3>
       <div class="grid2">
-        <Select label="Type" value={ds.kind} options={[['inline', 'Embedded records'], ['csv', 'CSV file'], ['json', 'JSON file'], ['xml', 'XML file'], ['xlsx', 'Excel (.xlsx)'], ['sqlite', 'SQLite file'], ['sql', 'Database connection (Postgres, MySQL, SQLite)'], ['rest', 'REST API']]} onChange={(v) => up({ kind: v as DataSource['kind'] })} />
+        <Select label="Type" value={ds.kind} options={[['inline', 'Embedded records'], ['csv', 'CSV file'], ['json', 'JSON file'], ['xml', 'XML file'], ['xlsx', 'Excel (.xlsx)'], ['sqlite', 'SQLite file'], ['sql', 'Database connection (Postgres, MySQL, SQLite)'], ['rest', 'REST API']]} onChange={(v) => {
+          // Keep only the fields this kind actually uses: a stale path/url/query from the
+          // previous kind must not ride along (and confuse the server) after switching.
+          const kind = v as DataSource['kind'];
+          const fileKind = ['csv', 'json', 'xml', 'xlsx', 'sqlite'].includes(kind);
+          const next: DataSource = {
+            kind,
+            ...(ds.filter ? { filter: ds.filter } : {}),
+            ...(ds.records ? { records: ds.records } : {}),
+            ...(fileKind && ds.path ? { path: ds.path } : {}),
+            ...(kind === 'xlsx' && ds.sheet ? { sheet: ds.sheet } : {}),
+            ...((kind === 'sqlite' || kind === 'sql') && ds.query ? { query: ds.query } : {}),
+            ...(kind === 'sql' && ds.connection ? { connection: ds.connection } : {}),
+          };
+          s().patchDoc({ data: next }, 'data');
+        }} />
         {ds.kind === 'xlsx' && <TextField label="Sheet" value={ds.sheet ?? ''} onChange={(v) => up({ sheet: v || undefined })} />}
       </div>
       {['csv', 'json', 'xml', 'xlsx', 'sqlite'].includes(ds.kind) && <TextField label="Path (inside the server data folder)" value={ds.path ?? ''} onChange={(v) => up({ path: v })} mono wide />}

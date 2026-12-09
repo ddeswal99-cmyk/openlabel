@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import { defaultValues, recordFromForm, renderSVG, validateForm, type FormValues, type LabelDocument } from '@openlabel/core';
+import { defaultValues, recordFromForm, validateForm, type FormValues, type LabelDocument, type RenderOptions } from '@openlabel/core';
 import { ApiError, api, readLocal } from '../store';
 import { Icon, NumberField } from '../ui';
 import { FormFields } from './FormFields';
@@ -59,7 +59,14 @@ export function FormPage({ id }: { id: string }) {
     const t = setTimeout(() => setSettledRecord(record), 120);
     return () => clearTimeout(t);
   }, [record]);
-  const svg = useMemo(() => (doc ? renderSVG(doc, { record: { ...(doc.defaults ?? {}), ...settledRecord }, single: true, dpi: 96 }) : ''), [doc, settledRecord]);
+  const [renderSvg, setRenderSvg] = useState<((doc: LabelDocument, options?: RenderOptions) => string) | null>(null);
+  useEffect(() => {
+    let live = true;
+    import('../../../core/dist/index.js').then((m) => { if (live) setRenderSvg(() => m.renderSVG); })
+      .catch(() => { if (live) setMessage({ ok: false, text: 'The label preview failed to load — reload the page.' }); });
+    return () => { live = false; };
+  }, []);
+  const svg = useMemo(() => (doc && renderSvg ? renderSvg(doc, { record: { ...(doc.defaults ?? {}), ...settledRecord }, single: true, dpi: 96 }) : ''), [doc, settledRecord, renderSvg]);
 
   if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in with a token if the server requires one (Library → Server access token).</p></main>;
   if (!doc) return <main class="form-page"><p class="hint">Loading…</p></main>;
