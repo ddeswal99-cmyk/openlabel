@@ -47,9 +47,9 @@ export interface ServerOptions {
 const MIME: Record<RenderFormat, string> = {
   svg: 'image/svg+xml', png: 'image/png', pdf: 'application/pdf',
   jpg: 'image/jpeg', bmp: 'image/bmp', tiff: 'image/tiff', pbm: 'image/x-portable-bitmap',
-  zpl: 'text/plain; charset=utf-8', epl: 'text/plain', tspl: 'text/plain',
+  zpl: 'text/plain; charset=utf-8', epl: 'text/plain', tspl: 'text/plain', tspl2: 'text/plain',
 };
-const PRINT_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl', 'pdf', 'png']);
+const PRINT_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl', 'tspl2', 'pdf', 'png']);
 
 class HttpError extends Error {
   constructor(public statusCode: number, message: string, public code?: string) { super(message); }

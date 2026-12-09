@@ -235,7 +235,7 @@ and `makeSscc` are also exported.
 
 ## Printer output
 
-ZPL, EPL2 and TSPL lay out multi-up sheets and page margins exactly like the SVG/PDF renderer: the
+ZPL, EPL2, TSPL and TSPL2 lay out multi-up sheets and page margins exactly like the SVG/PDF renderer: the
 media is the whole sheet and one label cell is stamped once per column/row. White-on-black
 (`page.invert`) is emitted as `^LRY` (ZPL), `REVERSE` (TSPL) and the text reverse flag (EPL, which has
 no area reverse command). Control characters in data are stripped or hex-escaped so they can never be
@@ -249,12 +249,17 @@ left-aligned at the box edge. Rectangles/ellipses rotated by 90°/270° swap wid
 their centre, and diagonal lines use `^GD` (ZPL), `LS` (EPL) and `DIAGONAL` (TSPL). Aztec and
 MaxiCode are native in all three languages; TSPL additionally covers Code 11, Telepen, POSTNET,
 Plessey, Industrial 2-of-5, Code 49 and EAN-14 via `BARCODE`, and GS1 DataMatrix via `DMATRIX`
-with `~1` FNC1 separators. Symbologies with no native command in a language (for example the postal
+with `~1` FNC1 separators. TSPL2 uses the same core syntax with the differences the TSPL/TSPL2
+manual documents for TSPL2 firmware: Code 39 is `"39S"` (standard) while `"39"` is full ASCII
+(so Code 39 Extended maps to `"39"`), and Codablock F has a native `CODABLOCK` command instead
+of being refused as in TSPL. GS1 DataBar stays refused in both TSPL variants: the manual's `RSS`
+command takes a composite payload whose plain-GTIN form is not documented well enough to emit
+unverified. Symbologies with no native command in a language (for example the postal
 4-state codes or Micro QR in ZPL) are refused at print time (`printerLanguageGaps`) rather than
 silently encoded as another symbology. Images, symbols and the shapes a language cannot draw (EPL ellipses
 and rounded rectangles, filled ellipses in TSPL, polygons and other presets) are rasterised to 1-bit
-bitmaps — `^GFA` for ZPL, `GW` for EPL, `BITMAP` for TSPL — by the Node layer, or on canvas for
-browser exports, so EPL/TSPL jobs are binary streams (`toEPL`/`toTSPL` return byte-strings; the
+bitmaps — `^GFA` for ZPL, `GW` for EPL, `BITMAP` for TSPL/TSPL2 — by the Node layer, or on canvas for
+browser exports, so EPL/TSPL/TSPL2 jobs are binary streams (`toEPL`/`toTSPL`/`toTSPL2` return byte-strings; the
 async renderers and print paths return the exact bytes). Arbitrary-angle
 rotation is likewise refused for printer output rather than approximated.
 

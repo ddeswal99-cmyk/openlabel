@@ -71,16 +71,16 @@ every feature BarTender advertises now has a row, including the ones we do not b
 
 | # | Feature | Editions | OpenLabel |
 |---|---|---|---|
-| 3.1 | 12,000+ printer drivers | S–E | 🟡 Native ZPL/EPL/TSPL (multi-up sheets, margins, white-on-black, control-character safe), raw TCP 9100, CUPS, **Windows spooler (not yet run on Windows)**; no vendor driver library |
+| 3.1 | 12,000+ printer drivers | S–E | 🟡 Native ZPL/EPL/TSPL/TSPL2 (multi-up sheets, margins, white-on-black, control-character safe), raw TCP 9100, CUPS, **Windows spooler (not yet run on Windows)**; no vendor driver library |
 | 3.2 | Optimized printing | S–E | ✅ vector output, 203/300 dpi sizing |
 | 3.3 | Printer configuration & diagnostics | S–E | ✅ Reachability check, Zebra status (`~HS`: out of media, head open, ribbon, temperature…), test label, printer lists (CUPS / Windows) |
 | 3.4 | On-demand and batch printing | S–E | ✅ copies + records → jobs |
 | 3.5 | Print preview | S–E | ✅ live SVG preview |
-| 3.6 | Image export in 35+ formats | S–E | 🟡 10 export formats: PDF, PNG, JPEG, SVG, BMP, TIFF, PBM, ZPL, EPL, TSPL; not 35+ |
+| 3.6 | Image export in 35+ formats | S–E | 🟡 11 export formats: PDF, PNG, JPEG, SVG, BMP, TIFF, PBM, ZPL, EPL, TSPL, TSPL2; not 35+ |
 | 3.7 | Native PDF generation | A/E | ✅ pdf-lib |
 | 3.8 | Remote, web-based printing | P–E | ✅ REST `/api/print` |
 | 3.9 | Driverless remote printing | C | ✅ raw TCP 9100 |
-| 3.10 | Printer code templates | A/E | ✅ ZPL/EPL/TSPL generators |
+| 3.10 | Printer code templates | A/E | ✅ ZPL/EPL/TSPL/TSPL2 generators |
 | 3.11 | Reprint labels/documents | A/E | ✅ print history stores the job; `POST /api/reprints/:id` prints it again exactly (same records, serial numbers and dates) |
 | 3.12 | Printer failover | E | ✅ ordered printer list with retry |
 | 3.13 | BarTender Mobile App | C | 🟡 The web designer and form work in a phone browser; no native app |

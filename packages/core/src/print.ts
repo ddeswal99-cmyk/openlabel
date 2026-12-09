@@ -11,7 +11,7 @@ import { normalizeCopies } from './units.js';
 import { printerLanguageGaps, unknownObjectTypes } from './printer-languages.js';
 import { printerBytes } from './encoders.js';
 
-export type PrintFormat = 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
+export type PrintFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
 
 export interface PrinterTarget {
   transport: 'tcp' | 'cups' | 'windows' | 'file';
@@ -54,7 +54,7 @@ export interface PrintJobRecord {
   renderedAt?: string;
 }
 
-const RAW_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl']);
+const RAW_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl', 'tspl2']);
 
 function run(cmd: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -151,7 +151,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
     const bad = barcodeErrors(doc, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
     if (bad.length) throw new Error(`Cannot print record ${i + 1}: ${bad.join('; ')}`);
   }
-  if (format === 'zpl' || format === 'epl' || format === 'tspl') {
+  if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
     // Tables print natively and bitmap objects are rasterised by renderBatch; what remains
     // (non-90° rotation) is refused rather than silently dropped.
     for (const [i, record] of records.entries()) {
@@ -161,7 +161,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   }
   const parts = format === 'png'
     ? await renderEachPNG(doc, records, renderOpts)
-    : [((d) => (Buffer.isBuffer(d) ? d : format === 'epl' || format === 'tspl' ? Buffer.from(printerBytes(d)) : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, renderOpts))];
+    : [((d) => (Buffer.isBuffer(d) ? d : format === 'epl' || format === 'tspl' || format === 'tspl2' ? Buffer.from(printerBytes(d)) : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, renderOpts))];
 
   const errors: string[] = [];
   for (const target of targets) {

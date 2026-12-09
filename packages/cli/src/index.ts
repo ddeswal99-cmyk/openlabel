@@ -42,8 +42,8 @@ async function readDoc(path: string, password?: string): Promise<LabelDocument> 
   return parseDocument(text);
 }
 
-const RENDER_FORMATS = ['svg', 'png', 'pdf', 'jpg', 'bmp', 'tiff', 'pbm', 'zpl', 'epl', 'tspl'];
-const PRINT_FORMATS = ['zpl', 'epl', 'tspl', 'pdf', 'png'];
+const RENDER_FORMATS = ['svg', 'png', 'pdf', 'jpg', 'bmp', 'tiff', 'pbm', 'zpl', 'epl', 'tspl', 'tspl2'];
+const PRINT_FORMATS = ['zpl', 'epl', 'tspl', 'tspl2', 'pdf', 'png'];
 const TRANSPORTS = ['tcp', 'cups', 'windows', 'file'];
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -200,7 +200,7 @@ program.command('import <file>')
   });
 
 program.command('render <file>')
-  .description('Render a label to svg, png, pdf, zpl, epl or tspl')
+  .description('Render a label to svg, png, pdf, zpl, epl, tspl or tspl2')
   .requiredOption('-o, --out <path>', 'output file')
   .option('-f, --format <format>', 'override format from extension')
   .option('-d, --data <json>', 'record JSON file (object, or array for a batch)')
@@ -257,7 +257,7 @@ program.command('print <file>')
   .option('-p, --port <port>', 'printer port for tcp', '9100')
   .option('--printer <name>', 'CUPS printer name')
   .option('-o, --out <path>', 'output path for file transport')
-  .option('-f, --format <format>', 'zpl | epl | tspl | pdf | png', 'zpl')
+  .option('-f, --format <format>', 'zpl | epl | tspl | tspl2 | pdf | png', 'zpl')
   .option('-n, --copies <n>', 'copies', '1')
   .option('-r, --record <kv...>', 'record key=value pairs')
   .option('-d, --data <json>', 'record JSON file (object, or array for a batch)')

@@ -15,7 +15,7 @@ export interface MonitorConfig {
   printExisting?: boolean;
   /** Where to print; passed through to the print routine. */
   target?: { transport: 'tcp' | 'cups' | 'windows' | 'file'; host?: string; port?: number; name?: string; path?: string };
-  format?: 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
+  format?: 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
 }
 
 export interface MonitorState { config: MonitorConfig; lastRun?: string; lastError?: string; printed: number; seen: number }

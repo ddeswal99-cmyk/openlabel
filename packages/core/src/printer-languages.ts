@@ -2,7 +2,8 @@
  * Native printer-language generators. Command references:
  *   ZPL II  — Zebra Programming Guide (^BC, ^BQ, ^BX, ^B7, ^BR, ^FB, ^FH, ^PQ, ^LR)
  *   EPL2    — Zebra EPL2 Programming Guide (A, B, b, X, LO, P, R)
- *   TSPL/2  — TSC TSPL/TSPL2 Programming Manual (TEXT, BARCODE, QRCODE, DMATRIX, BOX, BAR, REVERSE)
+ *   TSPL/2  — TSC TSPL/TSPL2 Programming Manual (TEXT, BARCODE, QRCODE, DMATRIX, BOX, BAR, REVERSE,
+ *             CODABLOCK); `tspl2` is the modern variant (Code 39 "39S"/"39" split, native CODABLOCK F)
  *
  * Multi-up sheets and page margins are laid out exactly like the SVG/PDF renderer: one label
  * cell is stamped once per column/row at its sheet position, and the media is the whole sheet.
@@ -29,13 +30,13 @@ export function needsBitmap(o: LabelObject): boolean {
  * Whether `format` needs object `o` rasterised: on top of the universally-bitmapped objects,
  * EPL has no ellipse or rounded-rectangle command, and TSPL's ELLIPSE draws an outline only.
  */
-export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl'): boolean {
+export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 'tspl2'): boolean {
   if (needsBitmap(o)) return true;
   // A rotated table cannot be drawn cell-by-cell rotated; rasterise it like other rotated graphics.
   if (o.type === 'table' && ((o.rotation ?? 0) % 360 + 360) % 360 !== 0) return true;
   if (o.type !== 'shape') return false;
   if (format === 'epl') return o.shape === 'ellipse' || (o.shape === 'rect' && (o.radius ?? 0) > 0);
-  if (format === 'tspl') return o.shape === 'ellipse' && !!o.fill && o.fill !== 'none';
+  if (format === 'tspl' || format === 'tspl2') return o.shape === 'ellipse' && !!o.fill && o.fill !== 'none';
   return false;
 }
 
@@ -55,13 +56,18 @@ export function unknownObjectTypes(doc: LabelDocument, options: RenderOptions = 
 }
 
 /** BWIPP symbologies with no native command in each printer language (they must never fall back to Code 128). */
-const UNSUPPORTED_SYMBOLOGIES: Record<'zpl' | 'epl' | 'tspl', Set<string>> = {
+const UNSUPPORTED_SYMBOLOGIES: Record<'zpl' | 'epl' | 'tspl' | 'tspl2', Set<string>> = {
   zpl: new Set(['code32', 'issn', 'matrix2of5', 'telepen', 'pharmacode', 'pzn', 'hibccode128', 'pdf417compact', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'postnet', 'onecode', 'auspost']),
   epl: new Set(['code32', 'code11', 'ean14', 'isbn', 'issn', 'sscc18', 'industrial2of5', 'matrix2of5', 'plessey', 'telepen', 'pharmacode', 'pzn', 'hibccode128', 'databaromni', 'databarlimited', 'databarexpanded', 'databarstacked', 'pdf417compact', 'micropdf417', 'code49', 'codablockf', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'datamatrixrectangular', 'gs1datamatrix', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'postnet', 'onecode', 'auspost']),
   tspl: new Set(['code32', 'isbn', 'issn', 'matrix2of5', 'pharmacode', 'pzn', 'hibccode128', 'databaromni', 'databarlimited', 'databarexpanded', 'databarstacked', 'pdf417compact', 'micropdf417', 'codablockf', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'onecode', 'auspost']),
+  // TSPL2 = the TSPL set plus the modern commands the current manual documents for TSPL2
+  // firmware (V6.89 EZ+): CODABLOCK F is native. GS1 DataBar stays refused in both: the
+  // manual's RSS command takes a composite `primary|additional` payload whose exact form
+  // for a plain GTIN is not documented well enough to emit unverified.
+  tspl2: new Set(['code32', 'isbn', 'issn', 'matrix2of5', 'pharmacode', 'pzn', 'hibccode128', 'databaromni', 'databarlimited', 'databarexpanded', 'databarstacked', 'pdf417compact', 'micropdf417', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'onecode', 'auspost']),
 };
 
-export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl', options: RenderOptions & { bitmaps?: unknown } = {}, bitmapsSupported = true): string[] {
+export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', options: RenderOptions & { bitmaps?: unknown } = {}, bitmapsSupported = true): string[] {
   const { ctx, objects } = prepare(doc, options);
   const gaps: string[] = [];
   for (const o of objects) {
@@ -74,8 +80,8 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
         gaps.push(`${name} (${s.label}) has no native ${format.toUpperCase()} command`);
       } else if (rot !== 0 && format === 'epl' && ['qrcode', 'datamatrix', 'pdf417', 'azteccode', 'maxicode'].includes(s.bwip)) {
         gaps.push(`${name} (${s.label}) rotation is not supported by EPL 2D barcode commands`);
-      } else if (rot !== 0 && format === 'tspl' && s.bwip === 'maxicode') {
-        gaps.push(`${name} (${s.label}) rotation is not supported by TSPL MAXICODE`);
+      } else if (rot !== 0 && (format === 'tspl' || format === 'tspl2') && s.bwip === 'maxicode') {
+        gaps.push(`${name} (${s.label}) rotation is not supported by ${format.toUpperCase()} MAXICODE`);
       }
     }
     if (o.type === 'shape' && o.shape === 'line') {
@@ -402,8 +408,21 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
 const tsplEscape = (s: string) => stripControl(s).replace(/"/g, '\\["');
 const tsplQuote = (s: string) => utf8ByteString(`"${tsplEscape(s)}"`);
 
-/** TSPL / TSPL2 for TSC and compatible printers. */
+/** TSPL for TSC and compatible printers (legacy command set). */
 export function toTSPL(doc: LabelDocument, options: RenderOptions = {}): string {
+  return toTSPLVariant(doc, options, false);
+}
+
+/**
+ * TSPL2 for TSC and compatible printers. Same core syntax as TSPL, with the TSPL2
+ * differences the TSPL/TSPL2 Programming Manual documents: BARCODE "39" means Code 39
+ * full ASCII (standard Code 39 is "39S"), and Codablock F has a native CODABLOCK command.
+ */
+export function toTSPL2(doc: LabelDocument, options: RenderOptions = {}): string {
+  return toTSPLVariant(doc, options, true);
+}
+
+function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolean): string {
   const dpi = normalizeDpi(options.dpi, 203);
   const { ctx, objects, sheet } = prepare(doc, options);
   // TSPL works in millimetres; the sheet size includes gaps and margins.
@@ -464,8 +483,15 @@ export function toTSPL(doc: LabelDocument, options: RenderOptions = {}): string 
         if (s.bwip === 'azteccode') { out.push(`AZTEC ${x},${y},${rot},${Math.max(1, Math.min(20, Math.round(h / 24)))},${tsplQuote(data)}`); continue; }
         if (s.bwip === 'maxicode') { out.push(`MAXICODE ${x},${y},4,${tsplQuote(data)}`); continue; }
         if (s.bwip === 'pdf417') { out.push(`PDF417 ${x},${y},${w},${h},${rot},${tsplQuote(data)}`); continue; }
+        if (s.bwip === 'codablockf' && tspl2) {
+          // CODABLOCK x,y,rotation,[row height,]module width,] "content" — TSPL2 manual;
+          // row height is in module widths (default 8), the printer derives the row count.
+          out.push(`CODABLOCK ${x},${y},${rot},8,${narrow},${tsplQuote(data)}`); continue;
+        }
         const type: Record<string, string> = {
-          code128: '128', 'gs1-128': 'EAN128', sscc18: 'EAN128', code39: '39', code39ext: '39', code93: '93', ean13: 'EAN13', ean8: 'EAN8',
+          // Manual: BARCODE "39" is Code 39 standard on TSPL but full ASCII on TSPL2,
+          // where standard Code 39 is "39S" — so only TSPL2 splits the two symbologies.
+          code128: '128', 'gs1-128': 'EAN128', sscc18: 'EAN128', code39: tspl2 ? '39S' : '39', code39ext: '39', code93: '93', ean13: 'EAN13', ean8: 'EAN8',
           upca: 'UPCA', upce: 'UPCE', interleaved2of5: '25', itf14: 'ITF14', rationalizedCodabar: 'CODA', msi: 'MSI',
           code11: '11', telepen: 'TELEPEN', postnet: 'POST', plessey: 'PLESSEY', industrial2of5: '25I', code49: 'CODE49', ean14: 'EAN14',
         };

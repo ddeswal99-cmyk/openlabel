@@ -1,4 +1,4 @@
-import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, renderSVG, printerLanguageGaps, sheetSizeMM, rotateBitmap1, toBitmap1, toEPL, toTSPL, toZPL, type Bitmap1, type LabelDocument, type RenderFormat } from '@openlabel/core';
+import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, renderSVG, printerLanguageGaps, sheetSizeMM, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat } from '@openlabel/core';
 
 export function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -45,11 +45,11 @@ const toBlob = (c: HTMLCanvasElement, type: string, quality?: number) =>
 export const EXPORT_FORMATS: { format: RenderFormat; hint: string }[] = [
   { format: 'pdf', hint: '300 dpi' }, { format: 'png', hint: '300 dpi' }, { format: 'jpg', hint: '300 dpi' },
   { format: 'svg', hint: 'vector' }, { format: 'bmp', hint: '300 dpi' }, { format: 'tiff', hint: '300 dpi' }, { format: 'pbm', hint: '1-bit' },
-  { format: 'zpl', hint: 'printer code' }, { format: 'epl', hint: 'printer code' }, { format: 'tspl', hint: 'printer code' },
+  { format: 'zpl', hint: 'printer code' }, { format: 'epl', hint: 'printer code' }, { format: 'tspl', hint: 'printer code' }, { format: 'tspl2', hint: 'printer code' },
 ];
 
 /** Rasterise the objects a printer language cannot draw natively, mirroring the server's buildBitmaps. */
-async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl', record: Record<string, unknown>, records: Record<string, unknown>[] | undefined, dpi: number): Promise<Record<string, Bitmap1>> {
+async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', record: Record<string, unknown>, records: Record<string, unknown>[] | undefined, dpi: number): Promise<Record<string, Bitmap1>> {
   const ctx = contextFor(doc, { record, records, dpi });
   const bitmaps: Record<string, Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, undefined)) {
@@ -70,8 +70,8 @@ async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | '
 export async function exportDocument(doc: LabelDocument, format: RenderFormat, record: Record<string, unknown>, dpi = 300, records?: Record<string, unknown>[]): Promise<void> {
   const base = slug(doc.name);
   if (format === 'svg') return download(new Blob([renderSVG(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
-  if (format === 'zpl' || format === 'epl' || format === 'tspl') {
-    const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : toTSPL;
+  if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
+    const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : format === 'tspl2' ? toTSPL2 : toTSPL;
     // Tables are emitted natively; bitmap objects are rasterised here on canvas.
     // Anything still unsupported is refused, not dropped.
     const gaps = printerLanguageGaps(doc, format, { record, records, dpi: 203 });

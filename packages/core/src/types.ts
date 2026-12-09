@@ -2,7 +2,7 @@ import { newId } from './id.js';
 
 /** OpenLabel document model v1 — deliberately simple, versioned and human readable. */
 
-export type RenderFormat = 'svg' | 'png' | 'pdf' | 'jpg' | 'bmp' | 'tiff' | 'pbm' | 'zpl' | 'epl' | 'tspl';
+export type RenderFormat = 'svg' | 'png' | 'pdf' | 'jpg' | 'bmp' | 'tiff' | 'pbm' | 'zpl' | 'epl' | 'tspl' | 'tspl2';
 
 export type Unit = 'mm' | 'in' | 'pt' | 'px';
 export type Align = 'left' | 'center' | 'right' | 'justify';

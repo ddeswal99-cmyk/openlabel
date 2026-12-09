@@ -54,7 +54,7 @@ openlabel printer-status 192.168.1.50                  # reachability + Zebra st
   themes and 10 languages.
 - **Data** - `{field}` bindings, serials, dates, conditions; CSV, JSON, XML, Excel, SQLite,
   PostgreSQL, MySQL and REST sources, plus row monitors that print as records appear.
-- **Output** - SVG, PNG, JPEG, BMP, TIFF, PBM, PDF, and native **ZPL, EPL2, TSPL**.
+- **Output** - SVG, PNG, JPEG, BMP, TIFF, PBM, PDF, and native **ZPL, EPL2, TSPL, TSPL2**.
 - **Printing** - raw TCP 9100, CUPS, Windows spooler and file; batches, failover, reprints.
 - **Server** - REST API, revisioned document library, approval workflow with signatures,
   tamper-evident audit log, role tokens, AES-256-GCM label encryption, File Drop and TCP
@@ -76,7 +76,7 @@ sources and webhooks must be allow-listed with `OPENLABEL_REST_HOSTS`.
 ## Repository layout
 
 ```
-packages/core    Document model, expressions, barcodes, renderers (SVG/PNG/PDF/ZPL/EPL/TSPL), printing
+packages/core    Document model, expressions, barcodes, renderers (SVG/PNG/PDF/ZPL/EPL/TSPL/TSPL2), printing
 packages/btw     BarTender .btw + BTXML importer
 packages/server  Fastify REST API, document store, integrations, static UI host
 packages/cli     openlabel command (serve, desktop) - the binary entry point

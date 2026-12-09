@@ -1,7 +1,7 @@
 import type { PDFDocument } from 'pdf-lib';
 import type { LabelDocument, RenderFormat, RenderOptions } from './types.js';
 import { renderSVG, sheetSizeMM } from './render.js';
-import { toZPL, toEPL, toTSPL } from './printer-languages.js';
+import { toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
 import { needsBitmapFor } from './printer-languages.js';
@@ -22,6 +22,7 @@ export function renderText(doc: LabelDocument, format: RenderFormat, options: Re
     case 'zpl': return toZPL(doc, options);
     case 'epl': return toEPL(doc, options);
     case 'tspl': return toTSPL(doc, options);
+    case 'tspl2': return toTSPL2(doc, options);
     default: throw new Error(`Format ${format} is binary`);
   }
 }
@@ -66,7 +67,7 @@ export async function renderRaster(doc: LabelDocument, options: RenderOptions = 
  * shapes, and format-specific cases like an EPL ellipse) into 1-bit bitmaps at printer
  * resolution, keyed by object id, ready for `^GFA` (ZPL), `GW` (EPL) or `BITMAP` (TSPL).
  */
-export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = {}, format: 'zpl' | 'epl' | 'tspl' = 'zpl'): Promise<Record<string, import('./types.js').Bitmap1>> {
+export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = {}, format: 'zpl' | 'epl' | 'tspl' | 'tspl2' = 'zpl'): Promise<Record<string, import('./types.js').Bitmap1>> {
   const dpi = normalizeDpi(options.dpi, 203);
   const ctx = contextFor(doc, options);
   const out: Record<string, import('./types.js').Bitmap1> = {};
@@ -123,7 +124,7 @@ export async function renderPDF(doc: LabelDocument, options: RenderOptions = {})
   return Buffer.from(await pdf.save());
 }
 
-const PRINTER_FORMATS = ['zpl', 'epl', 'tspl'] as const;
+const PRINTER_FORMATS = ['zpl', 'epl', 'tspl', 'tspl2'] as const;
 type PrinterFormat = (typeof PRINTER_FORMATS)[number];
 
 /**
@@ -167,7 +168,7 @@ export async function renderBatch(
 ): Promise<string | Buffer> {
   const list = records.length ? records : [{}];
   const at = batchOptions(options, list);
-  if (format === 'zpl' || format === 'epl' || format === 'tspl') {
+  if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
     // Bitmaps depend on the record (e.g. a bound image), so they are built per record.
     const parts: Uint8Array[] = [];
     for (let i = 0; i < list.length; i++) {

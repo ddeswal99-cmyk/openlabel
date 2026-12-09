@@ -5,7 +5,7 @@ import { useT } from '../i18n';
 import { Field, Icon, Modal, NumberField, Select, TextField } from '../ui';
 
 type Transport = 'tcp' | 'cups' | 'windows' | 'file';
-type PFormat = 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
+type PFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
 
 const saved = <T,>(key: string, fallback: T): T => {
   try { return { ...fallback, ...JSON.parse(localStorage.getItem(key) ?? '{}') }; } catch { return fallback; }
@@ -175,8 +175,8 @@ export function PrintDialog() {
         )}
         {active === 'file' && <TextField label="File name (server output folder)" value={cfg.path} placeholder="label.zpl" onChange={(v) => up({ path: v })} />}
         <Select<PFormat> label={t('Printer language')} value={cfg.format} onChange={(v) => up({ format: v, ...(v === 'pdf' || v === 'png' ? { dpi: 300 } : {}) })}
-          options={[['zpl', 'ZPL (Zebra)'], ['epl', 'EPL2 (Eltron/Zebra)'], ['tspl', 'TSPL (TSC, Xprinter…)'], ['pdf', 'PDF (any printer)'], ['png', 'PNG image']]} />
-        {['zpl', 'epl', 'tspl'].includes(cfg.format) && <Select label="Printer resolution" value={String(cfg.dpi)} options={[['203', '203 dpi'], ['300', '300 dpi'], ['600', '600 dpi']]} onChange={(v) => up({ dpi: Number(v) })} />}
+          options={[['zpl', 'ZPL (Zebra)'], ['epl', 'EPL2 (Eltron/Zebra)'], ['tspl', 'TSPL (TSC, Xprinter…)'], ['tspl2', 'TSPL2 (TSC)'], ['pdf', 'PDF (any printer)'], ['png', 'PNG image']]} />
+        {['zpl', 'epl', 'tspl', 'tspl2'].includes(cfg.format) && <Select label="Printer resolution" value={String(cfg.dpi)} options={[['203', '203 dpi'], ['300', '300 dpi'], ['600', '600 dpi']]} onChange={(v) => up({ dpi: Number(v) })} />}
         <NumberField label={t('Copies')} value={copies} step={1} min={1} max={9999} onChange={(v) => setCopies(Math.round(v))} />
         <Select label={t('Records')} value={scope} onChange={setScope}
           options={[['current', 'Current record'], ['all', `All loaded records (${records.length})`], ['source', 'All from data source']]} />
