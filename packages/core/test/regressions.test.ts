@@ -127,7 +127,7 @@ describe('printer languages', () => {
   it('TSPL: correct argument order', () => {
     const t = toTSPL(sampleLabel(), { copies: 3 });
     expect(t).toMatch(/^TEXT \d+,\d+,"3",0,\d+,\d+,"Demo product"$/m);
-    expect(t).toMatch(/^BARCODE \d+,\d+,"128",\d+,1,0,2,4,"SKU-12345"$/m);
+    expect(t).toMatch(/^BARCODE \d+,\d+,"128",\d+,2,0,2,4,"SKU-12345"$/m);
     expect(t).toContain('PRINT 1,3');
   });
   it('batches one job per record', async () => {

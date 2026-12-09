@@ -1,6 +1,6 @@
 /**
  * Native printer-language generators. Command references:
- *   ZPL II  — Zebra Programming Guide (^BC, ^BQ, ^BX, ^B7, ^RF, ^FB, ^FH, ^PQ, ^LR)
+ *   ZPL II  — Zebra Programming Guide (^BC, ^BQ, ^BX, ^B7, ^BR, ^FB, ^FH, ^PQ, ^LR)
  *   EPL2    — Zebra EPL2 Programming Guide (A, B, b, X, LO, P, R)
  *   TSPL/2  — TSC TSPL/TSPL2 Programming Manual (TEXT, BARCODE, QRCODE, DMATRIX, BOX, BAR, REVERSE)
  *
@@ -31,6 +31,8 @@ export function needsBitmap(o: LabelObject): boolean {
  */
 export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl'): boolean {
   if (needsBitmap(o)) return true;
+  // A rotated table cannot be drawn cell-by-cell rotated; rasterise it like other rotated graphics.
+  if (o.type === 'table' && ((o.rotation ?? 0) % 360 + 360) % 360 !== 0) return true;
   if (o.type !== 'shape') return false;
   if (format === 'epl') return o.shape === 'ellipse' || (o.shape === 'rect' && (o.radius ?? 0) > 0);
   if (format === 'tspl') return o.shape === 'ellipse' && !!o.fill && o.fill !== 'none';
@@ -52,12 +54,36 @@ export function unknownObjectTypes(doc: LabelDocument, options: RenderOptions = 
     .map((o) => `${o.name ?? o.id} (unknown object type '${o.type}')`);
 }
 
+/** BWIPP symbologies with no native command in each printer language (they must never fall back to Code 128). */
+const UNSUPPORTED_SYMBOLOGIES: Record<'zpl' | 'epl' | 'tspl', Set<string>> = {
+  zpl: new Set(['code32', 'issn', 'matrix2of5', 'telepen', 'pharmacode', 'pzn', 'hibccode128', 'pdf417compact', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'postnet', 'onecode', 'auspost']),
+  epl: new Set(['code32', 'code11', 'ean14', 'isbn', 'issn', 'sscc18', 'industrial2of5', 'matrix2of5', 'plessey', 'telepen', 'pharmacode', 'pzn', 'hibccode128', 'databaromni', 'databarlimited', 'databarexpanded', 'databarstacked', 'pdf417compact', 'micropdf417', 'code49', 'codablockf', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'datamatrixrectangular', 'gs1datamatrix', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'postnet', 'onecode', 'auspost']),
+  tspl: new Set(['code32', 'isbn', 'issn', 'matrix2of5', 'pharmacode', 'pzn', 'hibccode128', 'databaromni', 'databarlimited', 'databarexpanded', 'databarstacked', 'pdf417compact', 'micropdf417', 'codablockf', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'onecode', 'auspost']),
+};
+
 export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl', options: RenderOptions & { bitmaps?: unknown } = {}, bitmapsSupported = true): string[] {
-  const { objects } = prepare(doc, options);
+  const { ctx, objects } = prepare(doc, options);
   const gaps: string[] = [];
   for (const o of objects) {
     const name = `'${o.name ?? o.id}'`;
     if (!OBJECT_TYPES.includes(o.type)) gaps.push(`${name} has unknown object type '${o.type}' and is not drawn`);
+    if (o.type === 'barcode') {
+      const s = resolveSymbology(o.symbology);
+      const rot = ((o.rotation ?? 0) % 360 + 360) % 360;
+      if (UNSUPPORTED_SYMBOLOGIES[format].has(s.bwip) || (format === 'zpl' && s.bwip === 'isbn' && interpolate(o.data, ctx).replace(/\D/g, '').length !== 13)) {
+        gaps.push(`${name} (${s.label}) has no native ${format.toUpperCase()} command`);
+      } else if (rot !== 0 && format === 'epl' && ['qrcode', 'datamatrix', 'pdf417', 'azteccode', 'maxicode'].includes(s.bwip)) {
+        gaps.push(`${name} (${s.label}) rotation is not supported by EPL 2D barcode commands`);
+      } else if (rot !== 0 && format === 'tspl' && s.bwip === 'maxicode') {
+        gaps.push(`${name} (${s.label}) rotation is not supported by TSPL MAXICODE`);
+      }
+    }
+    if (o.type === 'shape' && o.shape === 'line') {
+      const r = ((o.rotation ?? 0) % 360 + 360) % 360;
+      if ((r === 90 || r === 270) && Math.min(o.width, o.height) > (o.strokeWidth ?? 0.3)) {
+        gaps.push(`${name} (rotated diagonal line) cannot be drawn in ${format.toUpperCase()}`);
+      }
+    }
     if (needsBitmapFor(o, format) && !bitmapsSupported) gaps.push(`${name} (${o.type}${o.type === 'shape' ? ` ${o.shape}` : ''}) needs a bitmap, which ${format.toUpperCase()} output does not include`);
     if (typeof o.rotation === 'number' && o.rotation % 90 !== 0) gaps.push(`${name} has rotation ${o.rotation}°; ${format.toUpperCase()} supports only multiples of 90°`);
   }
@@ -65,6 +91,12 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
 }
 
 const dots = (mm: number, dpi: number) => Math.max(0, Math.round((mm / 25.4) * dpi));
+/** Box after a cardinal rotation about its centre: 90°/270° swap width and height. */
+function rotBox(o: LabelObject, x: number, y: number, w: number, h: number): [number, number, number, number] {
+  const r = ((o.rotation ?? 0) % 360 + 360) % 360;
+  return r === 90 || r === 270 ? [x + Math.round((w - h) / 2), y + Math.round((h - w) / 2), h, w] : [x, y, w, h];
+}
+
 const geo = (o: LabelObject, dpi: number) => ({
   x: dots(toMm(o.x, o.unit), dpi), y: dots(toMm(o.y, o.unit), dpi),
   w: dots(toMm(o.width, o.unit), dpi), h: dots(toMm(o.height, o.unit), dpi),
@@ -72,8 +104,8 @@ const geo = (o: LabelObject, dpi: number) => ({
 
 /** Top-left for a rasterised object: cardinal rotations keep the box centre, swapping w/h at 90°/270°. */
 function bitmapAt(o: LabelObject, x: number, y: number, w: number, h: number): [number, number] {
-  const r = ((o.rotation ?? 0) % 360 + 360) % 360;
-  return r === 90 || r === 270 ? [x + Math.round((w - h) / 2), y + Math.round((h - w) / 2)] : [x, y];
+  const [bx, by] = rotBox(o, x, y, w, h);
+  return [bx, by];
 }
 
 /** Control characters have no portable representation on a label printer and can be read as commands. */
@@ -122,7 +154,7 @@ function gs1Parts(data: string): string[] {
 const zplText = (s: string, ind = '_') => s.replace(/[\^~_\\\x00-\x1f\x7f]/g, (c) => `${ind}${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
 const zplRot = (deg = 0) => ({ 90: 'R', 180: 'I', 270: 'B' } as Record<number, string>)[((deg % 360) + 360) % 360] ?? 'N';
 
-function zplBarcode(o: BarcodeObject, x: number, y: number, h: number, data: string): string[] {
+function zplBarcode(o: BarcodeObject, x: number, y: number, w: number, h: number, data: string, module: number): string[] {
   const s = resolveSymbology(o.symbology);
   const r = zplRot(o.rotation);
   const hr = o.humanReadable ? 'Y' : 'N';
@@ -151,16 +183,45 @@ function zplBarcode(o: BarcodeObject, x: number, y: number, h: number, data: str
       const ec = /^[LMQH]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : 'M';
       return [`^FO${x},${y}^BQ${r},2,${mag},${ec}^FH^FD${ec}A,${zplText(data)}^FS`];
     }
-    case 'datamatrix': {
-      const module = Math.max(2, Math.round(h / 24));
-      return [`^FO${x},${y}^BX${r},${module},200${fd(data)}^FS`];
+    case 'datamatrix': case 'datamatrixrectangular': {
+      const mod = Math.max(2, Math.round(h / 24));
+      // ^BXo,h,s,c,r,f,g,a — rectangular symbols pass aspect a=2 (g is the escape char).
+      return [`^FO${x},${y}^BX${r},${mod},200${s.bwip === 'datamatrixrectangular' ? ',,,,_,2' : ''}${fd(data)}^FS`];
     }
     case 'gs1datamatrix': {
       // '_' is the ^BX escape (_1 = FNC1), so ^FH uses '\\' as its hex indicator here.
       const module = Math.max(2, Math.round(h / 24));
       return [`^FO${x},${y}^BX${r},${module},200,,,,_^FH\\^FD_1${gs1Parts(data).map((p) => zplText(p, '\\')).join('_1')}^FS`];
     }
-    case 'pdf417': return [`^FO${x},${y}^B7${r},${Math.max(2, Math.round(h / 20))},5,,,N${fd(data)}^FS`];
+    case 'pdf417': {
+      const sec = /^[0-8]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : '5';
+      // Each PDF417 column is 17 modules wide plus 69 fixed modules (start/indicators/stop).
+      const cols = Math.max(1, Math.min(30, Math.round(((w / Math.max(1, module)) - 69) / 17) || 1));
+      return [`^FO${x},${y}^B7${r},${Math.max(2, Math.round(h / 20))},${sec},${cols},,N${fd(data)}^FS`];
+    }
+    case 'code11': return [`^FO${x},${y}^B1${r},N,${barH},${hr},N${fd(data)}^FS`];
+    case 'plessey': return [`^FO${x},${y}^BP${r},${barH},${hr},N,N${fd(data)}^FS`];
+    case 'industrial2of5': return [`^FO${x},${y}^BI${r},${barH},${hr},N${fd(data)}^FS`];
+    case 'micropdf417': return [`^FO${x},${y}^BF${r},${Math.max(1, Math.round(h / 20))},0${fd(data)}^FS`];
+    case 'code49': return [`^FO${x},${y}^B4${r},${barH},${hr},0${fd(data)}^FS`];
+    case 'codablockf': return [`^FO${x},${y}^BB${r},${Math.max(2, Math.round(h / 20))},Y,,,F${fd(data)}^FS`];
+    case 'isbn': {
+      const digits = data.replace(/\D/g, '');
+      if (digits.length === 13) return [`^FO${x},${y}^BE${r},${barH},${hr},N${fd(digits)}^FS`];
+      return [`^FO${x},${y}^BC${r},${barH},${hr},N,N${fd(data)}^FS`];
+    }
+    case 'databaromni': case 'databarlimited': case 'databarstacked': case 'databarexpanded': {
+      // ^BRa,b,c,d,e,f — b: 1 omni, 3 stacked, 5 limited, 6 expanded; c magnification, d separator, e height.
+      const variant = { databaromni: 1, databarstacked: 3, databarlimited: 5, databarexpanded: 6 }[s.bwip]!;
+      const mag = Math.max(1, Math.min(10, module));
+      if (s.bwip === 'databarexpanded') {
+        return [`^FO${x},${y}^BR${r},6,${mag},1,${h},22${fd(data.replace(/\((\d{2,4})\)/g, '[$1]'))}^FS`];
+      }
+      let digits = gs1Parts(data).join('') || data.replace(/\D/g, '');
+      if (digits.startsWith('01')) digits = digits.slice(2);
+      if (digits.length === 14) digits = digits.slice(1);
+      return [`^FO${x},${y}^BR${r},${variant},${mag},1,${h}${fd(digits)}^FS`];
+    }
     case 'azteccode': return [`^FO${x},${y}^B0${r},${Math.max(1, Math.round(h / 30))},N,0${fd(data)}^FS`];
     case 'maxicode': return [`^FO${x},${y}^BD2${fd(data)}^FS`];
     default: return [`^FO${x},${y}^BC${r},${barH},${hr},N,N${fd(data)}^FS`];
@@ -184,28 +245,38 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
         case 'text': {
           const text = interpolate(o.text, ctx);
           const fh = dots(((o.fontSize ?? 10) * 25.4) / 72, dpi);
-          const lines = Math.max(1, text.split(/\r?\n/).length);
+          const textLines = text.split(/\r?\n/);
+          const lines = Math.max(1, textLines.length);
           const just = o.align === 'center' ? 'C' : o.align === 'right' ? 'R' : o.align === 'justify' ? 'J' : 'L';
-          const maxLines = o.wrap ? Math.max(lines, Math.floor(h / fh)) : lines;
-          out.push(`^FO${x},${y}${reverse}^A0${zplRot(o.rotation)},${fh},${fh}^FB${w},${maxLines},0,${just},0^FH^FD${text.split(/\r?\n/).map((l) => zplText(l)).join('\\&')}^FS`);
+          const lh = o.lineHeight ?? 1.2;
+          // ^FB wraps at the box width, so a single left-aligned unwrapped line is sent plain
+          // (it overflows the box like the SVG renderer instead of wrapping mid-word).
+          if (o.wrap || just !== 'L' || lines > 1) {
+            const maxLines = o.wrap ? Math.max(lines, Math.floor(h / Math.max(1, Math.round(fh * lh)))) : lines;
+            const lineSpace = Math.round(fh * (lh - 1));
+            out.push(`^FO${x},${y}${reverse}^A0${zplRot(o.rotation)},${fh},${fh}^FB${w},${maxLines},${lineSpace},${just},0^FH^FD${textLines.map((l) => zplText(l)).join('\\&')}^FS`);
+          } else {
+            out.push(`^FO${x},${y}${reverse}^A0${zplRot(o.rotation)},${fh},${fh}^FH^FD${zplText(textLines[0] ?? '')}^FS`);
+          }
           break;
         }
         case 'barcode': {
           const data = stripControl(interpolate(o.data, ctx));
           const module = Math.max(1, Math.min(10, Math.round(dpi / 100)));
-          out.push(`^BY${module},3,${h}`, ...zplBarcode(o, x, y, h, data).map((l) => l.replace('^FD', `${reverse}^FD`)));
+          out.push(`^BY${module},3,${h}`, ...zplBarcode(o, x, y, w, h, data, module).map((l) => l.replace('^FD', `${reverse}^FD`)));
           break;
         }
         case 'shape': {
           const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));
           const fillAll = o.fill && o.fill !== 'none';
-          if (o.shape === 'rect') out.push(`^FO${x},${y}${reverse}^GB${w},${h},${fillAll ? Math.min(w, h) : t},B,${Math.min(8, Math.round((o.radius ?? 0) * 2))}^FS`);
-          else if (o.shape === 'ellipse') out.push(`^FO${x},${y}${reverse}^GE${w},${h},${fillAll ? Math.min(w, h) : t},B^FS`);
+          const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);
+          if (o.shape === 'rect') out.push(`^FO${rx},${ry}${reverse}^GB${rw},${rh},${fillAll ? Math.min(rw, rh) : t},B,${Math.min(8, Math.round((o.radius ?? 0) * 2))}^FS`);
+          else if (o.shape === 'ellipse') out.push(`^FO${rx},${ry}${reverse}^GE${rw},${rh},${fillAll ? Math.min(rw, rh) : t},B^FS`);
           else if (o.shape === 'line') {
-            if (w <= t) out.push(`^FO${x},${y}^GB${t},${Math.max(t, h)},${t}^FS`);
-            else if (h <= t) out.push(`^FO${x},${y}^GB${Math.max(t, w)},${t},${t}^FS`);
-            else out.push(`^FO${x},${y}^GD${w},${h},${t},B,L^FS`);
-          } else out.push(`^FO${x},${y}^GB${w},${h},${t}^FS`);
+            if (rw <= t) out.push(`^FO${rx},${ry}^GB${t},${Math.max(t, rh)},${t}^FS`);
+            else if (rh <= t) out.push(`^FO${rx},${ry}^GB${Math.max(t, rw)},${t},${t}^FS`);
+            else out.push(`^FO${rx},${ry}^GD${rw},${rh},${t},B,L^FS`);
+          } else out.push(`^FO${rx},${ry}^GB${rw},${rh},${t}^FS`);
           break;
         }
         case 'table': {
@@ -276,13 +347,15 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         const font = eplFont(o.fontSize ?? 10, dpi);
         const reverse = (pageInvert !== !!o.invert) ? 'R' : 'N';
         interpolate(o.text, ctx).split(/\r?\n/).forEach((line, i) => {
-          out.push(`A${x},${y + i * Math.round(want * 1.2)},${r},${font},1,1,${reverse},${eplQuote(line)}`);
+          out.push(`A${x},${y + i * Math.round(want * (o.lineHeight ?? 1.2))},${r},${font},1,1,${reverse},${eplQuote(line)}`);
         });
       } else if (o.type === 'barcode') {
         const data = interpolate(o.data, ctx);
         const s = resolveSymbology(o.symbology);
         if (s.bwip === 'qrcode') { out.push(`b${x},${y},Q,m2,s${Math.min(10, Math.max(1, Math.round(h / 60)))},${eplQuote(data)}`); continue; }
         if (s.bwip === 'datamatrix') { out.push(`b${x},${y},D,c${Math.max(10, Math.round(w / 6))},r${Math.max(10, Math.round(h / 6))},${eplQuote(data)}`); continue; }
+        if (s.bwip === 'azteccode') { out.push(`b${x},${y},A,d${Math.max(1, Math.min(55, Math.round(h / 24)))},${eplQuote(data)}`); continue; }
+        if (s.bwip === 'maxicode') { out.push(`b${x},${y},M,m4,${eplQuote(data)}`); continue; }
         if (s.bwip === 'pdf417') { out.push(`b${x},${y},P,${w},${h},${eplQuote(data)}`); continue; }
         const type: Record<string, string> = {
           code128: '1', 'gs1-128': '1E', code39: '3', code39ext: '3', code93: '9', ean13: 'E30', ean8: 'E80',
@@ -292,9 +365,12 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         out.push(`B${x},${y},${r},${type[s.bwip] ?? '1'},${narrow},${narrow * 3},${h},${o.humanReadable ? 'B' : 'N'},${eplQuote(payload)}`);
       } else if (o.type === 'shape') {
         const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));
-        if (o.shape === 'line') out.push(`LO${x},${y},${Math.max(t, w)},${Math.max(t, h <= t ? t : h)}`);
-        else if (o.fill && o.fill !== 'none') out.push(`LO${x},${y},${w},${h}`);
-        else out.push(`X${x},${y},${t},${x + w},${y + h}`);
+        const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);
+        const shapeInvert = pageInvert !== !!o.invert;
+        if (o.shape === 'line' && w > t && h > t) out.push(`LS${x},${y},${t},${x + w},${y + h}`); // diagonal (EPL2 LS)
+        else if (o.shape === 'line') out.push(`LO${rx},${ry},${Math.max(t, rw)},${Math.max(t, rh <= t ? t : rh)}`);
+        else if (o.fill && o.fill !== 'none') out.push(shapeInvert ? `LW${rx},${ry},${rw},${rh}` : `LO${rx},${ry},${rw},${rh}`);
+        else out.push(`X${rx},${ry},${t},${rx + rw},${ry + rh}`);
       } else if (o.type === 'table') {
         // One `X` box per cell, text centred in the cell — mirrors the ZPL table layout.
         const t = Math.max(1, dots(o.borderWidth ?? 0.2, dpi));
@@ -323,7 +399,8 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
 
 // ---------------------------------------------------------------- TSPL ---------
 
-const tsplQuote = (s: string) => utf8ByteString(`"${stripControl(s).replace(/"/g, '\\["]')}"`);
+const tsplEscape = (s: string) => stripControl(s).replace(/"/g, '\\["');
+const tsplQuote = (s: string) => utf8ByteString(`"${tsplEscape(s)}"`);
 
 /** TSPL / TSPL2 for TSC and compatible printers. */
 export function toTSPL(doc: LabelDocument, options: RenderOptions = {}): string {
@@ -349,28 +426,69 @@ export function toTSPL(doc: LabelDocument, options: RenderOptions = {}): string 
       if (o.type === 'text') {
         const want = dots(((o.fontSize ?? 10) * 25.4) / 72, dpi);
         const m = Math.max(1, Math.min(10, Math.round(want / 24)));
-        interpolate(o.text, ctx).split(/\r?\n/).forEach((line, i) => {
-          out.push(`TEXT ${x},${y + i * Math.round(24 * m * 1.2)},"3",${rot},${m},${m},${tsplQuote(line)}`);
-        });
+        const lh = o.lineHeight ?? 1.2;
+        const text = interpolate(o.text, ctx);
+        if (o.wrap || o.shrinkToFit) {
+          // BLOCK wraps inside the box: [space,]align,]fit — space is extra dots between lines.
+          const space = Math.round(24 * m * (lh - 1));
+          const align = o.align === 'center' ? 2 : o.align === 'right' ? 3 : 1;
+          const content = utf8ByteString(`"${text.split(/\r?\n/).map(tsplEscape).join('\\[L]')}"`);
+          out.push(`BLOCK ${x},${y},${w},${h},"3",${rot},${m},${m},${space},${align},${o.shrinkToFit ? 1 : 0},${content}`);
+        } else {
+          // TEXT alignment (manual: 1 left, 2 centre, 3 right) anchors on the reference point,
+          // so centre/right anchor on the box centre/right edge. Skipped at 90°/270°.
+          const centred = rot % 180 === 0 && o.align === 'center';
+          const righted = rot % 180 === 0 && o.align === 'right';
+          const tx = centred ? x + Math.round(w / 2) : righted ? x + w : x;
+          const suffix = centred ? ',2' : righted ? ',3' : '';
+          text.split(/\r?\n/).forEach((line, i) => {
+            out.push(`TEXT ${tx},${y + i * Math.round(24 * m * lh)},"3",${rot},${m},${m}${suffix},${tsplQuote(line)}`);
+          });
+        }
         if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
       } else if (o.type === 'barcode') {
         const data = interpolate(o.data, ctx);
         const s = resolveSymbology(o.symbology);
-        if (s.bwip === 'qrcode') { out.push(`QRCODE ${x},${y},${o.errorCorrection ?? 'M'},${Math.min(10, Math.max(1, Math.round(h / 30)))},A,${rot},${tsplQuote(data)}`); continue; }
-        if (s.bwip === 'datamatrix' || s.bwip === 'gs1datamatrix') { out.push(`DMATRIX ${x},${y},${w},${h},${tsplQuote(data)}`); continue; }
+        if (s.bwip === 'qrcode') {
+          const ec = /^[LMQH]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : 'M';
+          out.push(`QRCODE ${x},${y},${ec},${Math.min(10, Math.max(1, Math.round(h / 30)))},A,${rot},${tsplQuote(data)}`); continue;
+        }
+        if (s.bwip === 'datamatrix' || s.bwip === 'datamatrixrectangular' || s.bwip === 'gs1datamatrix') {
+          // DMATRIX options: a1 = rectangular, r# = rotation; GS1 data uses ~1 as the FNC1 separator.
+          const opts: string[] = [];
+          if (s.bwip === 'datamatrixrectangular') opts.push('a1');
+          if (rot !== 0) opts.push(`r${rot}`);
+          const payload = s.bwip === 'gs1datamatrix' ? `~1${gs1Parts(data).join('~1')}` : data;
+          out.push(`DMATRIX ${x},${y},${w},${h}${opts.length ? `,${opts.join(',')}` : ''},${tsplQuote(payload)}`); continue;
+        }
+        if (s.bwip === 'azteccode') { out.push(`AZTEC ${x},${y},${rot},${Math.max(1, Math.min(20, Math.round(h / 24)))},${tsplQuote(data)}`); continue; }
+        if (s.bwip === 'maxicode') { out.push(`MAXICODE ${x},${y},4,${tsplQuote(data)}`); continue; }
         if (s.bwip === 'pdf417') { out.push(`PDF417 ${x},${y},${w},${h},${rot},${tsplQuote(data)}`); continue; }
         const type: Record<string, string> = {
-          code128: '128', 'gs1-128': 'EAN128', code39: '39', code39ext: '39', code93: '93', ean13: 'EAN13', ean8: 'EAN8',
+          code128: '128', 'gs1-128': 'EAN128', sscc18: 'EAN128', code39: '39', code39ext: '39', code93: '93', ean13: 'EAN13', ean8: 'EAN8',
           upca: 'UPCA', upce: 'UPCE', interleaved2of5: '25', itf14: 'ITF14', rationalizedCodabar: 'CODA', msi: 'MSI',
+          code11: '11', telepen: 'TELEPEN', postnet: 'POST', plessey: 'PLESSEY', industrial2of5: '25I', code49: 'CODE49', ean14: 'EAN14',
         };
+        const payload = (() => {
+          if (s.bwip === 'ean14') {
+            let d = gs1Parts(data).join('').replace(/^01/, '') || data.replace(/\D/g, '');
+            if (d.length === 14) d = d.slice(1);
+            return d.slice(0, 13);
+          }
+          return data;
+        })();
         const textH = o.humanReadable ? 24 : 0;
-        out.push(`BARCODE ${x},${y},"${type[s.bwip] ?? '128'}",${Math.max(10, h - textH)},${o.humanReadable ? 1 : 0},${rot},${narrow},${narrow * 2},${tsplQuote(data)}`);
+        // Human-readable alignment per manual: 0 none, 1 left, 2 centre, 3 right — centre matches the SVG renderer.
+        out.push(`BARCODE ${x},${y},"${type[s.bwip] ?? '128'}",${Math.max(10, h - textH)},${o.humanReadable ? 2 : 0},${rot},${narrow},${narrow * 2},${tsplQuote(payload)}`);
       } else if (o.type === 'shape') {
         const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));
-        if (o.shape === 'line') out.push(`BAR ${x},${y},${Math.max(t, w)},${Math.max(t, h <= t ? t : h)}`);
-        else if (o.shape === 'ellipse') out.push(`ELLIPSE ${x},${y},${w},${h},${t}`);
-        else if (o.fill && o.fill !== 'none') out.push(`BAR ${x},${y},${w},${h}`);
-        else out.push(`BOX ${x},${y},${x + w},${y + h},${t},${dots(o.radius ?? 0, dpi)}`);
+        const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);
+        if (o.shape === 'line' && w > t && h > t) out.push(`DIAGONAL ${x},${y},${x + w},${y + h},${t}`);
+        else if (o.shape === 'line') out.push(`BAR ${rx},${ry},${Math.max(t, rw)},${Math.max(t, rh <= t ? t : rh)}`);
+        else if (o.shape === 'ellipse') out.push(`ELLIPSE ${rx},${ry},${rw},${rh},${t}`);
+        else if (o.fill && o.fill !== 'none') out.push(`BAR ${rx},${ry},${rw},${rh}`);
+        else out.push(`BOX ${rx},${ry},${rx + rw},${ry + rh},${t},${dots(o.radius ?? 0, dpi)}`);
+        if (o.invert) out.push(`REVERSE ${rx},${ry},${rw},${rh}`);
       } else if (o.type === 'table') {
         // One `BOX` per cell with its text — mirrors the ZPL table layout.
         const t = Math.max(1, dots(o.borderWidth ?? 0.2, dpi));

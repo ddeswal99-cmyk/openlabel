@@ -241,7 +241,17 @@ media is the whole sheet and one label cell is stamped once per column/row. Whit
 no area reverse command). Control characters in data are stripped or hex-escaped so they can never be
 read as printer commands: ZPL text and barcode fields are sent with `^FH` hex escapes (so data such as
 `^FS^XZ` stays data), and EPL/TSPL strings drop line breaks. Tables are drawn natively in all three
-languages (cell boxes plus text, including per-record repeat rows). Images, symbols and the shapes a language cannot draw (EPL ellipses
+languages (cell boxes plus text, including per-record repeat rows); rotated tables are rasterised.
+Text uses each language's block machinery where it exists — ZPL `^FB` (with line spacing from
+`lineHeight`; a single unwrapped left-aligned line is sent plain so it overflows instead of wrapping)
+and TSPL `BLOCK` for wrapping/shrink-to-fit plus `TEXT` alignment anchoring — while EPL text is
+left-aligned at the box edge. Rectangles/ellipses rotated by 90°/270° swap width and height about
+their centre, and diagonal lines use `^GD` (ZPL), `LS` (EPL) and `DIAGONAL` (TSPL). Aztec and
+MaxiCode are native in all three languages; TSPL additionally covers Code 11, Telepen, POSTNET,
+Plessey, Industrial 2-of-5, Code 49 and EAN-14 via `BARCODE`, and GS1 DataMatrix via `DMATRIX`
+with `~1` FNC1 separators. Symbologies with no native command in a language (for example the postal
+4-state codes or Micro QR in ZPL) are refused at print time (`printerLanguageGaps`) rather than
+silently encoded as another symbology. Images, symbols and the shapes a language cannot draw (EPL ellipses
 and rounded rectangles, filled ellipses in TSPL, polygons and other presets) are rasterised to 1-bit
 bitmaps — `^GFA` for ZPL, `GW` for EPL, `BITMAP` for TSPL — by the Node layer, or on canvas for
 browser exports, so EPL/TSPL jobs are binary streams (`toEPL`/`toTSPL` return byte-strings; the
