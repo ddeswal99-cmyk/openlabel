@@ -290,6 +290,7 @@ function BarcodeProps({ o }: { o: BarcodeObject }) {
           const next = SYMBOLOGIES.find((s) => s.id === id);
           up({ symbology: id, ...(next && validateBarcodeData(id, data) && !data.includes('{') ? { data: next.sample } : {}) });
         }}>
+          {!sym && <option value={o.symbology}>{`Unknown symbology (${o.symbology}) — printing will refuse this`}</option>}
           {grouped.map(([label, list]) => (
             <optgroup key={label} label={label}>{list.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</optgroup>
           ))}

@@ -155,10 +155,14 @@ export function ColorField({ label, value, onChange, allowNone }: { label: strin
 
 export function Modal({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: ComponentChildren; footer?: ComponentChildren; wide?: boolean }) {
   const boxRef = useRef<HTMLDivElement>(null);
+  // Latest callback in a ref: parents pass a fresh closure every render, and depending on
+  // it would re-run this effect (restoring focus to the trigger!) on every keystroke.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     const prior = document.activeElement as HTMLElement | null;
     const k = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { onClose(); return; }
+      if (e.key === 'Escape') { onCloseRef.current(); return; }
       // Keep Tab inside the dialog: focusable descendants cycle within the modal.
       if (e.key !== 'Tab' || !boxRef.current) return;
       const items = [...boxRef.current.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
@@ -171,7 +175,7 @@ export function Modal({ title, onClose, children, footer, wide }: { title: strin
     addEventListener('keydown', k);
     boxRef.current?.focus();
     return () => { removeEventListener('keydown', k); prior?.focus?.(); };
-  }, [onClose]);
+  }, []);
   return (
     <div class="modal-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div ref={boxRef} tabIndex={-1} class={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>

@@ -25,10 +25,10 @@ export function fetchServerFonts(force = false): Promise<ServerFont[]> {
 /** Download and register only the given families' files (all custom fonts when omitted). */
 export async function ensureFontFaces(families?: Iterable<string>): Promise<void> {
   const fonts = await fetchServerFonts();
-  const wanted = families ? new Set(families) : null;
+  const wanted = families ? new Set([...families].map((f) => f.toLowerCase())) : null; // family names in docs vary in case
   const token = readLocal('openlabel:token');
   await Promise.all(fonts
-    .filter((f) => f.custom && f.file && !loaded.has(f.file) && (!wanted || wanted.has(f.family)))
+    .filter((f) => f.custom && f.file && !loaded.has(f.file) && (!wanted || wanted.has(f.family.toLowerCase())))
     .map(async (f) => {
       try {
         const res = await fetch(`/api/fonts/file/${encodeURIComponent(f.file!)}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });

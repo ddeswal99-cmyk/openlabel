@@ -21,17 +21,21 @@ export function CaptureField({ value, onChange }: { value?: string; onChange: (d
   const video = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const [live, setLive] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const stop = () => { stream.current?.getTracks().forEach((t) => t.stop()); stream.current = null; setLive(false); };
   useEffect(() => stop, []);
 
   const start = async () => {
+    if (starting || live) return; // a second click while getUserMedia is pending would leak the first stream
+    setStarting(true);
     setError('');
     try {
       stream.current = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
       setLive(true);
       requestAnimationFrame(() => { if (video.current) { video.current.srcObject = stream.current; void video.current.play(); } });
     } catch (e) { setError(`Camera unavailable: ${(e as Error).message}`); }
+    finally { setStarting(false); }
   };
   const snap = () => {
     const v = video.current;
@@ -46,7 +50,7 @@ export function CaptureField({ value, onChange }: { value?: string; onChange: (d
       <div class="btn-row">
         {live
           ? <><button type="button" class="btn primary small" onClick={snap}><Icon name="image" size={14} /> Capture</button><button type="button" class="btn small" onClick={stop}>Cancel</button></>
-          : <button type="button" class="btn small" onClick={start}><Icon name="image" size={14} /> {value ? 'Retake' : 'Take photo'}</button>}
+          : <button type="button" class="btn small" disabled={starting} onClick={start}><Icon name="image" size={14} /> {starting ? 'Starting…' : value ? 'Retake' : 'Take photo'}</button>}
         <label class="btn small file-btn" style="margin:0">
           <Icon name="upload" size={14} /> Choose file
           <input type="file" accept="image/*" capture="environment" hidden onChange={async (e) => {

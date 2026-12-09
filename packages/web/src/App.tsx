@@ -95,15 +95,20 @@ function Designer() {
   };
 
   useEffect(() => {
+    document.title = 'OpenLabel Designer'; // returning from a standalone form page
     // Load uploaded font FILES only for families this document actually uses (the list is
     // cached separately): a library of brand fonts must not tax every startup.
     let lastKey = '';
     const ensure = (doc: import('@openlabel/core').LabelDocument) => {
       const fams = new Set<string>();
-      for (const o of doc.objects) {
-        const ff = (o as { fontFamily?: string }).fontFamily;
-        if (ff) fams.add(ff);
-      }
+      const scan = (objs: readonly object[]) => {
+        for (const o of objs) {
+          const ff = (o as { fontFamily?: string }).fontFamily;
+          if (ff) fams.add(ff);
+        }
+      };
+      scan(doc.objects);
+      for (const t of doc.templates ?? []) scan(t.objects ?? []); // template-only fonts render too
       const key = [...fams].sort().join('|');
       if (key === lastKey) return;
       lastKey = key;

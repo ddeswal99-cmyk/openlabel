@@ -36,8 +36,10 @@ export function FormPage({ id }: { id: string }) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    let live = true;
     api<{ document: LabelDocument; status: string }>(`/api/documents/${encodeURIComponent(id)}`)
       .then((r) => {
+        if (!live) return; // navigated away mid-fetch: don't touch state or the tab title
         setDoc(r.document); setStatus(r.status); document.title = `${r.document.name} · OpenLabel`;
         // Show field defaults, the same values the preview and the record use.
         const raw = r.document.form;
@@ -45,7 +47,8 @@ export function FormPage({ id }: { id: string }) {
           ? defaultValues({ ...raw, fields: raw.fields.filter((f) => !!f && typeof f === 'object') })
           : {});
       })
-      .catch((e) => setLoadError((e as Error).message));
+      .catch((e) => { if (live) setLoadError((e as Error).message); });
+    return () => { live = false; };
   }, [id]);
 
   const form = doc?.form && Array.isArray(doc.form.fields)

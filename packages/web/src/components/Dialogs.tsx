@@ -31,7 +31,11 @@ export function WizardDialog() {
   const stock = useMemo(() => STOCK_PRESETS.filter((p) => !q || p.label.toLowerCase().includes(q)), [q]);
   const groups = ['Thermal roll', 'Sheet', 'Tag'] as const;
   const [userTemplates, setUserTemplates] = useState<{ id: string; name: string; description: string }[]>([]);
-  useEffect(() => { api<{ id: string; name: string; description: string }[]>('/api/templates').then((l) => setUserTemplates(l.filter((x) => x.id.startsWith('user:')))).catch(() => undefined); }, []);
+  useEffect(() => {
+    let live = true;
+    api<{ id: string; name: string; description: string }[]>('/api/templates').then((l) => { if (live) setUserTemplates(l.filter((x) => x.id.startsWith('user:'))); }).catch(() => undefined);
+    return () => { live = false; };
+  }, []);
 
   const create = async () => {
     try {
@@ -121,7 +125,11 @@ export function PrintDialog() {
   const sysTransport: Transport = system.platform === 'win32' ? 'windows' : 'cups';
   const active: Transport = cfg.transport === 'cups' || cfg.transport === 'windows' ? sysTransport : cfg.transport;
 
-  useEffect(() => { api<{ system: string[]; platform?: string }>('/api/printers').then((r) => setSystem({ names: r.system, platform: r.platform ?? 'linux' })).catch(() => undefined); }, []);
+  useEffect(() => {
+    let live = true;
+    api<{ system: string[]; platform?: string }>('/api/printers').then((r) => { if (live) setSystem({ names: r.system, platform: r.platform ?? 'linux' }); }).catch(() => undefined);
+    return () => { live = false; };
+  }, []);
 
   const checkPrinter = async () => {
     setCheck(null);
@@ -248,7 +256,8 @@ export function LibraryDialog() {
       s().toast(`Saved to library (revision ${r.rev})${r.status !== 'draft' ? ` · ${r.status}` : ''}`, 'success');
       void load();
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'CONFLICT') setConflict(Number(e.data?.currentRev));
+      const rev = Number(e instanceof ApiError ? e.data?.currentRev : undefined);
+      if (e instanceof ApiError && e.code === 'CONFLICT' && Number.isFinite(rev)) setConflict(rev);
       else s().toast(`Save failed: ${(e as Error).message}`, 'error');
     }
   };
@@ -264,7 +273,7 @@ export function LibraryDialog() {
 
   const expand = async (d: ListedDoc) => {
     if (open === d.id) { setOpen(null); openRef.current = null; return; }
-    setOpen(d.id); openRef.current = d.id; setSigning(null);
+    setOpen(d.id); openRef.current = d.id; setSigning(null); setSigs([]); // never show the previous document's signatures
     try {
       const sigs = (await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(d.id)}`)).signatures;
       if (openRef.current === d.id) setSigs(sigs); // a slower earlier fetch must not overwrite this one

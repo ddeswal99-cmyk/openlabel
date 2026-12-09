@@ -210,7 +210,7 @@ export const useStore = create<State>((set, get) => {
       }
       get().updateObjects(patches, 'align');
     },
-    begin: () => set({ txn: get().doc }),
+    begin: () => { if (!get().txn) set({ txn: get().doc }); },
     commit: () => set((s) => {
       if (!s.txn) return s;
       if (s.txn === s.doc) return { txn: null };
@@ -224,6 +224,7 @@ export const useStore = create<State>((set, get) => {
       return { selected: [...next] };
     }),
     undo: () => set((s) => {
+      if (s.txn) return s; // never swap the document out from under an active drag
       const prev = s.history[s.history.length - 1];
       if (!prev) return s;
       const records = inlineRecords(prev.doc) ?? s.records;
@@ -236,6 +237,7 @@ export const useStore = create<State>((set, get) => {
       };
     }),
     redo: () => set((s) => {
+      if (s.txn) return s;
       const next = s.future[0];
       if (!next) return s;
       const records = inlineRecords(next.doc) ?? s.records;

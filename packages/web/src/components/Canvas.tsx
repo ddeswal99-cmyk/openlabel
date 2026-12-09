@@ -131,18 +131,26 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
 
   // Space (or middle-mouse) held down pans the canvas instead of editing.
   useEffect(() => {
-    const mark = (down: boolean) => (e: KeyboardEvent) => {
+    const on = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return;
       const t = e.target as HTMLElement | null;
       if (t && typeof t.closest === 'function' && t.closest('input, textarea, select, button, a, [contenteditable]')) return;
-      if (down) e.preventDefault();
-      spaceRef.current = down;
-      setSpaceHeld(down);
+      e.preventDefault();
+      spaceRef.current = true;
+      setSpaceHeld(true);
     };
-    const on = mark(true), off = mark(false);
+    // Release ALWAYS clears, whatever has focus by then — otherwise releasing Space over a
+    // button would leave pan mode stuck on and every click would pan instead of editing.
+    const off = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      spaceRef.current = false;
+      setSpaceHeld(false);
+    };
+    const blur = () => { spaceRef.current = false; setSpaceHeld(false); };
     addEventListener('keydown', on);
     addEventListener('keyup', off);
-    return () => { removeEventListener('keydown', on); removeEventListener('keyup', off); };
+    addEventListener('blur', blur);
+    return () => { removeEventListener('keydown', on); removeEventListener('keyup', off); removeEventListener('blur', blur); };
   }, []);
 
   const markupFor = (o: LabelObject): string => {
@@ -368,7 +376,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     setGesture(null);
   };
 
-  useEffect(() => () => cancelPending(), []);
+  useEffect(() => () => { cancelPending(); st().commit(); }, []);
 
   const rect = gesture && (gesture.kind === 'marquee' || gesture.kind === 'create') ? gesture : null;
   const single = selected.length === 1 ? doc.objects.find((o) => o.id === selected[0]) : undefined;
@@ -453,7 +461,9 @@ export function onSide(o: LabelObject, doc: LabelDocument, side: 'front' | 'back
 
 function Ruler({ length, k, axis }: { length: number; k: number; axis: 'x' | 'y' }) {
   const ticks = useMemo(() => {
-    const step = k >= 6 ? 1 : k >= 2 ? 5 : 10;
+    const base = k >= 6 ? 1 : k >= 2 ? 5 : 10;
+    // Cap the tick count: a 2000 mm label at 1 mm steps would render 2000 SVG groups.
+    const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].find((s) => s >= base && length / s <= 240) ?? 1000;
     const out = [];
     for (let mm = 0; mm <= length + 0.001; mm += step) {
       const major = Math.round(mm) % 10 === 0;
