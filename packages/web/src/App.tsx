@@ -4,12 +4,13 @@ import { readLocal, useStore } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
 import { LANGUAGES, useT } from './i18n';
 import { loadServerFonts } from './fonts';
-import { Icon, IconButton } from './ui';
+import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
 import { Inspector } from './components/Inspector';
-import { LibraryDialog, PrintDialog, WizardDialog } from './components/Dialogs';
-import { FormPage } from './components/FormPage';
 import { tools, type ToolId } from './components/tools';
+
+type DialogsModule = typeof import('./components/Dialogs');
+type FormPageComponent = import('preact').FunctionComponent<{ id: string }>;
 
 const typing = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
@@ -24,26 +25,45 @@ function useHashRoute(): string {
 
 export default function App() {
   const hash = useHashRoute();
-  const theme0 = useStore((s) => s.theme);
-  useEffect(() => { document.documentElement.dataset.theme = theme0; }, [theme0]);
+  const theme = useStore((s) => s.theme);
+  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+  const [FormPage, setFormPage] = useState<FormPageComponent | null>(null);
   const form = /^#\/form\/(.+)$/.exec(hash);
+
+  useEffect(() => {
+    if (!form || FormPage) return;
+    let live = true;
+    import('./components/FormPage').then((m) => { if (live) setFormPage(() => m.FormPage); }).catch(() => undefined);
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form?.[1]]);
+
   if (form) {
     // A malformed percent-escape must show the not-found page, not crash the app.
     let id = form[1]!;
     try { id = decodeURIComponent(id); } catch { /* keep the raw id */ }
+    if (!FormPage) return <main class="form-page"><p class="hint">Loading…</p></main>;
     return <FormPage id={id} />;
   }
   return <Designer />;
 }
 
 function Designer() {
-  const theme = useStore((s) => s.theme);
   const dialog = useStore((s) => s.dialog);
   const [tool, setTool] = useState<ToolId>('select');
+  const [dialogs, setDialogs] = useState<DialogsModule | null>(null);
   const s = useStore.getState;
 
-  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { void loadServerFonts(); }, []);
+
+  // Dialogs are big and rarely open: fetch their chunk only when one is first requested.
+  useEffect(() => {
+    if (!dialog || dialogs) return;
+    let live = true;
+    import('./components/Dialogs').then((m) => { if (live) setDialogs(m); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [dialog, dialogs]);
+
   useLiveUpdates();
 
   useEffect(() => {
@@ -80,7 +100,7 @@ function Designer() {
       const file = e.dataTransfer?.files[0];
       if (!file) return;
       e.preventDefault();
-      await handleImport(file);
+      await handleImport(file, true);
     };
     const onDragOver = (e: DragEvent) => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); };
     addEventListener('keydown', onKey);
@@ -106,15 +126,23 @@ function Designer() {
       </div>
       <StatusBar />
       <Toasts />
-      {dialog === 'print' && <PrintDialog />}
-      {dialog === 'library' && <LibraryDialog />}
-      {dialog === 'wizard' && <WizardDialog />}
+      {dialog === 'print' && (dialogs ? <dialogs.PrintDialog /> : <DialogLoading title="Print" />)}
+      {dialog === 'library' && (dialogs ? <dialogs.LibraryDialog /> : <DialogLoading title="Label library" />)}
+      {dialog === 'wizard' && (dialogs ? <dialogs.WizardDialog /> : <DialogLoading title="New label" />)}
     </div>
   );
 }
 
-async function handleImport(file: File) {
+function DialogLoading({ title }: { title: string }) {
+  const close = () => useStore.getState().set({ dialog: null });
+  return <Modal title={title} onClose={close}><p class="hint">Loading…</p></Modal>;
+}
+
+async function handleImport(file: File, confirmDrop = false) {
   const st = useStore.getState();
+  // A file dropped by accident must not silently replace unsaved work (the file picker is
+  // an explicit choice and does not ask; a stray drag onto the canvas is not).
+  if (confirmDrop && st.dirty && !confirm(`Open “${file.name}” and discard unsaved changes to “${st.doc.name}”?`)) return;
   try {
     const res = await importFile(file);
     if (res.doc) st.openDocument(res.doc);
@@ -126,7 +154,7 @@ async function handleImport(file: File) {
 }
 
 function TopBar() {
-  const doc = useStore((s) => s.doc);
+  const docName = useStore((s) => s.doc.name);
   const canUndo = useStore((s) => s.history.length > 0);
   const canRedo = useStore((s) => s.future.length > 0);
   const theme = useStore((s) => s.theme);
@@ -142,8 +170,16 @@ function TopBar() {
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
-    const t = setTimeout(() => addEventListener('pointerdown', close, { once: true }));
-    return () => { clearTimeout(t); removeEventListener('pointerdown', close); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenu(null); };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => addEventListener('pointerdown', close, { once: true });
+    timer = setTimeout(arm, 0);
+    addEventListener('keydown', onKey);
+    return () => {
+      clearTimeout(timer);
+      removeEventListener('pointerdown', close);
+      removeEventListener('keydown', onKey);
+    };
   }, [menu]);
 
   const doExport = async (f: RenderFormat) => {
@@ -157,19 +193,19 @@ function TopBar() {
 
   return (
     <header class="topbar">
-      <div class="brand"><Icon name="logo" size={20} /><span>OpenLabel</span></div>
+      <div class="brand"><span class="brand-mark"><Icon name="logo" size={18} /></span><span class="brand-name">OpenLabel</span></div>
       <div class="menu-wrap">
-        <button class="btn ghost" onClick={() => setMenu(menu === 'file' ? null : 'file')} aria-expanded={menu === 'file'}><Icon name="folder" size={15} /> {t('File')}</button>
+        <button class="btn ghost" onClick={() => setMenu(menu === 'file' ? null : 'file')} aria-expanded={menu === 'file'} aria-haspopup="menu"><Icon name="folder" size={15} /> {t('File')}</button>
         {menu === 'file' && (
-          <div class="menu" onPointerDown={(e) => e.stopPropagation()}>
-            <button onClick={() => { setMenu(null); s().newDocument(); }}><Icon name="file" size={15} /> {t('New label')}</button>
-            <button onClick={() => { setMenu(null); fileRef.current?.click(); }}><Icon name="upload" size={15} /> {t('Open / import…')} <kbd>.json .btw .xml</kbd></button>
-            <button onClick={() => { setMenu(null); s().set({ dialog: 'library' }); }}><Icon name="save" size={15} /> {t('Library…')} <kbd>Ctrl S</kbd></button>
-            <button onClick={() => { setMenu(null); saveJson(s().doc); s().markSaved(); }}><Icon name="download" size={15} /> {t('Download .label.json')}</button>
+          <div class="menu" role="menu" onPointerDown={(e) => e.stopPropagation()}>
+            <button role="menuitem" onClick={() => { setMenu(null); s().newDocument(); }}><Icon name="file" size={15} /> {t('New label')}</button>
+            <button role="menuitem" onClick={() => { setMenu(null); fileRef.current?.click(); }}><Icon name="upload" size={15} /> {t('Open / import…')} <kbd>.json .btw .xml</kbd></button>
+            <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'library' }); }}><Icon name="save" size={15} /> {t('Library…')} <kbd>Ctrl S</kbd></button>
+            <button role="menuitem" onClick={() => { setMenu(null); saveJson(s().doc); s().markSaved(); }}><Icon name="download" size={15} /> {t('Download .label.json')}</button>
             <hr />
             <span class="menu-label">{t('Templates')}</span>
-            {TEMPLATE_LIBRARY.map((t) => (
-              <button key={t.id} title={t.description} onClick={() => { setMenu(null); s().loadTemplate(t.id); }}>{t.name}</button>
+            {TEMPLATE_LIBRARY.map((tp) => (
+              <button key={tp.id} role="menuitem" title={tp.description} onClick={() => { setMenu(null); s().loadTemplate(tp.id); }}>{tp.name}</button>
             ))}
           </div>
         )}
@@ -183,18 +219,18 @@ function TopBar() {
         <IconButton icon="undo" label={`${t('Undo')} (Ctrl+Z)`} disabled={!canUndo} onClick={() => s().undo()} />
         <IconButton icon="redo" label={`${t('Redo')} (Ctrl+Shift+Z)`} disabled={!canRedo} onClick={() => s().redo()} />
       </div>
-      <div class="doc-title" title={doc.name}>{doc.name}{dirty && <span class="dot" title="Unsaved changes" />}</div>
+      <div class="doc-title" title={docName}>{docName}{dirty && <span class="dot" title="Unsaved changes" />}</div>
       <div class="spacer" />
       <select class="mini lang" value={uiLang} aria-label={t('Language')} title={t('Language')} onChange={(e) => s().set({ lang: (e.target as HTMLSelectElement).value })}>
         {LANGUAGES.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
       </select>
       <IconButton icon={theme === 'dark' ? 'sun' : 'moon'} label="Toggle dark mode" onClick={() => s().set({ theme: theme === 'dark' ? 'light' : 'dark' })} />
       <div class="menu-wrap">
-        <button class="btn" onClick={() => setMenu(menu === 'export' ? null : 'export')}><Icon name="download" size={15} /> {t('Export')}</button>
+        <button class="btn" onClick={() => setMenu(menu === 'export' ? null : 'export')} aria-expanded={menu === 'export'} aria-haspopup="menu"><Icon name="download" size={15} /> {t('Export')}</button>
         {menu === 'export' && (
-          <div class="menu right" onPointerDown={(e) => e.stopPropagation()}>
+          <div class="menu right" role="menu" onPointerDown={(e) => e.stopPropagation()}>
             {EXPORT_FORMATS.map(({ format, hint }) => (
-              <button key={format} onClick={() => void doExport(format)}>{format.toUpperCase()}<kbd>{hint}</kbd></button>
+              <button key={format} role="menuitem" onClick={() => void doExport(format)}>{format.toUpperCase()}<kbd>{hint}</kbd></button>
             ))}
           </div>
         )}
@@ -211,6 +247,7 @@ function ToolRail({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) => voi
       {tools.map((t) => (
         <button key={t.id} class={tool === t.id ? 'active' : ''} title={`${tr(t.label)} (${t.key.toUpperCase()})`} aria-label={tr(t.label)} aria-pressed={tool === t.id} onClick={() => setTool(t.id)}>
           <Icon name={t.icon} size={20} />
+          <span>{tr(t.label)}</span>
         </button>
       ))}
     </nav>
@@ -218,7 +255,6 @@ function ToolRail({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) => voi
 }
 
 function StatusBar() {
-  const zoom = useStore((s) => s.zoom);
   const grid = useStore((s) => s.grid);
   const snap = useStore((s) => s.snap);
   const showGrid = useStore((s) => s.showGrid);
@@ -229,32 +265,23 @@ function StatusBar() {
   const sel = useStore((s) => s.selected.length);
   const s = useStore.getState;
   const t = useT();
-  const fit = () => {
-    const area = document.querySelector('.canvas-area')!.getBoundingClientRect();
-    const w = toMm(page.width, page.unit) * (96 / 25.4), h = toMm(page.height, page.unit) * (96 / 25.4);
-    s().set({ zoom: Math.max(0.25, Math.min(12, Math.min((area.width - 140) / w, (area.height - 140) / h))) });
-  };
   return (
     <footer class="statusbar">
-      <span>{+page.width.toFixed(2)} × {+page.height.toFixed(2)} {page.unit}{page.columns * page.rows > 1 ? ` · ${page.columns}×${page.rows} sheet` : ''}</span>
+      <span class="status-size">{+page.width.toFixed(2)} × {+page.height.toFixed(2)} {page.unit}{page.columns * page.rows > 1 ? ` · ${page.columns}×${page.rows} sheet` : ''}</span>
       <span>{count} {t('objects')}{sel ? ` · ${sel} ${t('selected')}` : ''}</span>
       {sides === 2 && (
-        <div class="seg small">
-          <button class={side === 'front' ? 'active' : ''} onClick={() => s().set({ side: 'front' })}>{t('Front')}</button>
-          <button class={side === 'back' ? 'active' : ''} onClick={() => s().set({ side: 'back' })}>{t('Back')}</button>
+        <div class="seg small" role="group" aria-label="Label side">
+          <button class={side === 'front' ? 'active' : ''} aria-pressed={side === 'front'} onClick={() => s().set({ side: 'front' })}>{t('Front')}</button>
+          <button class={side === 'back' ? 'active' : ''} aria-pressed={side === 'back'} onClick={() => s().set({ side: 'back' })}>{t('Back')}</button>
         </div>
       )}
       <div class="spacer" />
+      <span class="status-hint">Ctrl+wheel to zoom</span>
       <IconButton icon="grid" label="Show grid" active={showGrid} onClick={() => s().set({ showGrid: !showGrid })} />
       <IconButton icon="magnet" label="Snap to grid" active={snap} onClick={() => s().set({ snap: !snap })} />
       <select class="mini" value={grid} aria-label="Grid size" onChange={(e) => s().set({ grid: Number((e.target as HTMLSelectElement).value) })}>
         {[0.5, 1, 2, 2.5, 5].map((g) => <option key={g} value={g}>{g} mm</option>)}
       </select>
-      <span class="divider" />
-      <IconButton icon="minus" label="Zoom out" onClick={() => s().set({ zoom: Math.max(0.25, zoom / 1.25) })} />
-      <button class="zoom-label" onClick={() => s().set({ zoom: 1 })} title="Actual size">{Math.round(zoom * 100)}%</button>
-      <IconButton icon="plus" label="Zoom in" onClick={() => s().set({ zoom: Math.min(12, zoom * 1.25) })} />
-      <IconButton icon="fit" label="Fit to window" onClick={fit} />
     </footer>
   );
 }
@@ -275,33 +302,49 @@ function useLiveUpdates() {
   const id = useStore((s) => s.remote?.id);
   useEffect(() => {
     if (!id) return;
-    const ctl = new AbortController();
-    const token = readLocal('openlabel:token');
-    (async () => {
+    let stopped = false;
+    let ctl: AbortController | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 1000;
+    const connect = async () => {
+      if (stopped) return;
+      ctl = new AbortController();
       try {
+        const token = readLocal('openlabel:token');
         const res = await fetch(`/api/documents/${encodeURIComponent(id)}/events`, { signal: ctl.signal, headers: token ? { authorization: `Bearer ${token}` } : {} });
-        const reader = res.body?.getReader();
-        if (!reader) return;
+        if (!res.ok || !res.body) throw new Error(`events HTTP ${res.status}`);
+        delay = 1000; // a successful connection resets the backoff
+        const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = '';
         for (;;) {
+          if (stopped) { await reader.cancel().catch(() => undefined); return; }
           const { value, done } = await reader.read();
-          if (done) return;
+          if (done) break;
           buf += decoder.decode(value, { stream: true });
+          if (buf.length > 1_000_000) buf = buf.slice(-1000); // never let a chatty stream grow unbounded
           let i: number;
           while ((i = buf.indexOf('\n\n')) >= 0) {
             const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+            if (!chunk.startsWith('event: change')) continue;
             const data = /^data: (.*)$/m.exec(chunk)?.[1];
-            if (!data || !chunk.startsWith('event: change')) continue;
-            const e = JSON.parse(data) as { rev?: number; deleted?: boolean };
+            if (!data) continue;
+            let e: { rev?: number; deleted?: boolean };
+            try { e = JSON.parse(data) as { rev?: number; deleted?: boolean }; } catch { continue; } // one bad event must not kill the stream
             const st = useStore.getState();
             if (e.deleted) st.toast('This label was deleted on the server', 'error');
             else if (e.rev !== undefined && st.remote && e.rev > st.remote.rev) st.set({ staleRev: e.rev });
           }
         }
-      } catch { /* closed or unauthorised: live updates are optional */ }
-    })();
-    return () => ctl.abort();
+        throw new Error('event stream closed');
+      } catch {
+        if (stopped) return;
+      }
+      retry = setTimeout(() => void connect(), delay);
+      delay = Math.min(delay * 2, 30_000);
+    };
+    void connect();
+    return () => { stopped = true; ctl?.abort(); if (retry) clearTimeout(retry); };
   }, [id]);
 }
 

@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 
 /** Minimal stroke icon set (24×24 grid), inlined to avoid an icon-font download. */
 const PATHS: Record<string, string> = {
@@ -79,7 +79,10 @@ export function NumberField({ label, value, onChange, step = 0.5, min, max, suff
   label: string; value: number | undefined; onChange: (v: number) => void; step?: number; min?: number; max?: number; suffix?: string;
 }) {
   const [text, setText] = useState(String(value ?? ''));
-  useEffect(() => setText(String(value === undefined ? '' : +value.toFixed(3))), [value]);
+  const [focused, setFocused] = useState(false);
+  // External changes (dragging on the canvas, undo) update the box — but never while the
+  // user is typing in it: clobbering in-progress text ("1." → "1") was a real annoyance.
+  useEffect(() => { if (!focused) setText(String(value === undefined ? '' : +value.toFixed(3))); }, [value, focused]);
   const commit = () => {
     const n = Number(text);
     if (text.trim() === '' || Number.isNaN(n)) { setText(String(value ?? '')); return; }
@@ -94,7 +97,8 @@ export function NumberField({ label, value, onChange, step = 0.5, min, max, suff
         <input
           type="number" inputMode="decimal" step={step} min={min} max={max} value={text}
           onInput={(e) => setText((e.target as HTMLInputElement).value)}
-          onBlur={commit}
+          onFocus={() => setFocused(true)}
+          onBlur={() => { setFocused(false); commit(); }}
           onKeyDown={(e) => { if (e.key === 'Enter') { commit(); (e.currentTarget as HTMLInputElement).blur(); } }}
         />
         {suffix && <em>{suffix}</em>}
@@ -149,14 +153,27 @@ export function ColorField({ label, value, onChange, allowNone }: { label: strin
 }
 
 export function Modal({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: ComponentChildren; footer?: ComponentChildren; wide?: boolean }) {
+  const boxRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const prior = document.activeElement as HTMLElement | null;
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { onClose(); return; }
+      // Keep Tab inside the dialog: focusable descendants cycle within the modal.
+      if (e.key !== 'Tab' || !boxRef.current) return;
+      const items = [...boxRef.current.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
+        .filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0]!, last = items[items.length - 1]!;
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    };
     addEventListener('keydown', k);
-    return () => removeEventListener('keydown', k);
+    boxRef.current?.focus();
+    return () => { removeEventListener('keydown', k); prior?.focus?.(); };
   }, [onClose]);
   return (
     <div class="modal-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
+      <div ref={boxRef} tabIndex={-1} class={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
         <header><h2>{title}</h2><IconButton icon="x" label="Close" onClick={onClose} /></header>
         <div class="modal-body">{children}</div>
         {footer && <footer>{footer}</footer>}

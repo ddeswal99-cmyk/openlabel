@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { defaultValues, recordFromForm, renderSVG, validateForm, type FormValues, type LabelDocument } from '@openlabel/core';
-import { ApiError, api } from '../store';
+import { ApiError, api, readLocal } from '../store';
 import { Icon, NumberField } from '../ui';
 import { FormFields } from './FormFields';
 
@@ -52,18 +52,25 @@ export function FormPage({ id }: { id: string }) {
     ? { ...doc.form, fields: doc.form.fields.filter((f) => !!f && typeof f === 'object') }
     : undefined;
   const record = useMemo(() => (doc && form ? recordFromForm({ ...doc, form }, values) : {}), [doc, form, values]);
-  const svg = useMemo(() => (doc ? renderSVG(doc, { record: { ...(doc.defaults ?? {}), ...record }, single: true, dpi: 96 }) : ''), [doc, record]);
+  // Debounce the live preview: re-encoding every barcode on every keystroke is the page's
+  // main cost, and a ~120 ms settle delay is imperceptible while typing.
+  const [settledRecord, setSettledRecord] = useState(record);
+  useEffect(() => {
+    const t = setTimeout(() => setSettledRecord(record), 120);
+    return () => clearTimeout(t);
+  }, [record]);
+  const svg = useMemo(() => (doc ? renderSVG(doc, { record: { ...(doc.defaults ?? {}), ...settledRecord }, single: true, dpi: 96 }) : ''), [doc, settledRecord]);
 
   if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in with a token if the server requires one (Library → Server access token).</p></main>;
   if (!doc) return <main class="form-page"><p class="hint">Loading…</p></main>;
   if (!form?.fields.length) return <main class="form-page"><h1>{doc.name}</h1><p class="hint">This label has no print form yet. Add fields in the designer (Data → Print-time form).</p></main>;
 
-  const cfg = ((): PrintCfg => {
+  const cfg = useMemo<PrintCfg>(() => {
     try {
-      const parsed: unknown = JSON.parse(localStorage.getItem('openlabel:print') ?? '{}');
+      const parsed: unknown = JSON.parse(readLocal('openlabel:print') ?? '{}');
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as PrintCfg : {};
     } catch { return {}; }
-  })();
+  }, []);
   const print = async () => {
     const errs = validateForm(form!, values);
     setErrors(Object.fromEntries(errs.map((e) => [e.field, e.message])));

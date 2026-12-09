@@ -21,7 +21,12 @@ async function toCanvas(svg: string, dpi: number): Promise<HTMLCanvasElement> {
   const k = dpi / 96;
   const width = Math.max(1, Math.round(w * k)), height = Math.max(1, Math.round(h * k));
   if (width * height > MAX_EXPORT_PIXELS) throw new Error(`Export would be ${width}×${height} pixels; use a smaller label or lower dpi`);
-  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  // Re-declare the SVG's own size at the TARGET resolution before decoding: an SVG image
+  // decoded at its intrinsic (96 dpi) size and then stretched onto a 300 dpi canvas is a
+  // blurry upscale in every browser, whereas declaring the target size makes the browser
+  // rasterise the vectors (and text/barcodes) directly at full resolution.
+  const sized = svg.replace(/<svg ([^>]*?)width="[^"]*"([^>]*?)height="[^"]*"/, `<svg width="${width}" height="${height}"$1$2`);
+  const url = URL.createObjectURL(new Blob([sized], { type: 'image/svg+xml' }));
   try {
     const img = new Image();
     img.src = url;
@@ -109,6 +114,21 @@ async function decode(bytes: Uint8Array): Promise<ImageBitmap> {
   return createImageBitmap(new Blob([bytes as BlobPart], { type: 'image/png' }));
 }
 
+/** OffscreenCanvas where available, otherwise a plain canvas (older Safari). */
+function makeCanvas(width: number, height: number): { canvas: OffscreenCanvas | HTMLCanvasElement; ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D } {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(width, height);
+    return { canvas: canvas as OffscreenCanvas, ctx: canvas.getContext('2d')! };
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width; canvas.height = height;
+  return { canvas, ctx: canvas.getContext('2d')! };
+}
+async function canvasToBytes(canvas: OffscreenCanvas | HTMLCanvasElement): Promise<Uint8Array> {
+  const blob = canvas instanceof OffscreenCanvas ? await canvas.convertToBlob({ type: 'image/png' }) : await toBlob(canvas, 'image/png');
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
 /** Import .btw (cropped to the label's used area), BTXML data, or OpenLabel JSON. */
 export async function importFile(file: File): Promise<{ doc?: LabelDocument; records?: Record<string, unknown>[]; note: string }> {
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -117,8 +137,7 @@ export async function importFile(file: File): Promise<{ doc?: LabelDocument; rec
     const info = btw.parseBTW(bytes);
     // Find the used area from the mask, then crop the preview to it.
     const mask = await decode(info.mask.data);
-    const c = new OffscreenCanvas(mask.width, mask.height);
-    const ctx = c.getContext('2d')!;
+    const { canvas: c, ctx } = makeCanvas(mask.width, mask.height);
     ctx.drawImage(mask, 0, 0);
     const px = ctx.getImageData(0, 0, mask.width, mask.height).data;
     let x0 = mask.width, y0 = mask.height, x1 = -1, y1 = -1;
@@ -132,9 +151,9 @@ export async function importFile(file: File): Promise<{ doc?: LabelDocument; rec
     }
     const bounds = x1 < 0 ? { x: 0, y: 0, width: mask.width, height: mask.height } : { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 };
     const preview = await decode(info.preview.data);
-    const out = new OffscreenCanvas(bounds.width, bounds.height);
+    const { canvas: out } = makeCanvas(bounds.width, bounds.height);
     out.getContext('2d')!.drawImage(preview, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height);
-    const cropped = new Uint8Array(await (await out.convertToBlob({ type: 'image/png' })).arrayBuffer());
+    const cropped = await canvasToBytes(out);
     const doc = assertDocument(btw.importBTW(info, file.name.replace(/\.btw$/i, ''), { bounds, crop: () => cropped }));
     return { doc, note: `Imported ${file.name}. Recovered objects are hidden in the “recovered” layer.` };
   }

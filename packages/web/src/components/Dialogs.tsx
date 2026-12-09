@@ -8,7 +8,12 @@ type Transport = 'tcp' | 'cups' | 'windows' | 'file';
 type PFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
 
 const saved = <T,>(key: string, fallback: T): T => {
-  try { return { ...fallback, ...JSON.parse(localStorage.getItem(key) ?? '{}') }; } catch { return fallback; }
+  try {
+    const raw = readLocal(key);
+    if (!raw) return fallback;
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...fallback, ...(parsed as Partial<T>) } : fallback;
+  } catch { return fallback; }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -130,11 +135,15 @@ export function PrintDialog() {
 
   const submit = async () => {
     setBusy(true);
-    try { localStorage.setItem('openlabel:print', JSON.stringify(cfg)); } catch { /* storage disabled */ }
+    writeLocal('openlabel:print', JSON.stringify(cfg));
     const st = s();
     const failover = [
       { transport: active, host: cfg.host || undefined, port: cfg.port, name: cfg.printer || undefined, path: cfg.path || undefined },
-      ...(cfg.backup ? cfg.backup.split(',').map((h) => { const [host, port] = h.trim().split(':'); return { transport: 'tcp' as const, host, port: port ? Number(port) : 9100 }; }) : []),
+      ...(cfg.backup ? cfg.backup.split(',').map((h) => h.trim()).filter(Boolean).map((h) => {
+        const [host, portText] = h.split(':');
+        const port = Number(portText);
+        return { transport: 'tcp' as const, host: host!.trim(), port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9100 };
+      }) : []),
     ];
     try {
       const job = await api<{ labels: number; target?: string; automationErrors?: string[] }>('/api/print', {
@@ -260,13 +269,13 @@ export function LibraryDialog() {
 
   const sign = async () => {
     if (!signing) return;
+    const target = signing;
     try {
-      await api(`/api/documents/${encodeURIComponent(signing.id)}/transition`, { action: signing.action, reason });
-      s().toast(`Signed: ${signing.action}`, 'success');
+      await api(`/api/documents/${encodeURIComponent(target.id)}/transition`, { action: target.action, reason });
+      s().toast(`Signed: ${target.action}`, 'success');
       setSigning(null); setReason('');
       await load();
-      const d = (await api<ListedDoc[]>('/api/documents')).find((x) => x.id === signing.id);
-      if (d) setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(d.id)}`)).signatures);
+      setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(target.id)}`)).signatures);
     } catch (e) { s().toast((e as Error).message, 'error'); }
   };
 

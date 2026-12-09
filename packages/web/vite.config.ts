@@ -10,8 +10,14 @@ export default defineConfig({
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
-        // The barcode engine changes rarely: keep it in its own long-cached chunk.
-        manualChunks: (id) => (id.includes('bwip-js') ? 'barcode' : undefined),
+        // Long-lived vendor code in its own cacheable chunks: the barcode engine changes
+        // rarely, and preact/zustand only change with a dependency bump — keeping them out
+        // of the app chunk means a UI deploy does not re-download either on repeat visits.
+        manualChunks: (id) => {
+          if (id.includes('bwip-js')) return 'barcode';
+          if (id.includes('node_modules/preact') || id.includes('node_modules/zustand')) return 'vendor';
+          return undefined;
+        },
       },
     },
   },

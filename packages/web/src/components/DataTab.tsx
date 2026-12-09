@@ -13,8 +13,30 @@ function sameJson(text: string, value: unknown): boolean {
   } catch { return false; }
 }
 
-function parseCsv(text: string): Record<string, unknown>[] {
-  const rows: string[][] = [];
+/** Template field names used anywhere in the document, without serialising the whole doc
+ * (embedded images make JSON.stringify(doc.objects) a multi-megabyte job on every keystroke). */
+function collectFields(objects: unknown[]): string[] {
+  const keys = new Set<string>();
+  const TOKEN = /\{([A-Za-z_][\w.-]*)(?:\|[^}]*)?\}/g;
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > 5) return;
+    if (typeof v === 'string') {
+      if (v.length > 100_000 || !v.includes('{')) return;
+      for (const m of v.matchAll(TOKEN)) keys.add(m[1]!);
+    } else if (Array.isArray(v)) {
+      for (const x of v) walk(x, depth + 1);
+    } else if (v && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        if (k === 'src' && typeof x === 'string' && x.startsWith('data:')) continue; // embedded picture, not a template
+        walk(x, depth + 1);
+      }
+    }
+  };
+  walk(objects, 0);
+  return [...keys];
+}
+
+function parseCsv(text: string): Record<string, unknown>[] {  const rows: string[][] = [];
   let row: string[] = [], cur = '', q = false;
   const delim = (text.split('\n')[0]!.match(/;/g)?.length ?? 0) > (text.split('\n')[0]!.match(/,/g)?.length ?? 0) ? ';' : ',';
   for (let i = 0; i < text.length; i++) {
@@ -40,7 +62,7 @@ export function DataTab() {
   const record = records[active] ?? {};
   const fields = useMemo(() => {
     const keys = new Set<string>(Object.keys(record));
-    for (const m of JSON.stringify(doc.objects).matchAll(/\{([A-Za-z_][\w.-]*)(?:\|[^}]*)?\}/g)) keys.add(m[1]!);
+    for (const k of collectFields(doc.objects)) keys.add(k);
     return [...keys];
   }, [doc.objects, record]);
 
@@ -53,6 +75,11 @@ export function DataTab() {
             <IconButton icon="chevL" label="Previous record" disabled={active === 0} onClick={() => s().setActiveRecord(active - 1)} />
             <IconButton icon="chevR" label="Next record" disabled={active >= records.length - 1} onClick={() => s().setActiveRecord(active + 1)} />
             <IconButton icon="plus" label="Add record" onClick={() => { s().setRecords([...records, { ...record }]); s().setActiveRecord(records.length); }} />
+            <IconButton icon="trash" label="Delete this record" kind="danger" disabled={records.length <= 1} onClick={() => {
+              const next = records.filter((_, i) => i !== active);
+              s().setRecords(next);
+              s().setActiveRecord(Math.min(active, next.length - 1));
+            }} />
           </div>
         </div>
         {fields.length ? (
@@ -82,8 +109,10 @@ export function DataTab() {
                 rows = list as Record<string, unknown>[];
               } else rows = parseCsv(text);
               if (!rows.length) { s().toast(`${file.name} contains no records`, 'error'); return; }
-              s().setRecords(rows);
+              // Patch the doc first with the same array, then setRecords: the store recognises
+              // the identical array and does not spend a second undo step re-applying it.
               s().patchDoc({ data: { kind: 'inline', name: file.name, records: rows } }, 'data');
+              s().setRecords(rows);
               s().toast(`Loaded ${rows.length} record(s) from ${file.name}`, 'success');
             } catch (err) { s().toast(`Could not read ${file.name}: ${String(err)}`, 'error'); }
           }} />

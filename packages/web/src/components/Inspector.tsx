@@ -7,27 +7,59 @@ import { api, useStore, type Tab } from '../store';
 import { COMMON_FONTS, loadServerFonts, uploadFont, type ServerFont } from '../fonts';
 import { useT } from '../i18n';
 import { ColorField, Field, Icon, IconButton, NumberField, Select, TextField, Toggle } from '../ui';
-import { DataTab } from './DataTab';
 
 const FAMILIES: Record<string, string> = { linear: 'Linear', stacked: 'Stacked', '2d': '2D', postal: 'Postal' };
+
+type DataTabComponent = import('preact').FunctionComponent;
+
+/** Downscale an oversized picture before embedding it as a data URL. */
+async function embeddableDataUrl(file: File): Promise<string> {
+  if (file.size > 20 * 1024 * 1024) throw new Error('Image is larger than 20 MB');
+  const readOriginal = () => new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+  let bmp: ImageBitmap;
+  try { bmp = await createImageBitmap(file); } catch { return readOriginal(); }
+  if (Math.max(bmp.width, bmp.height) <= 1600) { bmp.close(); return readOriginal(); }
+  const k = 1600 / Math.max(bmp.width, bmp.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bmp.width * k));
+  canvas.height = Math.max(1, Math.round(bmp.height * k));
+  const ctx = canvas.getContext('2d')!;
+  const type = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+  if (type === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+  ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  bmp.close();
+  return canvas.toDataURL(type, 0.87);
+}
 
 export function Inspector() {
   const tab = useStore((s) => s.tab);
   const set = useStore((s) => s.set);
   const t = useT();
+  const [DataTab, setDataTab] = useState<DataTabComponent | null>(null);
+  useEffect(() => {
+    if (tab !== 'data' || DataTab) return;
+    let live = true;
+    import('./DataTab').then((m) => { if (live) setDataTab(() => m.DataTab); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [tab, DataTab]);
   const tabs: [Tab, string, string][] = [['design', t('Design'), 'design'], ['data', t('Data'), 'data'], ['layers', t('Layers'), 'layers']];
   return (
     <aside class="inspector">
-      <nav class="tabs" role="tablist">
+      <nav class="tabs" role="tablist" aria-label="Inspector">
         {tabs.map(([id, label, icon]) => (
-          <button key={id} role="tab" aria-selected={tab === id} class={tab === id ? 'active' : ''} onClick={() => set({ tab: id })}>
+          <button key={id} id={`tab-${id}`} role="tab" aria-selected={tab === id} aria-controls={`panel-${id}`} class={tab === id ? 'active' : ''} onClick={() => set({ tab: id })}>
             <Icon name={icon} size={15} /> {label}
           </button>
         ))}
       </nav>
-      <div class="inspector-body">
+      <div class="inspector-body" id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
         {tab === 'design' && <DesignTab />}
-        {tab === 'data' && <DataTab />}
+        {tab === 'data' && (DataTab ? <DataTab /> : <p class="hint">Loading…</p>)}
         {tab === 'layers' && <LayersTab />}
       </div>
     </aside>
@@ -37,7 +69,8 @@ export function Inspector() {
 function DesignTab() {
   const doc = useStore((s) => s.doc);
   const selected = useStore((s) => s.selected);
-  const objects = doc.objects.filter((o) => selected.includes(o.id));
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const objects = useMemo(() => doc.objects.filter((o) => selectedSet.has(o.id)), [doc.objects, selectedSet]);
   if (objects.length === 1) return <ObjectPanel o={objects[0]!} />;
   if (objects.length > 1) return <MultiPanel count={objects.length} />;
   return <PagePanel />;
@@ -116,7 +149,7 @@ function PagePanel() {
           <NumberField label={t('Gap across')} suffix={p.unit} value={gap.horizontal} min={0} max={maxDim} onChange={(v) => patchPage({ gap: { ...gap, horizontal: v } })} />
           <NumberField label={t('Gap down')} suffix={p.unit} value={gap.vertical} min={0} max={maxDim} onChange={(v) => patchPage({ gap: { ...gap, vertical: v } })} />
         </div>
-        {(sheet || margin.top || margin.right || margin.bottom || margin.left) && (
+        {(sheet || margin.top || margin.right || margin.bottom || margin.left) ? (
           <>
             <h3 style="margin-top:12px">{t('Margins')}</h3>
             <div class="grid2">
@@ -125,7 +158,7 @@ function PagePanel() {
               ))}
             </div>
           </>
-        )}
+        ) : null}
       </section>
       <section>
         <h3>{t('Printing')}</h3>
@@ -299,15 +332,13 @@ function ImageProps({ o }: { o: ImageObject }) {
       <TextField label="Source — URL, data URI or {field}" value={src.startsWith('data:') ? '' : src} placeholder={src.startsWith('data:') ? '(embedded image — type a URL or {field} to replace it)' : undefined} onChange={(v) => up({ src: v })} mono wide />
       <label class="btn file-btn">
         <Icon name="upload" size={15} /> Embed image…
-        <input type="file" accept="image/*" hidden onChange={(e) => {
+        <input type="file" accept="image/*" hidden onChange={async (e) => {
           const input = e.target as HTMLInputElement;
           const file = input.files?.[0];
           input.value = '';
           if (!file) return;
-          const reader = new FileReader();
-          reader.onload = () => up({ src: String(reader.result) });
-          reader.onerror = () => useStore.getState().toast(`Could not read ${file.name}`, 'error');
-          reader.readAsDataURL(file);
+          try { up({ src: await embeddableDataUrl(file) }); }
+          catch (err) { useStore.getState().toast(`Could not embed ${file.name}: ${(err as Error).message}`, 'error'); }
         }} />
       </label>
       <div class="grid2">
@@ -363,13 +394,14 @@ function LayersTab() {
   const selected = useStore((s) => s.selected);
   const s = useStore.getState;
   const list = [...doc.objects].reverse();
+  const selectedSet = new Set(selected);
   if (!list.length) return <p class="hint">No objects yet. Pick a tool on the left and click the label.</p>;
   return (
     <ul class="layers">
       {list.map((o) => (
-        <li key={o.id} class={selected.includes(o.id) ? 'active' : ''}>
+        <li key={o.id} class={selectedSet.has(o.id) ? 'active' : ''}>
           <button class="layer-name" onClick={(e) => s().select(o.id, e.shiftKey)}>
-            <Icon name={o.type === 'shape' ? (o.shape === 'ellipse' ? 'ellipse' : o.shape === 'line' ? 'line' : 'rect') : o.type === 'barcode' ? 'barcode' : o.type} size={15} />
+            <Icon name={o.type === 'shape' ? (o.shape === 'ellipse' ? 'ellipse' : o.shape === 'line' ? 'line' : 'rect') : o.type === 'barcode' ? 'barcode' : (['text', 'image', 'table', 'symbol'].includes(o.type) ? o.type : 'file')} size={15} />
             <span>{o.name ?? o.type}</span>
             {o.layer && <em>{o.layer}</em>}
           </button>
@@ -411,8 +443,12 @@ function SymbolProps({ o }: { o: SymbolObject }) {
 
 /** Font name input with suggestions from the server and an upload button for brand fonts. */
 function FontPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [fonts, setFonts] = useState<ServerFont[]>([]);
-  useEffect(() => { void loadServerFonts().then(setFonts); }, []);
+  const [fonts, setFonts] = useState<ServerFont[]>(COMMON_FONTS.map((family) => ({ family, custom: false })));
+  useEffect(() => {
+    let live = true;
+    void loadServerFonts().then((f) => { if (live) setFonts(f); });
+    return () => { live = false; };
+  }, []);
   const names = useMemo(() => [...new Set([...fonts.map((f) => f.family), ...COMMON_FONTS])], [fonts]);
   return (
     <Field label="Font">

@@ -74,8 +74,8 @@ const AUTOSAVE_BACKUP_KEY = 'openlabel:autosave:unreadable';
 export function readLocal(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
 }
-export function writeLocal(key: string, value: string): void {
-  try { localStorage.setItem(key, value); } catch { /* storage disabled or full */ }
+export function writeLocal(key: string, value: string): boolean {
+  try { localStorage.setItem(key, value); return true; } catch { return false; /* storage disabled or full */ }
 }
 export function removeLocal(key: string): void {
   try { localStorage.removeItem(key); } catch { /* storage disabled */ }
@@ -155,14 +155,19 @@ export const useStore = create<State>((set, get) => {
       const { selected, doc } = get();
       if (!selected.length) return;
       const ids = new Set(selected);
+      // Locked objects stay; if nothing was actually removed, do not spend a history
+      // step (or the dirty flag) on it — pressing Delete on a locked object is a no-op.
+      if (!doc.objects.some((o) => ids.has(o.id) && !o.locked)) return;
       apply({ ...doc, objects: doc.objects.filter((o) => !ids.has(o.id) || o.locked) });
       set({ selected: [] });
     },
-    duplicateSelected: () => { get().copy(); get().paste(); },
+    duplicateSelected: () => { const s = get(); if (!s.selected.length) return; s.copy(); s.paste(); },
     copy: () => {
       const { doc, selected } = get();
+      if (!selected.length) return; // an empty copy must not wipe a previous clipboard
       const ids = new Set(selected);
-      set({ clipboard: structuredClone(doc.objects.filter((o) => ids.has(o.id))) });
+      const items = structuredClone(doc.objects.filter((o) => ids.has(o.id)));
+      if (items.length) set({ clipboard: items });
     },
     paste: () => {
       const { clipboard, doc } = get();
@@ -222,8 +227,11 @@ export const useStore = create<State>((set, get) => {
       const prev = s.history[s.history.length - 1];
       if (!prev) return s;
       const records = inlineRecords(prev.doc) ?? s.records;
+      // Prune the selection: it can point at objects the undo just removed.
+      const alive = new Set(prev.doc.objects.map((o) => o.id));
       return {
         doc: prev.doc, history: s.history.slice(0, -1), future: [{ doc: s.doc, at: Date.now() }, ...s.future], dirty: true,
+        selected: s.selected.filter((id) => alive.has(id)),
         records, activeRecord: Math.max(0, Math.min(records.length - 1, s.activeRecord)),
       };
     }),
@@ -231,8 +239,10 @@ export const useStore = create<State>((set, get) => {
       const next = s.future[0];
       if (!next) return s;
       const records = inlineRecords(next.doc) ?? s.records;
+      const alive = new Set(next.doc.objects.map((o) => o.id));
       return {
         doc: next.doc, history: [...s.history, { doc: s.doc, at: Date.now() }], future: s.future.slice(1), dirty: true,
+        selected: s.selected.filter((id) => alive.has(id)),
         records, activeRecord: Math.max(0, Math.min(records.length - 1, s.activeRecord)),
       };
     }),
@@ -244,7 +254,10 @@ export const useStore = create<State>((set, get) => {
     setRecords: (records) => {
       const list = records.length ? records : [{}];
       const doc = get().doc;
-      if (doc.data?.kind === 'inline') apply(withRecords(doc, list), 'records');
+      // Skip the sync when the doc already carries this exact array (the Data tab loads a
+      // CSV/JSON file by patching the doc and then setting the same records): applying twice
+      // would spend two undo steps on one import.
+      if (doc.data?.kind === 'inline' && doc.data.records !== (records as never)) apply(withRecords(doc, list), 'records');
       set({ records: list, activeRecord: 0 });
     },
     setActiveRecord: (i) => set((s) => ({ activeRecord: Math.max(0, Math.min(s.records.length - 1, i)) })),
@@ -279,11 +292,15 @@ export const useStore = create<State>((set, get) => {
 
 // Autosave the working document so a crash or closed tab never loses work.
 let autosaveTimer: ReturnType<typeof setTimeout> | undefined;
+let autosaveWarned = false;
 useStore.subscribe((s, prev) => {
   if (s.doc === prev.doc) return;
   clearTimeout(autosaveTimer);
   autosaveTimer = setTimeout(() => {
-    writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc));
+    if (!writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc)) && !autosaveWarned) {
+      autosaveWarned = true;
+      useStore.getState().toast('Autosave failed: browser storage is full or unavailable — save to the library or download a .label.json copy of this label.', 'error');
+    }
   }, 600);
 });
 
@@ -294,10 +311,14 @@ export class ApiError extends Error {
 /** fetch wrapper for the OpenLabel API (adds the optional bearer token, surfaces errors with their code). */
 export async function api<T = unknown>(path: string, body?: unknown, raw = false): Promise<T> {
   const token = readLocal('openlabel:token');
+  // Bound every request: a hung server (or a printer that never answers) must surface as an
+  // error the user can see, not as a spinner that never ends. Rendering/printing large
+  // batches legitimately takes a while, hence the generous ceiling.
   const res = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(120_000) : undefined,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; code?: string };
