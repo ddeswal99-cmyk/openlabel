@@ -241,7 +241,7 @@ export function LibraryDialog() {
   const [signing, setSigning] = useState<{ id: string; action: string } | null>(null);
   const [reason, setReason] = useState('');
   const [conflict, setConflict] = useState<number | null>(null);
-  const load = () => api<ListedDoc[]>('/api/documents').then(setDocs).catch((e) => setError((e as Error).message));
+  const load = () => api<ListedDoc[]>('/api/documents').then((d) => { setDocs(d); setError(''); }).catch((e) => setError((e as Error).message));
   useEffect(() => { void load(); }, []);
   const close = () => s().set({ dialog: null });
 

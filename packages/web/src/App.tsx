@@ -420,10 +420,14 @@ function useLiveUpdates() {
     const connect = async () => {
       if (stopped) return;
       ctl = new AbortController();
+      let fatal = false;
       try {
         const token = readLocal('openlabel:token');
         const res = await fetch(`/api/documents/${encodeURIComponent(id)}/events`, { signal: ctl.signal, headers: token ? { authorization: `Bearer ${token}` } : {} });
-        if (!res.ok || !res.body) throw new Error(`events HTTP ${res.status}`);
+        if (!res.ok || !res.body) {
+          if (res.status === 401 || res.status === 403) fatal = true; // retrying without credentials will never succeed
+          throw new Error(`events HTTP ${res.status}`);
+        }
         delay = 1000; // a successful connection resets the backoff
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -449,7 +453,7 @@ function useLiveUpdates() {
         }
         throw new Error('event stream closed');
       } catch {
-        if (stopped) return;
+        if (stopped || fatal) return;
       }
       retry = setTimeout(() => void connect(), delay);
       delay = Math.min(delay * 2, 30_000);

@@ -20,6 +20,12 @@ const clampZoom = (z: number) => Math.min(12, Math.max(0.25, z));
  * which keeps dragging/typing from re-running the barcode engine over the whole label.
  */
 const htmlCache = new WeakMap<LabelObject, { sig: string; html: string }>();
+/**
+ * Fallback cache for template objects: effectiveObjects clones them on every doc change,
+ * so identity-keyed hits never happen for them and a barcode template object would
+ * re-encode on every drag frame. Keyed by content instead (bounded, cleared when full).
+ */
+const htmlByContent = new Map<string, string>();
 const usesCache = new WeakMap<LabelObject, boolean>();
 
 /** Box outline shown while the (heavy) barcode renderer chunk is still loading. */
@@ -41,8 +47,11 @@ function objectUsesContext(o: LabelObject): boolean {
     (o.type === 'barcode' && has(o.data)) ||
     (o.type === 'image' && has(o.src)) ||
     (o.type === 'table' && (o.cells?.some((row) => row?.some(has)) || o.repeat === 'records')) ||
-    has(o.visible) || has(o.name) ||
-    (!!o.rules?.length && has(JSON.stringify(o.rules))) ||
+    has(o.name) ||
+    // Conditions/rules can reference record fields without braces ("qty > 100"), so any
+    // rule or string condition makes the markup record-dependent.
+    (typeof o.visible === 'string' && o.visible.length > 0) ||
+    !!o.rules?.length ||
     !!o.hideIfEmpty;
   usesCache.set(o, result);
   return result;
@@ -158,8 +167,20 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const sig = `${sigPrefix}\0${ctxSig.uses(o) ? recordSig : ''}\0${o.type === 'table' && o.repeat === 'records' ? recordsSig : ''}`;
     const hit = htmlCache.get(o);
     if (hit && hit.sig === sig) return hit.html;
+    // Content fallback (template clones): skip objects carrying huge embedding strings,
+    // whose serialisation would cost more than it saves.
+    const huge = o.type === 'image' && (o.src?.length ?? 0) > 10_000;
+    const contentKey = huge ? null : `${sig}\0${o.id}\0${JSON.stringify(o)}`;
+    if (contentKey) {
+      const byContent = htmlByContent.get(contentKey);
+      if (byContent !== undefined) { htmlCache.set(o, { sig, html: byContent }); return byContent; }
+    }
     const html = markupFn(markupDoc, o, ctx, 96);
     htmlCache.set(o, { sig, html });
+    if (contentKey) {
+      if (htmlByContent.size > 1000) htmlByContent.clear();
+      htmlByContent.set(contentKey, html);
+    }
     return html;
   };
 
@@ -352,7 +373,10 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     }
     if (g.kind === 'create') {
       const def = tools.find((t) => t.id === g.tool)!;
-      const end = toPage(e);
+      const endRaw = toPage(e);
+      // Clamp to the label: a drag ending outside the page (pointer capture delivers it)
+      // must not create an object hanging off the edge.
+      const end = { x: Math.min(pageW, Math.max(0, endRaw.x)), y: Math.min(pageH, Math.max(0, endRaw.y)) };
       const dragged = Math.abs(end.x - g.x0) > 2 && Math.abs(end.y - g.y0) > 2;
       const obj = def.create!(newId());
       const x = snapV(Math.min(g.x0, end.x), mods), y = snapV(Math.min(g.y0, end.y), mods);

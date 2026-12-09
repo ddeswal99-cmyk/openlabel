@@ -147,10 +147,14 @@ export const useStore = create<State>((set, get) => {
     patchDoc: (patch, key) => apply({ ...get().doc, ...patch }, key),
     patchPage: (patch, key = 'page') => apply({ ...get().doc, page: { ...get().doc.page, ...patch } }, key),
     addObject: (obj) => { apply({ ...get().doc, objects: [...get().doc.objects, obj] }); set({ selected: [obj.id] }); },
-    updateObject: (id, patch, key = `edit:${id}`) =>
-      apply(mapObjects((o) => (o.id === id ? ({ ...o, ...patch } as LabelObject) : o)), key),
-    updateObjects: (patches, key) =>
-      apply(mapObjects((o) => (patches[o.id] ? ({ ...o, ...patches[o.id] } as LabelObject) : o)), key),
+    updateObject: (id, patch, key = `edit:${id}`) => {
+      if (!Object.keys(patch).length) return;
+      apply(mapObjects((o) => (o.id === id ? ({ ...o, ...patch } as LabelObject) : o)), key);
+    },
+    updateObjects: (patches, key) => {
+      if (!Object.keys(patches).length) return; // e.g. arrow-nudging only locked objects: not an edit
+      apply(mapObjects((o) => (patches[o.id] ? ({ ...o, ...patches[o.id] } as LabelObject) : o)), key);
+    },
     removeSelected: () => {
       const { selected, doc } = get();
       if (!selected.length) return;

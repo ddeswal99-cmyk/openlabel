@@ -4,6 +4,11 @@ import { api, useStore } from '../store';
 import { Field, Icon, IconButton, Select, TextField } from '../ui';
 import { FormFields } from './FormFields';
 
+/** Editor drafts survive tab switches (the panels unmount when another tab is shown). */
+let draftPhrases: string | undefined;
+let draftAutomations: string | undefined;
+let draftFormValues: { docId: string; values: FormValues } | undefined;
+
 /** Whether the editor text already means `value` (so it is not overwritten while typing). */
 function sameJson(text: string, value: unknown): boolean {
   try {
@@ -174,16 +179,26 @@ function FormPanel() {
     ? { ...doc.form, fields: doc.form.fields.filter((f) => !!f && typeof f === 'object') }
     : undefined;
   const formFields = form?.fields ?? [];
-  const [values, setValues] = useState<FormValues>(() => (form && Array.isArray(form.fields) ? defaultValues(form) : {}));
+  const [values, setValues] = useState<FormValues>(() => (draftFormValues?.docId === doc.id ? draftFormValues.values : form && Array.isArray(form.fields) ? defaultValues(form) : {}));
   const [errors, setErrors] = useState<Record<string, string>>({});
-  useEffect(() => { setValues(form && Array.isArray(form.fields) ? defaultValues(form) : {}); setErrors({}); }, [doc.id]);
+  useEffect(() => {
+    setValues(draftFormValues?.docId === doc.id ? draftFormValues.values : form && Array.isArray(form.fields) ? defaultValues(form) : {});
+    setErrors({});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.id]);
   const setFields = (fields: FormField[]) => s().patchDoc({ form: fields.length ? { ...(form ?? {}), fields } : undefined }, 'form');
+  const nextFieldName = () => {
+    const used = new Set(formFields.map((f) => f.name));
+    let n = formFields.length + 1;
+    while (used.has(`field${n}`)) n++;
+    return `field${n}`;
+  };
 
   return (
     <section>
       <div class="section-head">
         <h3>Print-time form</h3>
-        <IconButton icon="plus" label="Add form field" onClick={() => setFields([...formFields, { name: `field${formFields.length + 1}`, type: 'text', label: 'New field' }])} />
+        <IconButton icon="plus" label="Add form field" onClick={() => setFields([...formFields, { name: nextFieldName(), type: 'text', label: 'New field' }])} />
       </div>
       {!formFields.length && <p class="hint">Add fields that operators fill in before printing; they become record values.</p>}
       {formFields.map((f, i) => (
@@ -207,7 +222,7 @@ function FormPanel() {
       ))}
       {!!formFields.length && (
         <div class="form-run">
-          <FormFields form={{ ...(form ?? {}), fields: formFields }} values={values} errors={errors} onChange={(name, v) => setValues({ ...values, [name]: v })} />
+          <FormFields form={{ ...(form ?? {}), fields: formFields }} values={values} errors={errors} onChange={(name, v) => { const next = { ...values, [name]: v }; draftFormValues = { docId: doc.id, values: next }; setValues(next); }} />
           <button class="btn primary" onClick={() => {
             const errs = validateForm(form!, values);
             setErrors(Object.fromEntries(errs.map((e) => [e.field, e.message])));
@@ -223,10 +238,14 @@ function FormPanel() {
 function PhrasesPanel() {
   const doc = useStore((s) => s.doc);
   const s = useStore.getState;
-  const [text, setText] = useState(JSON.stringify(doc.phrases ?? {}, null, 2));
+  const [text, setText] = useState(() => draftPhrases ?? JSON.stringify(doc.phrases ?? {}, null, 2));
   const [error, setError] = useState('');
   // Follow outside changes (undo/redo, opening a label); keep the user's own text while it matches.
-  useEffect(() => setText((cur) => (sameJson(cur, doc.phrases ?? {}) ? cur : JSON.stringify(doc.phrases ?? {}, null, 2))), [doc.phrases]);
+  useEffect(() => setText((cur) => {
+    if (sameJson(cur, doc.phrases ?? {})) return cur;
+    draftPhrases = undefined; // an outside change supersedes the preserved draft
+    return JSON.stringify(doc.phrases ?? {}, null, 2);
+  }), [doc.phrases]);
   const locales = useMemo(() => [...new Set(Object.values(doc.phrases ?? {}).flatMap((p) => (p && typeof p === 'object' ? Object.keys(p) : [])))], [doc.phrases]);
   return (
     <section>
@@ -235,6 +254,7 @@ function PhrasesPanel() {
       {locales.length > 0 && <Select label="Language" value={doc.locale ?? locales[0]!} options={locales} onChange={(v) => s().patchDoc({ locale: v }, 'locale')} />}
       <textarea class="mono" rows={5} value={text} onInput={(e) => {
         const v = (e.target as HTMLTextAreaElement).value;
+        draftPhrases = v;
         setText(v);
         try {
           const parsed: unknown = JSON.parse(v || '{}');
@@ -253,10 +273,14 @@ function PhrasesPanel() {
 function AutomationsPanel() {
   const doc = useStore((s) => s.doc);
   const s = useStore.getState;
-  const [text, setText] = useState(JSON.stringify(doc.automations ?? [], null, 2));
+  const [text, setText] = useState(() => draftAutomations ?? JSON.stringify(doc.automations ?? [], null, 2));
   const [error, setError] = useState('');
   const [actions, setActions] = useState<{ type: string; phase: string[]; description: string }[]>([]);
-  useEffect(() => setText((cur) => (sameJson(cur, doc.automations ?? []) ? cur : JSON.stringify(doc.automations ?? [], null, 2))), [doc.automations]);
+  useEffect(() => setText((cur) => {
+    if (sameJson(cur, doc.automations ?? [])) return cur;
+    draftAutomations = undefined;
+    return JSON.stringify(doc.automations ?? [], null, 2);
+  }), [doc.automations]);
   useEffect(() => { api<typeof actions>('/api/actions').then(setActions).catch(() => undefined); }, []);
   return (
     <section>
@@ -265,6 +289,7 @@ function AutomationsPanel() {
       <textarea class="mono" rows={8} value={text} spellcheck={false} placeholder={'[{ "on": "beforePrint", "when": "{qty} > 100", "actions": [{ "type": "require", "condition": "{approved} == yes", "message": "Needs approval" }] }]'}
         onInput={(e) => {
           const v = (e.target as HTMLTextAreaElement).value;
+          draftAutomations = v;
           setText(v);
           try {
             const parsed = JSON.parse(v || '[]');

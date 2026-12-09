@@ -62,6 +62,7 @@ export function CaptureField({ value, onChange }: { value?: string; onChange: (d
             try {
               const bmp = await createImageBitmap(f);
               onChange(toJpegDataUrl(bmp, bmp.width, bmp.height));
+              bmp.close();
             } catch (err) { setError(`Could not read that image: ${(err as Error).message}`); }
           }} />
         </label>
