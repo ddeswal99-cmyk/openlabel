@@ -1,4 +1,4 @@
-import { assertDocument, encodeBMP, encodePBM, encodeTIFF, parseDocument, renderSVG, sheetSizeMM, toEPL, toTSPL, toZPL, type LabelDocument, type RenderFormat } from '@openlabel/core';
+import { assertDocument, encodeBMP, encodePBM, encodeTIFF, parseDocument, renderSVG, printerLanguageGaps, sheetSizeMM, toEPL, toTSPL, toZPL, type LabelDocument, type RenderFormat } from '@openlabel/core';
 
 export function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -53,7 +53,9 @@ export async function exportDocument(doc: LabelDocument, format: RenderFormat, r
   if (format === 'svg') return download(new Blob([renderSVG(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
   if (format === 'zpl' || format === 'epl' || format === 'tspl') {
     const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : toTSPL;
-    // Images and symbols need the server's bitmap conversion; the browser export keeps vector objects only.
+    // Images and symbols need the server's bitmap conversion: refuse rather than export an incomplete label.
+    const gaps = printerLanguageGaps(doc, format, { record, records, dpi: 203 }, false);
+    if (gaps.length) throw new Error(`${gaps.join('; ')}. Use the server print dialog, PDF or PNG.`);
     return download(new Blob([fn(doc, { record, records, dpi: 203 })], { type: 'text/plain' }), `${base}.${format}`);
   }
   const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);

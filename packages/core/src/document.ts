@@ -49,6 +49,14 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
       if (Math.max(mmW, mmH) > MAX_DIMENSION_MM) push(`Object ${id} is larger than the ${MAX_DIMENSION_MM} mm limit`);
     }
     if ((o.x !== undefined && !finite(o.x)) || (o.y !== undefined && !finite(o.y))) push(`Object ${id} has an invalid position`);
+    if (o.unit !== undefined && !['mm', 'in', 'pt', 'px'].includes(o.unit as string)) push(`Object ${id}: unit must be mm, in, pt or px`);
+    if (o.fontSize !== undefined && !(finite(o.fontSize) && o.fontSize > 0)) push(`Object ${id}: fontSize must be a positive number`);
+    for (const k of ['rotation', 'strokeWidth', 'radius', 'lineHeight', 'charSpacing'] as const) {
+      if (o[k] !== undefined && !finite(o[k])) push(`Object ${id}: ${k} must be a number`);
+    }
+    for (const k of ['strokeWidth', 'radius', 'lineHeight'] as const) {
+      if (finite(o[k]) && (o[k] as number) < 0) push(`Object ${id}: ${k} must not be negative`);
+    }
     if (o.type === 'text' && typeof o.text !== 'string') push(`Object ${id}: text must be a string`);
     if (o.type === 'text' && o.fontFamily !== undefined && typeof o.fontFamily !== 'string') push(`Object ${id}: fontFamily must be a string`);
     if ((o.type === 'barcode' || o.type === 'rfid') && typeof o.data !== 'string') push(`Object ${id}: data must be a string`);

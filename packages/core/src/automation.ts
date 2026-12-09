@@ -29,8 +29,10 @@ export function runBeforePrint(doc: LabelDocument, record: Record<string, unknow
     const ctx = () => ({ record: { ...(doc.defaults ?? {}), ...rec }, defaults: doc.defaults, variables: doc.variables, index });
     if (rule.when && !evaluateConditionSafe(rule.when, ctx())) continue;
     for (const action of rule.actions) {
-      if (action.type === 'set') rec = { ...rec, [String(action.field)]: interpolate(String(action.value ?? ''), ctx()) };
-      else if (action.type === 'require') {
+      if (action.type === 'set') {
+        if (typeof action.field !== 'string' || !action.field) throw new AutomationError("A 'set' action needs a field name");
+        rec = { ...rec, [action.field]: interpolate(String(action.value ?? ''), ctx()) };
+      } else if (action.type === 'require') {
         // A broken condition must not silently allow printing: fail closed with a clear message.
         const bad = conditionError(String(action.condition ?? ''), ctx());
         if (bad) throw new AutomationError(`Invalid 'require' condition ${JSON.stringify(action.condition)}: ${bad}`);

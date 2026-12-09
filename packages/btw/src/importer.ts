@@ -104,10 +104,14 @@ export function importBTW(info: BtwInfo, name = 'Imported BarTender label', opti
     }
   }
 
+  // Keep recovered images on the page, however small the label is.
+  const bw = Math.min(20, size.width / 2), bh = Math.min(8, size.height / 5);
   blobs.slice(0, 4).forEach((blob, i) => {
+    const y = Math.min(5, size.height / 10) + i * bh;
+    if (y + bh > size.height) return;
     objects.push({
       id: `btw-blob-${i}`, name: `Embedded image ${i + 1}`, type: 'image',
-      x: size.width - 25, y: 5 + i * 8, width: 20, height: 8, unit: 'mm',
+      x: Math.max(0, size.width - bw - Math.min(5, size.width / 10)), y, width: bw, height: bh, unit: 'mm',
       src: `data:image/${blob.type};base64,${toBase64(blob.data)}`,
       visible: false, layer: 'recovered',
     });

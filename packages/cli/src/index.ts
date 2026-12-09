@@ -134,6 +134,7 @@ program.command('gs1 <action>')
     if (action === 'encode') {
       const values: Record<string, string> = {};
       for (const kv of opts.ai ?? []) { const i = kv.indexOf('='); if (i > 0) values[kv.slice(0, i)] = kv.slice(i + 1); }
+      if (!Object.keys(values).length) throw new Error('encode needs at least one AI=value pair (-a 01=09501101530003)');
       console.log(gs1.encodeGS1(values).replace(/\x1d/g, '<FNC1>'));
     } else if (action === 'parse') {
       const parsed = gs1.parseGS1(opts.data ?? '');
@@ -241,11 +242,12 @@ program.command('data <file>')
   .option('--limit <n>', 'maximum records to print', '20')
   .option('--password <pw>', 'password for an encrypted document')
   .action(async (file, opts) => {
+    const limit = positiveInt('--limit', opts.limit);
     const { recordsForDocument } = await nodeCore();
     const doc = await readDoc(file, opts.password);
     const records = await recordsForDocument(doc);
     console.log(`${records.length} record(s)`);
-    for (const rec of records.slice(0, Number(opts.limit))) console.log(JSON.stringify(rec));
+    for (const rec of records.slice(0, limit)) console.log(JSON.stringify(rec));
   });
 
 program.command('print <file>')

@@ -22,6 +22,23 @@ export function needsBitmap(o: LabelObject): boolean {
   return false;
 }
 
+/**
+ * Visible objects a printer language cannot reproduce faithfully (they would be dropped or drawn
+ * differently). `bitmaps: true` means the caller rasterises images/symbols/polygons (ZPL via the Node layer).
+ */
+export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl', options: RenderOptions & { bitmaps?: unknown } = {}, bitmapsSupported = format === 'zpl'): string[] {
+  const { objects } = prepare(doc, options);
+  const gaps: string[] = [];
+  for (const o of objects) {
+    const name = `'${o.name ?? o.id}'`;
+    if (needsBitmap(o) && !bitmapsSupported) gaps.push(`${name} (${o.type}${o.type === 'shape' ? ` ${o.shape}` : ''}) needs a bitmap, which ${format.toUpperCase()} output does not include`);
+    else if (format !== 'zpl' && (o.type === 'table' || o.type === 'rfid')) gaps.push(`${name} (${o.type}) is not supported in ${format.toUpperCase()}`);
+    else if (format === 'epl' && o.type === 'shape' && o.shape === 'ellipse') gaps.push(`${name} (ellipse) is drawn as a rectangle in EPL`);
+    if (typeof o.rotation === 'number' && o.rotation % 90 !== 0) gaps.push(`${name} has rotation ${o.rotation}°; ${format.toUpperCase()} supports only multiples of 90°`);
+  }
+  return gaps;
+}
+
 const dots = (mm: number, dpi: number) => Math.max(0, Math.round((mm / 25.4) * dpi));
 const geo = (o: LabelObject, dpi: number) => ({
   x: dots(toMm(o.x, o.unit), dpi), y: dots(toMm(o.y, o.unit), dpi),
@@ -263,7 +280,8 @@ export function toTSPL(doc: LabelDocument, options: RenderOptions = {}): string 
     for (const o of objects) {
       const g = geo(o, dpi);
       const x = g.x + dx, y = g.y + dy, w = g.w, h = g.h;
-      const rot = ((o.rotation ?? 0) % 360 + 360) % 360;
+      const rawRot = ((o.rotation ?? 0) % 360 + 360) % 360;
+      const rot = rawRot % 90 === 0 ? rawRot : 0; // same as ZPL/EPL: arbitrary angles are not printable
       if (o.type === 'text') {
         const want = dots(((o.fontSize ?? 10) * 25.4) / 72, dpi);
         const m = Math.max(1, Math.min(10, Math.round(want / 24)));

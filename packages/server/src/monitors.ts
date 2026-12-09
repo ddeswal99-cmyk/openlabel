@@ -92,7 +92,8 @@ export class Monitors {
     st.printed = printed;
     // A non-numeric interval must not become a 1 ms polling loop (setInterval treats NaN as 1).
     const seconds = Number(config.intervalSec);
-    const everyMs = (Number.isFinite(seconds) ? Math.max(1, seconds) : 30) * 1000;
+    // setInterval overflows past 2^31-1 ms (~24.8 days) and then fires every millisecond: clamp.
+    const everyMs = Math.min(2_147_483_647, (Number.isFinite(seconds) ? Math.max(1, seconds) : 30) * 1000);
     this.timers.set(config.id, setInterval(() => void this.poll(config.id), everyMs));
     return st;
   }

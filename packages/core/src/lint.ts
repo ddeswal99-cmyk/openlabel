@@ -68,7 +68,10 @@ export function lintDocument(doc: LabelDocument): LintResult {
       // An action outside its phase would be accepted and then silently never run.
       if (known && !def.phase.includes(a.on)) issues.push({ level: 'error', where: at, message: `'${action.type}' cannot run on ${a.on} (allowed: ${def.phase.join(', ')})` });
       for (const field of ACTION_FIELDS[action.type]!) {
-        if (!(field in action) || (action as Record<string, unknown>)[field] === undefined) issues.push({ level: 'error', where: at, message: `${action.type} needs '${field}'` });
+        const v = (action as Record<string, unknown>)[field];
+        // `set` may legitimately write an empty value; every other required field must be filled in.
+        const blank = typeof v === 'string' && !v.trim() && !(action.type === 'set' && field === 'value') && !(action.type === 'email' && field === 'body');
+        if (!(field in action) || v === undefined || v === null || blank) issues.push({ level: 'error', where: at, message: `${action.type} needs '${field}'` });
       }
       if (action.type === 'webhook' && typeof action.url === 'string') {
         try { new URL(action.url.startsWith('{') ? 'https://placeholder.invalid' : action.url); }

@@ -96,7 +96,16 @@ export class DocumentStore extends EventEmitter {
     this.dir = join(dataDir, 'documents');
     mkdirSync(this.dir, { recursive: true });
     const countersFile = join(dataDir, 'counters.json');
-    const initial = existsSync(countersFile) ? JSON.parse(readFileSync(countersFile, 'utf8')) as Record<string, number> : {};
+    let initial: Record<string, number> = {};
+    try {
+      if (existsSync(countersFile)) {
+        const parsed = JSON.parse(readFileSync(countersFile, 'utf8')) as unknown;
+        if (isObj(parsed)) initial = parsed as Record<string, number>;
+      }
+    } catch {
+      // A damaged counters file must not stop the server: keep it aside and start from zero.
+      try { renameSync(countersFile, `${countersFile}.corrupt`); } catch { /* ignore */ }
+    }
     this.counters = new CounterStore({ initial, onChange: () => this.writeAtomic(countersFile, JSON.stringify(this.counters.snapshot())) });
 
     const auditFile = join(dataDir, 'audit.jsonl');

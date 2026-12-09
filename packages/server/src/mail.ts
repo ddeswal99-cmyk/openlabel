@@ -28,10 +28,17 @@ export class Mailer {
     if (!this.config) throw new Error('Email is not configured (set OPENLABEL_SMTP_URL)');
     const config = this.config;
     this.transport ??= import('nodemailer').then((n) => (n.default ?? n).createTransport(config.url));
-    await (await this.transport).sendMail({ from: config.from, ...msg });
+    try {
+      await (await this.transport).sendMail({ from: config.from, ...msg });
+    } catch (e) {
+      // Do not cache a transport that failed to initialise: later sends and close() start clean.
+      const failed = this.transport;
+      failed.catch(() => { if (this.transport === failed) this.transport = undefined; });
+      throw e;
+    }
   }
 
   async close(): Promise<void> {
-    if (this.transport) (await this.transport).close();
+    try { if (this.transport) (await this.transport).close(); } catch { /* transport never opened */ }
   }
 }

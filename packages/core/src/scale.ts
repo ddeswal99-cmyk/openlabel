@@ -12,9 +12,16 @@ const UNITS = '(kg|g|mg|lb|lbs|oz|t)';
  */
 export function parseScaleReading(line: string): ScaleReading | undefined {
   const raw = line.replace(/[\x00-\x08\x0b-\x1f]/g, '').trim();
-  const m = new RegExp(`([+-]?\\s*\\d+(?:[.,]\\d+)?)\\s*${UNITS}\\b`, 'i').exec(raw);
+  // A thousands-grouped number ("1,234.56", "1.234,56", "1 234,56") before a plain one.
+  const m = new RegExp(`([+-]?\\s*(?:\\d{1,3}(?:[ ,.]\\d{3})+(?:[.,]\\d+)?|\\d+(?:[.,]\\d+)?))\\s*${UNITS}\\b`, 'i').exec(raw);
   if (!m) return undefined;
-  const value = Number(m[1]!.replace(/\s+/g, '').replace(',', '.'));
+  let num = m[1]!.replace(/\s+/g, '');
+  const lastDot = num.lastIndexOf('.'), lastComma = num.lastIndexOf(',');
+  if (lastDot >= 0 && lastComma >= 0) {
+    // Both present: the later one is the decimal mark, the other groups thousands.
+    num = lastDot > lastComma ? num.replace(/,/g, '') : num.replace(/\./g, '').replace(',', '.');
+  } else num = num.replace(',', '.');
+  const value = Number(num);
   if (!Number.isFinite(value)) return undefined;
   const unstable = /^(US|S\s*D|\?)|\bUS\b|\bMOTION\b/i.test(raw) || /\?/.test(raw);
   return { value, unit: m[2]!.toLowerCase().replace('lbs', 'lb'), stable: !unstable, raw };

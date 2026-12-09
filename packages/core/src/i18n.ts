@@ -44,7 +44,7 @@ export function parseTMX(xml: string): Phrases {
   for (const tu of xml.matchAll(/<tu[^>]*tuid="([^"]*)"[^>]*>([\s\S]*?)<\/tu>/g)) {
     const langs: Record<string, string> = {};
     for (const tuv of tu[2]!.matchAll(/<tuv[^>]*xml:lang="([^"]*)"[^>]*>\s*<seg>([\s\S]*?)<\/seg>\s*<\/tuv>/g)) {
-      langs[tuv[1]!] = tuv[2]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+      langs[tuv[1]!] = tuv[2]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
     }
     out[tu[1]!] = langs;
   }

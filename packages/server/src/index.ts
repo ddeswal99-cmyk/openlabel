@@ -118,8 +118,12 @@ export function buildServer(options: ServerOptions = {}) {
   // --- auth: only /api is protected; the static UI is public --------------------
   app.decorateRequest('role', 'viewer');
   app.addHook('onRequest', async (req, reply) => {
-    const path = req.url.split('?')[0]!;
-    if (!path.startsWith('/api/')) return;
+    // Judge the path the router will use: %61pi/… decodes to api/… and must not skip authentication.
+    const rawPath = req.url.split('?')[0]!;
+    let decoded = rawPath;
+    try { decoded = decodeURIComponent(rawPath); } catch { /* malformed escape: keep raw */ }
+    const routed = req.routeOptions?.url ?? '';
+    if (!rawPath.startsWith('/api/') && !decoded.startsWith('/api/') && !routed.startsWith('/api/')) return;
     const header = req.headers.authorization ?? '';
     const given = header.startsWith('Bearer ') ? header.slice(7) : '';
     if (tokenList.length) {
@@ -558,8 +562,8 @@ export function buildServer(options: ServerOptions = {}) {
     if (typeof c.id !== 'string' || typeof c.documentId !== 'string' || typeof c.keyField !== 'string' || !c.id || !c.documentId || !c.keyField) {
       throw new HttpError(400, 'id, documentId and keyField must be strings');
     }
-    if (c.intervalSec !== undefined && (typeof c.intervalSec !== 'number' || !Number.isFinite(c.intervalSec) || c.intervalSec <= 0)) {
-      throw new HttpError(400, 'intervalSec must be a positive number');
+    if (c.intervalSec !== undefined && (typeof c.intervalSec !== 'number' || !Number.isFinite(c.intervalSec) || c.intervalSec <= 0 || c.intervalSec > 86_400)) {
+      throw new HttpError(400, 'intervalSec must be a number from 0 to 86400 (one day)');
     }
     if (!store.get(c.documentId)) throw new HttpError(404, `Document not found: ${c.documentId}`);
     const state = await monitors.start({ intervalSec: 30, ...c } as MonitorConfig);
@@ -589,9 +593,14 @@ export function buildServer(options: ServerOptions = {}) {
     if (!isRecord(values) || !Object.values(values).every((v) => typeof v === 'string' || typeof v === 'number')) {
       throw new HttpError(400, 'values must map AIs to strings');
     }
-    return { data: encodeGS1(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)]))) };
+    try { return { data: encodeGS1(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)]))) }; }
+    catch (e) { throw new HttpError(400, (e as Error).message); }
   });
-  app.post('/api/gs1/parse', async (req) => ({ values: parseGS1((req.body as { data?: string }).data ?? '') }));
+  app.post('/api/gs1/parse', async (req) => {
+    const data = (req.body as { data?: unknown }).data ?? '';
+    if (typeof data !== 'string') throw new HttpError(400, 'data must be a string');
+    return { values: parseGS1(data) };
+  });
   app.post('/api/i18n/export', async (req) => {
     const body = req.body as { phrases?: Record<string, Record<string, string>>; sourceLang?: string };
     return { tmx: toTMX(body.phrases ?? {}, { sourceLang: body.sourceLang }) };

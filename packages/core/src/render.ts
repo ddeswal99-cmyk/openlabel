@@ -147,6 +147,38 @@ function encodeBarcode(opts: Record<string, unknown>): CachedBarcode {
 
 export function clearBarcodeCache(): void { BARCODE_CACHE.clear(); }
 
+function barcodeOptions(o: BarcodeObject, data: string): Record<string, unknown> {
+  const sym = resolveSymbology(o.symbology);
+  const opts: Record<string, unknown> = {
+    bcid: sym.bwip,
+    text: data,
+    scale: sym.family === '2d' ? 4 : 2,
+    includetext: !!o.humanReadable,
+    textsize: o.fontSize ?? 8,
+    textfont: o.fontFamily ?? 'Helvetica',
+  };
+  if (sym.family === 'linear') opts.height = 10;
+  if (o.errorCorrection && sym.family === '2d') opts.eclevel = o.errorCorrection;
+  return opts;
+}
+
+/**
+ * Visible barcodes whose data cannot be encoded (empty data is not an error: it prints nothing).
+ * Print paths use this to fail the job instead of shipping a label with a red error box.
+ */
+export function barcodeErrors(doc: LabelDocument, options: RenderOptions = {}): string[] {
+  const ctx = contextFor(doc, options);
+  const errors: string[] = [];
+  for (const o of effectiveObjects(doc, ctx, options.side)) {
+    if (o.type !== 'barcode' || !isObjectVisible(o, ctx)) continue;
+    const data = interpolate(o.data, ctx);
+    if (!data.trim()) continue;
+    try { encodeBarcode(barcodeOptions(o, data)); }
+    catch (e) { errors.push(`Barcode '${o.name ?? o.id}' cannot encode "${data}": ${e instanceof Error ? e.message : e}`); }
+  }
+  return errors;
+}
+
 function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInvert: boolean, placeholders = false): string {
   const data = interpolate(o.data, ctx);
   const sym = resolveSymbology(o.symbology);
@@ -160,16 +192,7 @@ function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInve
   const color = applyInvert(o.color, pageInvert !== !!o.invert);
   let code: CachedBarcode;
   try {
-    const opts: Record<string, unknown> = {
-      bcid: sym.bwip,
-      text: data,
-      scale: sym.family === '2d' ? 4 : 2,
-      includetext: !!o.humanReadable,
-      textsize: o.fontSize ?? 8,
-      textfont: o.fontFamily ?? 'Helvetica',
-    };
-    if (sym.family === 'linear') opts.height = 10;
-    if (o.errorCorrection && sym.family === '2d') opts.eclevel = o.errorCorrection;
+    const opts = barcodeOptions(o, data);
     code = encodeBarcode(opts);
   } catch (e) {
     const msg = esc(String(e instanceof Error ? e.message : e));

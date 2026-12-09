@@ -20,12 +20,23 @@ export function parseColor(value: string | undefined, fallback: RGB = { r: 0, g:
     const h = hex[1]!;
     if (h.length === 3) return { r: parseInt(h[0]! + h[0]!, 16), g: parseInt(h[1]! + h[1]!, 16), b: parseInt(h[2]! + h[2]!, 16) };
     if (h.length === 6) return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16) };
+    if (h.length === 4) return { r: parseInt(h[0]! + h[0]!, 16), g: parseInt(h[1]! + h[1]!, 16), b: parseInt(h[2]! + h[2]!, 16), a: parseInt(h[3]! + h[3]!, 16) / 255 };
     if (h.length === 8) return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16), a: parseInt(h.slice(6, 8), 16) / 255 };
   }
   const rgb = /^rgba?\(([^)]+)\)$/.exec(v);
   if (rgb) {
-    const [r, g, b, a] = rgb[1]!.split(',').map((s) => Number(s.trim()));
-    return { r: r ?? 0, g: g ?? 0, b: b ?? 0, a };
+    // Comma or space separated (CSS Color 4), optional "/ alpha", channels as numbers or percentages.
+    const parts = rgb[1]!.split(/[\s,/]+/).filter(Boolean);
+    const chan = (s: string | undefined, full: number): number | undefined => {
+      if (s === undefined) return undefined;
+      const n = parseFloat(s);
+      if (!Number.isFinite(n)) return undefined;
+      return s.endsWith('%') ? (n / 100) * full : n;
+    };
+    const [r, g, b] = [chan(parts[0], 255), chan(parts[1], 255), chan(parts[2], 255)];
+    if (r === undefined || g === undefined || b === undefined) return fallback;
+    const a = chan(parts[3], 1);
+    return { r, g, b, a };
   }
   const cmyk = /^cmyk\(([^)]+)\)$/.exec(v);
   if (cmyk) {
