@@ -14,7 +14,6 @@ const PATHS: Record<string, string> = {
   line: 'M5 19L19 5',
   image: 'M4 5h16v14H4zM4 15l4-4 5 5 3-3 4 4M15 9h.01',
   table: 'M4 5h16v14H4zM4 10h16M4 15h16M10 5v14',
-  rfid: 'M6 12a6 6 0 0112 0M9 12a3 3 0 016 0M12 12h.01M4 18h16',
   undo: 'M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-3',
   redo: 'M15 14l5-5-5-5M20 9H9a5 5 0 000 10h3',
   plus: 'M12 5v14M5 12h14',

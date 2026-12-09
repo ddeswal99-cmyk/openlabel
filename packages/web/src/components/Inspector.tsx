@@ -186,13 +186,6 @@ function ObjectPanel({ o }: { o: LabelObject }) {
         {o.type === 'image' && <ImageProps o={o} />}
         {o.type === 'table' && <TableProps o={o} />}
         {o.type === 'symbol' && <SymbolProps o={o} />}
-        {o.type === 'rfid' && (
-          <>
-            <h3>RFID</h3>
-            <TextField label="EPC / data (hex, may use {fields})" value={o.data} onChange={(v) => up({ data: v } as never)} mono wide />
-            <Select label="Memory bank" value={o.bank ?? 'epc'} options={[['epc', 'EPC'], ['tid', 'TID'], ['user', 'User']]} onChange={(v) => up({ bank: v } as never)} />
-          </>
-        )}
       </section>
       <section>
         <h3>Behaviour</h3>

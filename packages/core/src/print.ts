@@ -8,7 +8,7 @@ import { renderBatch, renderEachPNG } from './output.js';
 import { barcodeErrors } from './render.js';
 import { printWindows } from './windows.js';
 import { normalizeCopies } from './units.js';
-import { printerLanguageGaps } from './printer-languages.js';
+import { printerLanguageGaps, unknownObjectTypes } from './printer-languages.js';
 import { printerBytes } from './encoders.js';
 
 export type PrintFormat = 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
@@ -142,16 +142,21 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   const copies = normalizeCopies(options.copies);
   const now = options.now ?? new Date();
   const renderOpts = { ...options, copies, now };
+  // Unknown object types draw nothing in every format: refuse rather than print an incomplete label.
+  for (const [i, record] of records.entries()) {
+    const unknown = unknownObjectTypes(doc, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
+    if (unknown.length) throw new Error(`Cannot print: ${unknown.join('; ')}`);
+  }
   for (const [i, record] of records.entries()) {
     const bad = barcodeErrors(doc, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
     if (bad.length) throw new Error(`Cannot print record ${i + 1}: ${bad.join('; ')}`);
   }
   if (format === 'zpl' || format === 'epl' || format === 'tspl') {
     // Tables print natively and bitmap objects are rasterised by renderBatch; what remains
-    // (EPL RFID, TSPL TID writes, non-90° rotation) is refused rather than silently dropped.
+    // (non-90° rotation) is refused rather than silently dropped.
     for (const [i, record] of records.entries()) {
       const gaps = printerLanguageGaps(doc, format, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
-      if (gaps.length) throw new Error(`Cannot print as ${format.toUpperCase()}: ${gaps.join('; ')}. Use ZPL, TSPL, PDF or PNG instead.`);
+      if (gaps.length) throw new Error(`Cannot print as ${format.toUpperCase()}: ${gaps.join('; ')}. Use PDF or PNG instead.`);
     }
   }
   const parts = format === 'png'

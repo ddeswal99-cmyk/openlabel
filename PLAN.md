@@ -69,7 +69,6 @@
 - [x] GS1 module (AI encode/parse, GTIN/SSCC check digits)
 - [x] Multi-lingual phrase library + TMX import/export
 - [x] Data sources: XML, XLSX (exceljs), SQLite (node:sqlite), REST
-- [x] RFID object type + ZPL `^RF` output
 - [x] Printer failover + reprint history
 - [x] Server: document store, revisions, audit log, role auth, encryption, file-drop, TCP socket
 - [x] Web: template library, tiling/gaps, two-sided, invert, data & form panel, print
@@ -79,7 +78,7 @@
 - [x] Safe condition language → `filter`, template `when`, `visible` now actually work
 - [x] QR / Micro QR / Codabar never rendered (wrong encoder ids) → 55 verified symbologies
 - [x] PNG/PDF were rasterised at 3× the requested dpi (9× pixels) → fixed
-- [x] ZPL/EPL/TSPL rewritten against the command references (QR, DataMatrix, GS1 FNC1, RFID, copies, escaping)
+- [x] ZPL/EPL/TSPL rewritten against the command references (QR, DataMatrix, GS1 FNC1, copies, escaping)
 - [x] Printing: single send with embedded copies, CUPS args/raw/cleanup, batch printing, real reprint
 - [x] Server: loopback-only by default, token roles, path sandbox, REST allow-list, disk-backed library, File Drop/socket really print
 - [x] Designer rewritten in Preact: rulers, grid/snap, resize handles, marquee, align, z-order, print dialog, library, dark mode, autosave

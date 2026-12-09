@@ -59,10 +59,9 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
     }
     if (o.type === 'text' && typeof o.text !== 'string') push(`Object ${id}: text must be a string`);
     if (o.type === 'text' && o.fontFamily !== undefined && typeof o.fontFamily !== 'string') push(`Object ${id}: fontFamily must be a string`);
-    if ((o.type === 'barcode' || o.type === 'rfid') && typeof o.data !== 'string') push(`Object ${id}: data must be a string`);
+    if (o.type === 'barcode' && typeof o.data !== 'string') push(`Object ${id}: data must be a string`);
     if (o.type === 'barcode' && typeof o.symbology !== 'string') push(`Object ${id}: symbology must be a string`);
     if (o.type === 'image' && typeof o.src !== 'string') push(`Object ${id}: image src must be a string`);
-    if (o.type === 'rfid' && o.bank !== undefined && typeof o.bank !== 'string') push(`Object ${id}: bank must be a string`);
     if (o.type === 'shape' && o.shape === 'polygon' && o.points !== undefined) {
       // Destructuring a non-pair while drawing crashes the renderer, so a polygon must be pairs.
       if (!Array.isArray(o.points) || !o.points.every((p) => Array.isArray(p) && p.length >= 2 && finite(p[0]) && finite(p[1]))) {
@@ -108,6 +107,7 @@ export function validateDocument(doc: LabelDocument): string[] {
   const page = doc.page as unknown;
   if (!isObj(page) || !finite(page.width) || !finite(page.height) || !(page.width > 0) || !(page.height > 0)) errors.push('Invalid page size');
   else {
+    if (page.unit !== undefined && !['mm', 'in', 'pt', 'px'].includes(page.unit as string)) errors.push('page.unit must be mm, in, pt or px');
     if (!gridCount(page.columns) || !gridCount(page.rows)) errors.push(`page.columns and page.rows must be whole numbers from 1 to ${MAX_GRID}`);
     for (const [key, fields] of [['margin', ['top', 'right', 'bottom', 'left']], ['gap', ['horizontal', 'vertical']]] as const) {
       const v = page[key];

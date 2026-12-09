@@ -1,6 +1,6 @@
 import type { LabelObject } from '@openlabel/core';
 
-export type ToolId = 'select' | 'text' | 'barcode' | 'qr' | 'rect' | 'ellipse' | 'line' | 'symbol' | 'image' | 'table' | 'rfid';
+export type ToolId = 'select' | 'text' | 'barcode' | 'qr' | 'rect' | 'ellipse' | 'line' | 'symbol' | 'image' | 'table';
 
 export interface ToolDef {
   id: ToolId;
@@ -23,5 +23,4 @@ export const tools: ToolDef[] = [
   { id: 'symbol', label: 'Symbol', key: 'y', icon: 'warningSym', create: (id) => ({ ...base(id, 15, 15), type: 'symbol', name: 'Symbol', symbol: 'warning', strokeWidth: 0.5 }) },
   { id: 'image', label: 'Image', key: 'i', icon: 'image', create: (id) => ({ ...base(id, 25, 20), type: 'image', name: 'Image', src: '', fit: 'contain' }) },
   { id: 'table', label: 'Table', key: 'g', icon: 'table', create: (id) => ({ ...base(id, 60, 24), type: 'table', name: 'Table', columns: 3, rows: 3, header: true, headerFill: '#1f2937', cells: [['Item', 'Qty', 'Lot'], ['{item}', '{qty}', '{lot}'], ['', '', '']] }) },
-  { id: 'rfid', label: 'RFID', key: 'f', icon: 'rfid', create: (id) => ({ ...base(id, 40, 6), type: 'rfid', name: 'RFID', data: '{epc}', bank: 'epc' }) },
 ];

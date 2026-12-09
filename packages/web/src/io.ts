@@ -1,4 +1,4 @@
-import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, renderSVG, printerLanguageGaps, sheetSizeMM, toBitmap1, toEPL, toTSPL, toZPL, type Bitmap1, type LabelDocument, type RenderFormat } from '@openlabel/core';
+import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, renderSVG, printerLanguageGaps, sheetSizeMM, rotateBitmap1, toBitmap1, toEPL, toTSPL, toZPL, type Bitmap1, type LabelDocument, type RenderFormat } from '@openlabel/core';
 
 export function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -57,12 +57,12 @@ async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | '
     const solo: LabelDocument = {
       ...doc,
       page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
-      objects: [{ ...o, x: 0, y: 0, rotation: 0, rules: undefined } as typeof o],
+      objects: [{ ...o, x: 0, y: 0, rotation: 0, invert: false, rules: undefined } as typeof o],
       templates: undefined,
     };
     const canvas = await toCanvas(renderSVG(solo, { record, records, dpi: 96 }), dpi);
     const img = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
-    bitmaps[o.id] = toBitmap1({ width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) });
+    bitmaps[o.id] = rotateBitmap1(toBitmap1({ width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) }), o.rotation ?? 0);
   }
   return bitmaps;
 }
@@ -72,10 +72,10 @@ export async function exportDocument(doc: LabelDocument, format: RenderFormat, r
   if (format === 'svg') return download(new Blob([renderSVG(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
   if (format === 'zpl' || format === 'epl' || format === 'tspl') {
     const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : toTSPL;
-    // Tables/RFID are emitted natively where the language supports them; bitmap objects are
-    // rasterised here on canvas. Anything still unsupported (EPL RFID…) is refused, not dropped.
+    // Tables are emitted natively; bitmap objects are rasterised here on canvas.
+    // Anything still unsupported is refused, not dropped.
     const gaps = printerLanguageGaps(doc, format, { record, records, dpi: 203 });
-    if (gaps.length) throw new Error(`${gaps.join('; ')}. Use ZPL, TSPL, PDF or PNG.`);
+    if (gaps.length) throw new Error(`${gaps.join('; ')}. Use PDF or PNG.`);
     const bitmaps = await buildBrowserBitmaps(doc, format, record, records, 203);
     const text = fn(doc, { record, records, dpi: 203, bitmaps });
     // EPL/TSPL text is a byte-string and may carry raw bitmap bytes: send the exact bytes.

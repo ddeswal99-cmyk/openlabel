@@ -1,7 +1,7 @@
 # OpenLabel
 
 An open-source, cross-platform alternative to BarTender for designing and printing
-barcode labels, tags and RFID labels. One small binary runs on **Linux, Windows and macOS**
+barcode labels and tags. One small binary runs on **Linux, Windows and macOS**
 as a CLI, a headless REST server, and a browser-based designer.
 
 MIT licensed · no per-printer fees · open JSON label format (`openlabel/1`) · imports BarTender `.btw`.
@@ -48,7 +48,7 @@ openlabel printer-status 192.168.1.50                  # reachability + Zebra st
 
 ## What it does
 
-- **Design** - text, 55 barcode symbologies, 16 shapes, 26 symbols, images, tables and RFID;
+- **Design** - text, 55 barcode symbologies, 16 shapes, 26 symbols, images and tables;
   layers, rotation, align, white-on-black, two-sided and multi-up sheets.
 - **Designer** - SVG web UI with rulers, snapping, multi-select, undo/autosave, light/dark
   themes and 10 languages.

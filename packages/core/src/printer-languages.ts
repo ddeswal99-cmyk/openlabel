@@ -41,17 +41,24 @@ export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl'): 
  * Visible objects a printer language cannot reproduce faithfully (they would be dropped or drawn
  * differently). `bitmapsSupported` means the caller rasterises the objects `needsBitmapFor`
  * flags for this format (the Node layer in `render`/`renderBatch`, the browser exporter) — the
- * default, since both pipelines now do. RFID encoding itself cannot be rasterised: EPL2 has no
- * RFID command at all, and TSPL cannot write the factory TID bank.
+ * default, since both pipelines now do.
  */
+export const OBJECT_TYPES = ['text', 'barcode', 'shape', 'image', 'table', 'symbol'];
+
+/** Visible objects whose type this app does not draw at all (e.g. legacy or mistyped documents). */
+export function unknownObjectTypes(doc: LabelDocument, options: RenderOptions = {}): string[] {
+  return prepare(doc, options).objects
+    .filter((o) => !OBJECT_TYPES.includes(o.type))
+    .map((o) => `${o.name ?? o.id} (unknown object type '${o.type}')`);
+}
+
 export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl', options: RenderOptions & { bitmaps?: unknown } = {}, bitmapsSupported = true): string[] {
   const { objects } = prepare(doc, options);
   const gaps: string[] = [];
   for (const o of objects) {
     const name = `'${o.name ?? o.id}'`;
+    if (!OBJECT_TYPES.includes(o.type)) gaps.push(`${name} has unknown object type '${o.type}' and is not drawn`);
     if (needsBitmapFor(o, format) && !bitmapsSupported) gaps.push(`${name} (${o.type}${o.type === 'shape' ? ` ${o.shape}` : ''}) needs a bitmap, which ${format.toUpperCase()} output does not include`);
-    else if (format === 'epl' && o.type === 'rfid') gaps.push(`${name} (rfid) cannot be encoded in EPL: EPL2 has no RFID encoding command. Use ZPL or TSPL (on an RFID printer)`);
-    else if (format === 'tspl' && o.type === 'rfid' && o.bank === 'tid') gaps.push(`${name} (rfid) targets the TID bank, which is factory-programmed and cannot be written in TSPL`);
     if (typeof o.rotation === 'number' && o.rotation % 90 !== 0) gaps.push(`${name} has rotation ${o.rotation}°; ${format.toUpperCase()} supports only multiples of 90°`);
   }
   return gaps;
@@ -62,6 +69,12 @@ const geo = (o: LabelObject, dpi: number) => ({
   x: dots(toMm(o.x, o.unit), dpi), y: dots(toMm(o.y, o.unit), dpi),
   w: dots(toMm(o.width, o.unit), dpi), h: dots(toMm(o.height, o.unit), dpi),
 });
+
+/** Top-left for a rasterised object: cardinal rotations keep the box centre, swapping w/h at 90°/270°. */
+function bitmapAt(o: LabelObject, x: number, y: number, w: number, h: number): [number, number] {
+  const r = ((o.rotation ?? 0) % 360 + 360) % 360;
+  return r === 90 || r === 270 ? [x + Math.round((w - h) / 2), y + Math.round((h - w) / 2)] : [x, y];
+}
 
 /** Control characters have no portable representation on a label printer and can be read as commands. */
 const stripControl = (s: string) => s.replace(/\t/g, ' ').replace(/[\x00-\x1f\x7f]/g, '');
@@ -166,7 +179,7 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
       const x = g.x + dx, y = g.y + dy, w = g.w, h = g.h;
       const reverse = o.invert ? '^FR' : '';
       const bm = options.bitmaps?.[o.id];
-      if (bm) { out.push(`^FO${x},${y}${reverse}${bitmapToZplGF(bm)}^FS`); continue; }
+      if (bm) { const [bx, by] = bitmapAt(o, x, y, w, h); out.push(`^FO${bx},${by}${reverse}${bitmapToZplGF(bm)}^FS`); continue; }
       switch (o.type) {
         case 'text': {
           const text = interpolate(o.text, ctx);
@@ -206,16 +219,10 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
             const rowCtx = inRepeat ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat![r - tpl]! }, index: r - tpl } : ctx;
             for (let c = 0; c < o.columns; c++) {
               out.push(`^FO${x + c * cw},${y + r * ch}^GB${cw + t},${ch + t},${t}^FS`);
-              const v = interpolate(o.cells[inRepeat ? tpl : r]?.[c] ?? '', rowCtx);
+              const v = interpolate(o.cells?.[inRepeat ? tpl : r]?.[c] ?? '', rowCtx);
               if (v) out.push(`^FO${x + c * cw + 4},${y + r * ch + Math.max(0, Math.round((ch - fh) / 2))}^A0N,${fh},${fh}^FH^FD${zplText(v)}^FS`);
             }
           }
-          break;
-        }
-        case 'rfid': {
-          const hex = interpolate(o.data, ctx).replace(/[^0-9A-Fa-f]/g, '');
-          const bank = o.bank === 'user' ? 3 : o.bank === 'tid' ? 2 : 1;
-          out.push(`^RS8^RFW,H,${bank === 1 ? 2 : 0},${Math.ceil(hex.length / 2)},${bank}^FD${hex}^FS`);
           break;
         }
         default: break;
@@ -248,8 +255,7 @@ const eplFont = (fontSizePt: number, dpi: number): number => {
 
 /**
  * EPL2 (Eltron Programming Language). White-on-black is applied to text (EPL has no area reverse).
- * Bitmap objects go out as `GW` raw graphics; tables as `X` boxes + `A` text. RFID objects are
- * not emitted: EPL2 has no encoding command (`printerLanguageGaps` reports them).
+ * Bitmap objects go out as `GW` raw graphics; tables as `X` boxes + `A` text.
  */
 export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
   const dpi = normalizeDpi(options.dpi, 203);
@@ -263,7 +269,7 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
       const x = g.x + dx, y = g.y + dy, w = g.w, h = g.h;
       const r = eplRot(o.rotation);
       const bm = options.bitmaps?.[o.id];
-      if (bm) { out.push(bitmapToEplGW(bm, x, y)); continue; }
+      if (bm) { const [bx, by] = bitmapAt(o, x, y, w, h); out.push(bitmapToEplGW(bm, bx, by, pageInvert !== !!o.invert)); continue; }
       if (o.type === 'text') {
         // White-on-black = reverse flag.
         const want = dots(((o.fontSize ?? 10) * 25.4) / 72, dpi);
@@ -304,12 +310,11 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
           for (let c = 0; c < o.columns; c++) {
             const cx = x + c * cw, cy = y + row * ch;
             out.push(`X${cx},${cy},${t},${cx + cw + t},${cy + ch + t}`);
-            const v = interpolate(o.cells[inRepeat ? tpl : row]?.[c] ?? '', rowCtx);
+            const v = interpolate(o.cells?.[inRepeat ? tpl : row]?.[c] ?? '', rowCtx);
             if (v) out.push(`A${cx + 4},${cy + Math.max(0, Math.round((ch - want) / 2))},0,${font},1,1,${reverse},${eplQuote(v)}`);
           }
         }
       }
-      // rfid: no EPL2 encoding command exists — reported by printerLanguageGaps, never silently dropped at print time.
     }
   }
   out.push(`P${normalizeCopies(options.copies)},1`);
@@ -340,7 +345,7 @@ export function toTSPL(doc: LabelDocument, options: RenderOptions = {}): string 
       const rawRot = ((o.rotation ?? 0) % 360 + 360) % 360;
       const rot = rawRot % 90 === 0 ? rawRot : 0; // same as ZPL/EPL: arbitrary angles are not printable
       const bm = options.bitmaps?.[o.id];
-      if (bm) { out.push(bitmapToTsplBitmap(bm, x, y)); continue; }
+      if (bm) { const [bx, by] = bitmapAt(o, x, y, w, h); out.push(bitmapToTsplBitmap(bm, bx, by, !!o.invert)); continue; }
       if (o.type === 'text') {
         const want = dots(((o.fontSize ?? 10) * 25.4) / 72, dpi);
         const m = Math.max(1, Math.min(10, Math.round(want / 24)));
@@ -380,17 +385,9 @@ export function toTSPL(doc: LabelDocument, options: RenderOptions = {}): string 
           for (let c = 0; c < o.columns; c++) {
             const cx = x + c * cw, cy = y + row * ch;
             out.push(`BOX ${cx},${cy},${cx + cw + t},${cy + ch + t},${t}`);
-            const v = interpolate(o.cells[inRepeat ? tpl : row]?.[c] ?? '', rowCtx);
+            const v = interpolate(o.cells?.[inRepeat ? tpl : row]?.[c] ?? '', rowCtx);
             if (v) out.push(`TEXT ${cx + 4},${cy + Math.max(0, Math.round((ch - want) / 2))},"3",0,${m},${m},${tsplQuote(v)}`);
           }
-        }
-      } else if (o.type === 'rfid') {
-        // TSPL2 RFID WRITE: password 0 (no lock), hex format, word offset 0, size = hex-char count.
-        // TID is factory-programmed (printerLanguageGaps reports it); EPC/USR are written here.
-        if (o.bank !== 'tid') {
-          let hex = interpolate(o.data, ctx).replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
-          if (hex.length % 2) hex = `0${hex}`;
-          if (hex) out.push(`RFID WRITE,0,H,0,${hex.length},${o.bank === 'user' ? 'USR' : 'EPC'},${tsplQuote(hex)}`);
         }
       }
     }

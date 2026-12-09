@@ -104,18 +104,16 @@ describe('printer languages', () => {
     d.objects = [
       { id: 'q', type: 'barcode', symbology: 'qr', data: 'hi', x: 0, y: 0, width: 20, height: 20, unit: 'mm' },
       { id: 'g', type: 'barcode', symbology: 'gs1-128', data: '(01)09501101530003(10)L1', x: 0, y: 25, width: 60, height: 15, unit: 'mm' },
-      { id: 'r', type: 'rfid', data: 'E2801170', x: 0, y: 0, width: 1, height: 1, unit: 'mm' },
       { id: 'v', type: 'shape', shape: 'line', x: 80, y: 0, width: 0.3, height: 40, unit: 'mm', strokeWidth: 0.3 },
       { id: 't', type: 'text', text: 'a^b~c', x: 0, y: 45, width: 50, height: 5, unit: 'mm' },
     ];
     return d;
   };
-  it('ZPL: valid QR, GS1 mode D, RFID write, vertical line, escaping, copies', () => {
+  it('ZPL: valid QR, GS1 mode D, vertical line, escaping, copies', () => {
     const z = toZPL(doc(), { copies: 4 });
     expect(z).toMatch(/\^BQN,2,\d{1,2},M\^FH\^FDMA,hi/);
     expect(z).toContain('^BCN,');
     expect(z).toMatch(/,D\^FH\^FD0109501101530003>810L1/);
-    expect(z).toContain('^RFW,H,2,4,1^FDE2801170');
     expect(z).toMatch(/\^GB\d,\d{3},\d\^FS/); // tall thin box = vertical line
     expect(z).toContain('a_5eb_7ec');
     expect(z).toContain('^PQ4');

@@ -249,7 +249,7 @@ export function contextFor(doc: LabelDocument, options: RenderOptions = {}): Int
 /** Whether an object should be drawn for the current record. */
 export function isObjectVisible(o: LabelObject, ctx: InterpolateContext): boolean {
   if (o.hideIfEmpty) {
-    const source = o.type === 'text' ? o.text : o.type === 'barcode' || o.type === 'rfid' ? o.data : o.type === 'image' ? o.src : 'x';
+    const source = o.type === 'text' ? o.text : o.type === 'barcode' ? o.data : o.type === 'image' ? o.src : 'x';
     if (!interpolate(source ?? '', ctx).trim()) return false;
   }
   if (o.visible === undefined) return true;

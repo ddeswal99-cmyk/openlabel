@@ -118,20 +118,44 @@ export function bitmapToZplGF(bm: Bitmap1): string {
  * MSB-first, top row first) — the opposite polarity to Bitmap1's 1 = black. Convert with
  * `printerBytes` before sending, or `Buffer.from(s, 'latin1')` in Node.
  */
-function invertedBytes(bm: Bitmap1): string {
+function invertedBytes(bm: Bitmap1, invert = false): string {
+  const mask = invert ? 0x00 : 0xff; // Bitmap1 is 1 = black; EPL/TSPL want 1 = white unless inverted
   let out = '';
-  for (let i = 0; i < bm.bytes.length; i++) out += String.fromCharCode((bm.bytes[i] ?? 0) ^ 0xff);
+  for (let i = 0; i < bm.bytes.length; i++) out += String.fromCharCode((bm.bytes[i] ?? 0) ^ mask);
   return out;
 }
 
 /** EPL2: `GWx,y,widthBytes,height,<raw bytes>` (Zebra EPL2 Programming Guide, GW command). */
-export function bitmapToEplGW(bm: Bitmap1, x: number, y: number): string {
-  return `GW${x},${y},${Math.ceil(bm.width / 8)},${bm.height},${invertedBytes(bm)}`;
+export function bitmapToEplGW(bm: Bitmap1, x: number, y: number, invert = false): string {
+  return `GW${x},${y},${Math.ceil(bm.width / 8)},${bm.height},${invertedBytes(bm, invert)}`;
 }
 
 /** TSPL: `BITMAP x,y,widthBytes,height,0,<raw bytes>` (mode 0 = overwrite; TSC TSPL manual). */
-export function bitmapToTsplBitmap(bm: Bitmap1, x: number, y: number): string {
-  return `BITMAP ${x},${y},${Math.ceil(bm.width / 8)},${bm.height},0,${invertedBytes(bm)}`;
+export function bitmapToTsplBitmap(bm: Bitmap1, x: number, y: number, invert = false): string {
+  return `BITMAP ${x},${y},${Math.ceil(bm.width / 8)},${bm.height},0,${invertedBytes(bm, invert)}`;
+}
+
+/**
+ * Rotate a 1-bit bitmap by a multiple of 90° clockwise (SVG/screen direction, y down).
+ * Non-cardinal angles return the bitmap unchanged — printer paths refuse those rotations.
+ */
+export function rotateBitmap1(bm: Bitmap1, deg: number): Bitmap1 {
+  const r = ((Math.round(deg) % 360) + 360) % 360;
+  if (r === 0 || r % 90 !== 0) return bm;
+  const srcRow = Math.ceil(bm.width / 8);
+  const at = (x: number, y: number) => (bm.bytes[y * srcRow + (x >> 3)]! >> (7 - (x & 7))) & 1;
+  const width = r === 180 ? bm.width : bm.height;
+  const height = r === 180 ? bm.height : bm.width;
+  const rowBytes = Math.ceil(width / 8);
+  const bytes = new Uint8Array(rowBytes * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      // Inverse of the clockwise mapping for this target pixel.
+      const [ox, oy] = r === 90 ? [y, bm.height - 1 - x] : r === 270 ? [bm.width - 1 - y, x] : [bm.width - 1 - x, bm.height - 1 - y];
+      if (at(ox, oy)) bytes[y * rowBytes + (x >> 3)]! |= 0x80 >> (x & 7);
+    }
+  }
+  return { width, height, bytes };
 }
 
 /** Bytes of a latin1 byte-string built by the EPL/TSPL generators (text is UTF-8 byte-encoded there). */

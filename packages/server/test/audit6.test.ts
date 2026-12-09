@@ -1,4 +1,4 @@
-/** EPL/TSPL feature coverage over HTTP: bitmaps, tables, RFID refusal (audit #2). */
+/** EPL/TSPL feature coverage over HTTP: bitmaps and tables (audit #2). */
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,16 +37,16 @@ describe('POST /api/render', () => {
     expect(tsplBody).toMatch(/^BOX \d+,\d+,\d+,\d+,\d+$/m);
     expect(tsplBody).toMatch(/BITMAP \d+,\d+,12,96,0,/);
   });
-  it('TSPL render encodes RFID; EPL print of an RFID label fails cleanly', async () => {
+
+  it('validate rejects an unknown page unit; print refuses an unknown object type', async () => {
     const app = server();
-    const rfidDoc = docWith([{ id: 'rf', type: 'rfid', name: 'RF', x: 2, y: 2, width: 20, height: 8, unit: 'mm', data: 'E28011700000000000000001', bank: 'epc' }]);
-    const tspl = await app.inject({ method: 'POST', url: '/api/render', payload: { document: rfidDoc, format: 'tspl' }, headers: H });
-    expect(tspl.statusCode).toBe(200);
-    expect(tspl.payload).toContain('RFID WRITE,0,H,0,24,EPC,"E28011700000000000000001"');
-    const printed = await app.inject({ method: 'POST', url: '/api/print', payload: { document: rfidDoc, format: 'epl', transport: 'file' }, headers: H });
-    expect(printed.statusCode).toBe(502);
-    expect(printed.payload).toContain('no RFID encoding command');
-    const ok = await app.inject({ method: 'POST', url: '/api/print', payload: { document: tableAndSymbol, format: 'epl', transport: 'file' }, headers: H });
-    expect(ok.statusCode).toBe(200);
+    const badPage = docWith([]); badPage.page = { ...badPage.page, unit: 'cm' as never };
+    const v = await app.inject({ method: 'POST', url: '/api/validate', payload: { document: badPage }, headers: H });
+    expect(v.json().valid).toBe(false);
+    expect(v.payload).toContain('page.unit');
+    const legacy = docWith([{ id: 'r', type: 'rfid', name: 'Old', x: 1, y: 1, width: 10, height: 5, unit: 'mm', data: 'E280' }]);
+    const p = await app.inject({ method: 'POST', url: '/api/print', payload: { document: legacy, format: 'zpl', transport: 'file' }, headers: H });
+    expect(p.statusCode).toBe(502);
+    expect(p.payload).toContain("unknown object type 'rfid'");
   });
 });

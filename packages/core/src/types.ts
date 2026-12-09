@@ -162,23 +162,12 @@ export interface TableObject extends BaseObject {
   padding?: number;
 }
 
-export interface RfidObject extends BaseObject {
-  type: 'rfid';
-  /** Hex EPC/bank data; may contain {field} bindings. */
-  data: string;
-  bank?: 'epc' | 'tid' | 'user';
-  tagType?: string;
-  /** Number of data bits per word for ZPL ^RF. */
-  bits?: 16 | 32 | 64;
-}
-
 export type LabelObject =
   | TextObject
   | BarcodeObject
   | ShapeObject
   | ImageObject
   | TableObject
-  | RfidObject
   | SymbolObject;
 
 export interface DataSource {

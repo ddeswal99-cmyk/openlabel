@@ -70,11 +70,6 @@ describe('documents that used to crash the renderer', () => {
     expect(() => assertDocument(withObj({ ...bad, points: [[0, 0], [1, 1]] }))).not.toThrow();
   });
 
-  it('an RFID bank must be a string', () => {
-    expect(() => assertDocument(withObj({ id: 'r', type: 'rfid', x: 1, y: 1, width: 10, height: 5, unit: 'mm', data: '123', bank: {} }))).toThrow(DocumentError);
-    expect(() => renderSVG(withObj({ id: 'r', type: 'rfid', x: 1, y: 1, width: 10, height: 5, unit: 'mm', data: '123', bank: {} }))).not.toThrow();
-  });
-
   it('a text object must carry text', () => {
     expect(() => assertDocument(withObj({ id: 't', type: 'text', x: 1, y: 1, width: 10, height: 5, unit: 'mm' }))).toThrow(DocumentError);
     expect(() => renderSVG(withObj({ id: 't', type: 'text', x: 1, y: 1, width: 10, height: 5, unit: 'mm', hideIfEmpty: true }))).not.toThrow();

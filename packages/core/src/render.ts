@@ -1,7 +1,7 @@
 import bwipjs from 'bwip-js';
 import type {
   BarcodeObject, ImageObject, LabelDocument, LabelObject,
-  RenderOptions, RfidObject, ShapeObject, SymbolObject, TableObject, TextObject,
+  RenderOptions, ShapeObject, SymbolObject, TableObject, TextObject,
 } from './types.js';
 import { SHAPE_PRESETS, getSymbol } from './shapes.js';
 import { interpolate, type InterpolateContext } from './interpolate.js';
@@ -332,12 +332,6 @@ function tableNode(o: TableObject, b: Box, s: Scale, ctx: InterpolateContext, pa
   return out.join('');
 }
 
-function rfidNode(o: RfidObject, b: Box, ctx: InterpolateContext, pageInvert: boolean): string {
-  const data = interpolate(o.data, ctx);
-  const ink = applyInvert('#000000', pageInvert !== !!o.invert);
-  return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="none" stroke="${ink}" stroke-width="0.5" stroke-dasharray="2 2"/><text x="${num(b.x + 2)}" y="${num(b.y + b.h / 2 + 3)}" font-size="${num(Math.min(12, b.h * 0.5))}" font-family="monospace" fill="${ink}">RFID ${esc(String(o.bank ?? 'epc').toUpperCase())}: ${esc(data)}</text>`;
-}
-
 function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInvert: boolean, defs: string[], placeholders = false): string {
   const b = box(o, s.dpi);
   let body: string;
@@ -347,7 +341,6 @@ function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInver
     case 'shape': body = shapeNode(o, b, s, pageInvert); break;
     case 'image': body = imageNode(o, b, ctx, defs); break;
     case 'table': body = tableNode(o, b, s, ctx, pageInvert); break;
-    case 'rfid': body = rfidNode(o, b, ctx, pageInvert); break;
     case 'symbol': body = symbolNode(o, b, s, pageInvert); break;
     default: body = '';
   }

@@ -3,7 +3,7 @@ import type { LabelDocument, RenderFormat, RenderOptions } from './types.js';
 import { renderSVG, sheetSizeMM } from './render.js';
 import { toZPL, toEPL, toTSPL } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
-import { encodeBMP, encodePBM, encodeTIFF, printerBytes, toBitmap1, type Raster } from './encoders.js';
+import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
 import { needsBitmapFor } from './printer-languages.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { normalizeCopies, normalizeDpi, sheetGrid } from './units.js';
@@ -75,10 +75,12 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
     const solo: LabelDocument = {
       ...doc,
       page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
-      objects: [{ ...o, x: 0, y: 0, rotation: 0, rules: undefined } as typeof o],
+      // Canonical black-on-white bitmap: inversion is applied by the printer generators
+      // (ZPL ^FR, EPL/TSPL payload polarity), and cardinal rotation by rotating the pixels.
+      objects: [{ ...o, x: 0, y: 0, rotation: 0, invert: false, rules: undefined } as typeof o],
       templates: undefined,
     };
-    out[o.id] = toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined }));
+    out[o.id] = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined })), o.rotation ?? 0);
   }
   return out;
 }

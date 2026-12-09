@@ -1,4 +1,4 @@
-/** EPL/TSPL coverage for tables, RFID, images, symbols and preset shapes (audit #2 feature). */
+/** EPL/TSPL coverage for tables, images, symbols and preset shapes (audit #2 feature). */
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +12,6 @@ import { buildBitmaps, printLabel, renderBatch } from '../src/node.js';
 const withObjects = (objects: unknown[]): LabelDocument => ({ ...sampleLabel(), objects: objects as LabelDocument['objects'] });
 
 const table = { id: 'tb', type: 'table', name: 'Tb', x: 2, y: 2, width: 60, height: 20, unit: 'mm', columns: 2, rows: 2, cells: [['a', '{sku}'], ['c', 'd']] };
-const rfid = (extra: object = {}) => ({ id: 'rf', type: 'rfid', name: 'RF', x: 2, y: 25, width: 20, height: 8, unit: 'mm', data: 'E28011700000000000000001', bank: 'epc', ...extra });
 const symbol = { id: 'sy', type: 'symbol', name: 'Warn', x: 65, y: 2, width: 12, height: 12, unit: 'mm', symbol: 'warning' };
 
 /** Extract `count` raw payload bytes after a GW/BITMAP header in a byte-string job. */
@@ -61,19 +60,6 @@ describe('tables in EPL and TSPL', () => {
     expect(tspl).toContain('"SKU1"');
     expect(printerLanguageGaps(d, 'epl')).toEqual([]);
     expect(printerLanguageGaps(d, 'tspl')).toEqual([]);
-  });
-});
-
-describe('RFID', () => {
-  it('TSPL writes EPC and USR banks with the hex-char size', () => {
-    expect(toTSPL(withObjects([rfid()]))).toContain('RFID WRITE,0,H,0,24,EPC,"E28011700000000000000001"');
-    expect(toTSPL(withObjects([rfid({ bank: 'user', data: 'AABB' })]))).toContain('RFID WRITE,0,H,0,4,USR,"AABB"');
-    expect(toTSPL(withObjects([rfid({ data: '{epc}' })]), { record: { epc: 'aabb' } })).toContain('RFID WRITE,0,H,0,4,EPC,"AABB"');
-  });
-  it('EPL RFID and TSPL TID writes stay refused with a clear reason', async () => {
-    expect(printerLanguageGaps(withObjects([rfid()]), 'epl')[0]).toMatch(/no RFID encoding command/);
-    expect(printerLanguageGaps(withObjects([rfid({ bank: 'tid' })]), 'tspl')[0]).toMatch(/TID bank/);
-    await expect(printLabel(withObjects([rfid()]), 'epl', { transport: 'file', path: 'x.epl', fileRoot: '/nonexistent-root' })).rejects.toThrow(/Cannot print as EPL/);
   });
 });
 

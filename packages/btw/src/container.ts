@@ -97,7 +97,7 @@ export interface BtwObjectHint {
   nearby: string[];
 }
 
-const NAME_RE = /^(Text|Bar ?Code|Box|Line|Circle|Ellipse|Table|Image|Picture|RFID|Prompt|Shape|Rectangle|Field)\s*#?\d*$/i;
+const NAME_RE = /^(Text|Bar ?Code|Box|Line|Circle|Ellipse|Table|Image|Picture|Prompt|Shape|Rectangle|Field)\s*#?\d*$/i;
 
 export function objectHints(strings: BtwString[]): BtwObjectHint[] {
   const hints: BtwObjectHint[] = [];

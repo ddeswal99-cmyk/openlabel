@@ -14,7 +14,7 @@ import { getSymbol } from './shapes.js';
 export interface LintIssue { level: 'error' | 'warning'; objectId?: string; where: string; message: string }
 export interface LintResult { errors: LintIssue[]; warnings: LintIssue[]; valid: boolean }
 
-const KNOWN_OBJECT_TYPES = ['text', 'barcode', 'shape', 'image', 'table', 'rfid', 'symbol'];
+const KNOWN_OBJECT_TYPES = ['text', 'barcode', 'shape', 'image', 'table', 'symbol'];
 const EVENTS = ['beforePrint', 'afterPrint', 'onError'];
 const ACTIONS = AUTOMATION_ACTIONS.map((d) => d.type);
 const ACTION_FIELDS: Record<string, string[]> = {

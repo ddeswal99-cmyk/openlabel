@@ -77,18 +77,16 @@ every feature BarTender advertises now has a row, including the ones we do not b
 | 3.4 | On-demand and batch printing | S–E | ✅ copies + records → jobs |
 | 3.5 | Print preview | S–E | ✅ live SVG preview |
 | 3.6 | Image export in 35+ formats | S–E | 🟡 10 export formats: PDF, PNG, JPEG, SVG, BMP, TIFF, PBM, ZPL, EPL, TSPL; not 35+ |
-| 3.7 | RFID encoding | P–E | ✅ `rfid` object → ZPL `^RS8^RFW,H` (EPC/TID/user bank) |
-| 3.8 | Native PDF generation | A/E | ✅ pdf-lib |
-| 3.9 | Remote, web-based printing | P–E | ✅ REST `/api/print` |
-| 3.10 | Driverless remote printing | C | ✅ raw TCP 9100 |
-| 3.11 | Printer code templates | A/E | ✅ ZPL/EPL/TSPL generators |
-| 3.12 | Reprint labels/documents | A/E | ✅ print history stores the job; `POST /api/reprints/:id` prints it again exactly (same records, serial numbers and dates) |
-| 3.13 | Printer failover | E | ✅ ordered printer list with retry |
-| 3.14 | RFID smart cards & magnetic stripe cards | P–E | ⬜ RFID inlays only (EPC/TID/user bank) |
-| 3.15 | BarTender Mobile App | C | 🟡 The web designer and form work in a phone browser; no native app |
-| 3.16 | Pre-built ERP print connectors (Dynamics 365, NetSuite, SAP) | C | ⬜ Print through the REST API, File Drop or a TCP socket instead |
-| 3.17 | Scheduled printing (time-triggered jobs) | A–E | ⬜ Event triggers only (database monitors, File Drop, TCP socket); no time/cron schedule |
-| 3.18 | Print-time override from a form | C | 🟡 The print dialog overrides printer, copies, dpi and printer language per job |
+| 3.7 | Native PDF generation | A/E | ✅ pdf-lib |
+| 3.8 | Remote, web-based printing | P–E | ✅ REST `/api/print` |
+| 3.9 | Driverless remote printing | C | ✅ raw TCP 9100 |
+| 3.10 | Printer code templates | A/E | ✅ ZPL/EPL/TSPL generators |
+| 3.11 | Reprint labels/documents | A/E | ✅ print history stores the job; `POST /api/reprints/:id` prints it again exactly (same records, serial numbers and dates) |
+| 3.12 | Printer failover | E | ✅ ordered printer list with retry |
+| 3.13 | BarTender Mobile App | C | 🟡 The web designer and form work in a phone browser; no native app |
+| 3.14 | Pre-built ERP print connectors (Dynamics 365, NetSuite, SAP) | C | ⬜ Print through the REST API, File Drop or a TCP socket instead |
+| 3.15 | Scheduled printing (time-triggered jobs) | A–E | ⬜ Event triggers only (database monitors, File Drop, TCP socket); no time/cron schedule |
+| 3.16 | Print-time override from a form | C | 🟡 The print dialog overrides printer, copies, dpi and printer language per job |
 
 ## 4. Data-driven printing forms
 
