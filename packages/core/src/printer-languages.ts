@@ -16,6 +16,7 @@ import type { BarcodeObject, LabelDocument, LabelObject, RenderOptions } from '.
 import { interpolate, type InterpolateContext } from './interpolate.js';
 import { normalizeCopies, normalizeDpi, sheetGrid, toMm } from './units.js';
 import { isKnownSymbology, resolveSymbology } from './symbologies.js';
+import { GS1_AIS } from './gs1.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { bitmapToEplGW, bitmapToTsplBitmap, bitmapToZplGF } from './encoders.js';
 
@@ -170,6 +171,23 @@ function prepare(doc: LabelDocument, options: RenderOptions): { ctx: Interpolate
 /** GS1 "(01)123(10)ABC" → AI/value pairs without brackets. */
 function gs1Parts(data: string): string[] {
   return [...data.matchAll(/\((\d{2,4})\)([^(]*)/g)].map((m) => `${m[1]}${m[2]}`);
+}
+
+/**
+ * EPL "1E" (UCC/EAN-128) payload: the AI brackets are dropped and the manual's ASCII 06
+ * delimiter is inserted after each variable-length element string that is followed by
+ * another element string (per GS1, and "Use ASCII 06 to delimit variable length fields").
+ */
+const GS1_AI_LENGTH = new Map(GS1_AIS.map((a) => [a.ai, a.length]));
+function gs1EplPayload(data: string): string {
+  const parts = [...data.matchAll(/\((\d{2,4})\)([^(]*)/g)];
+  if (!parts.length) return data;
+  return parts.map((m, i) => {
+    const def = GS1_AI_LENGTH.get(m[1]!);
+    const variable = def === undefined; // unknown AIs are treated as variable (a spare separator is harmless)
+    const last = i === parts.length - 1;
+    return `${m[1]}${m[2]}${variable && !last ? '\x06' : ''}`;
+  }).join('');
 }
 
 // ---------------------------------------------------------------- ZPL ----------
@@ -341,6 +359,8 @@ const utf8ByteString = (s: string): string => {
   return out;
 };
 const eplQuote = (s: string) => utf8ByteString(`"${stripControl(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`);
+/** GS1 variant that keeps the raw ASCII 06 field delimiter `gs1EplPayload` inserts. */
+const eplQuoteGs1 = (s: string) => utf8ByteString(`"${s.split('\x06').map((p) => stripControl(p).replace(/\\/g, '\\\\').replace(/"/g, '\\"')).join('\x06')}"`);
 
 /** EPL resident fonts 1–5 at 203 dpi are 12, 16, 20, 24, 48 dots tall; pick by wanted height. */
 const eplFont = (fontSizePt: number, dpi: number): number => {
@@ -385,8 +405,8 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
           code128: '1', 'gs1-128': '1E', code39: '3', code39ext: '3', code93: '9', ean13: 'E30', ean8: 'E80',
           upca: 'UA0', upce: 'UE0', interleaved2of5: '2', itf14: '2', rationalizedCodabar: 'K', msi: 'M1',
         };
-        const payload = s.gs1 ? gs1Parts(data).join('') : data;
-        out.push(`B${x},${y},${r},${type[s.bwip] ?? '1'},${narrow},${narrow * 3},${h},${o.humanReadable ? 'B' : 'N'},${eplQuote(payload)}`);
+        const payload = s.gs1 ? gs1EplPayload(data) : data;
+        out.push(`B${x},${y},${r},${type[s.bwip] ?? '1'},${narrow},${narrow * 3},${h},${o.humanReadable ? 'B' : 'N'},${s.gs1 ? eplQuoteGs1(payload) : eplQuote(payload)}`);
       } else if (o.type === 'shape') {
         const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));
         const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);

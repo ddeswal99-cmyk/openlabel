@@ -63,3 +63,24 @@ describe('TSPL/TSPL2 GS1-128 and SSCC-18 are rasterised, never mis-encoded', () 
     expect(e).not.toContain('(01)');
   });
 });
+
+// EPL BARCODE "1E" (UCC/EAN-128) notes: "Use ASCII 06 to delimit variable length fields".
+// A variable-length AI that is not last needs that separator; fixed-length and last fields do not.
+describe('EPL GS1-128 gets the ASCII 06 field separator where it is required', () => {
+  const epl = (data: string) => {
+    const line = toEPL(withObjects([bc('gs1-128', data)])).split('\n').find((l) => /^B\d/.test(l))!;
+    return line.replace(/[^"]*"/, '').replace(/"$/, '');
+  };
+  it('omits the separator for a fixed-length or last field', () => {
+    expect(epl('(01)09501101530003(10)LOT1')).toBe('010950110153000310LOT1');
+    expect(epl('(10)X')).toBe('10X');
+  });
+  it('inserts ASCII 06 after a variable-length field that is followed by another', () => {
+    expect(epl('(10)BATCH(17)261231')).toBe('10BATCH\x0617261231');
+    expect(epl('(01)09501101530003(10)LOT1(21)SN1')).toBe('010950110153000310LOT1\x0621SN1');
+  });
+  it('the renderer preserves the raw delimiter byte', async () => {
+    const out = await render(withObjects([bc('gs1-128', '(10)BATCH(17)261231')]), 'epl');
+    expect(Buffer.isBuffer(out) && out.includes(0x06)).toBe(true);
+  });
+});
