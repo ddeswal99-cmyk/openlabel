@@ -34,6 +34,13 @@ export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 
   if (needsBitmap(o)) return true;
   // A rotated table cannot be drawn cell-by-cell rotated; rasterise it like other rotated graphics.
   if (o.type === 'table' && ((o.rotation ?? 0) % 360 + 360) % 360 !== 0) return true;
+  // TSPL/TSPL2 has no native command that encodes bracketed GS1 AI data with the required
+  // FNC1 separators: BARCODE "EAN128" would encode the "(...)" literally. Rasterise GS1-128
+  // and SSCC-18 (the documented native path needs `!` control codes, which collide with data).
+  if (o.type === 'barcode' && (format === 'tspl' || format === 'tspl2')) {
+    const bwip = resolveSymbology(o.symbology).bwip;
+    if (bwip === 'gs1-128' || bwip === 'sscc18') return true;
+  }
   if (o.type !== 'shape') return false;
   if (format === 'epl') return o.shape === 'ellipse' || (o.shape === 'rect' && (o.radius ?? 0) > 0);
   if (format === 'tspl' || format === 'tspl2') return o.shape === 'ellipse' && !!o.fill && o.fill !== 'none';
@@ -479,6 +486,10 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
       } else if (o.type === 'barcode') {
         const data = interpolate(o.data, ctx);
         const s = resolveSymbology(o.symbology);
+        // GS1-128 and SSCC-18 are rasterised (needsBitmapFor): TSPL "EAN128" would encode the
+        // "(01)…" AI brackets literally and omit the FNC1 separators. The bitmap, when the
+        // caller supplied one, was already emitted above; without one, emit nothing.
+        if (s.bwip === 'gs1-128' || s.bwip === 'sscc18') continue;
         if (s.bwip === 'qrcode') {
           const ec = /^[LMQH]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : 'M';
           out.push(`QRCODE ${x},${y},${ec},${Math.min(10, Math.max(1, Math.round(h / 30)))},A,${rot},${tsplQuote(data)}`); continue;
@@ -502,7 +513,7 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
         const type: Record<string, string> = {
           // Manual: BARCODE "39" is Code 39 standard on TSPL but full ASCII on TSPL2,
           // where standard Code 39 is "39S" — so only TSPL2 splits the two symbologies.
-          code128: '128', 'gs1-128': 'EAN128', sscc18: 'EAN128', code39: tspl2 ? '39S' : '39', code39ext: '39', code93: '93', ean13: 'EAN13', ean8: 'EAN8',
+          code128: '128', code39: tspl2 ? '39S' : '39', code39ext: '39', code93: '93', ean13: 'EAN13', ean8: 'EAN8',
           upca: 'UPCA', upce: 'UPCE', interleaved2of5: '25', itf14: 'ITF14', rationalizedCodabar: 'CODA', msi: 'MSI',
           code11: '11', telepen: 'TELEPEN', postnet: 'POST', plessey: 'PLESSEY', industrial2of5: '25I', code49: 'CODE49', ean14: 'EAN14',
         };

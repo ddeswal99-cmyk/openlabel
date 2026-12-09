@@ -254,9 +254,13 @@ manual documents for TSPL2 firmware: Code 39 is `"39S"` (standard) while `"39"` 
 (so Code 39 Extended maps to `"39"`), and Codablock F has a native `CODABLOCK` command instead
 of being refused as in TSPL. GS1 DataBar stays refused in both TSPL variants: the manual's `RSS`
 command takes a composite payload whose plain-GTIN form is not documented well enough to emit
-unverified. Symbologies with no native command in a language (for example the postal
+unverified. GS1-128 and SSCC-18 are rasterised in both TSPL variants: `BARCODE "EAN128"` would
+encode the `(01)…` AI brackets literally and omit the FNC1 separators, and the documented native
+`128M` path uses `!` control codes that collide with a literal `!` in the data. Symbologies with
+no native command in a language (for example the postal
 4-state codes or Micro QR in ZPL) are refused at print time (`printerLanguageGaps`) rather than
-silently encoded as another symbology. Images, symbols and the shapes a language cannot draw (EPL ellipses
+silently encoded as another symbology. Images, symbols, the GS1-128/SSCC-18 barcodes above and the
+shapes a language cannot draw (EPL ellipses
 and rounded rectangles, filled ellipses in TSPL, polygons and other presets) are rasterised to 1-bit
 bitmaps — `^GFA` for ZPL, `GW` for EPL, `BITMAP` for TSPL/TSPL2 — by the Node layer, or on canvas for
 browser exports, so EPL/TSPL/TSPL2 jobs are binary streams (`toEPL`/`toTSPL`/`toTSPL2` return byte-strings; the
