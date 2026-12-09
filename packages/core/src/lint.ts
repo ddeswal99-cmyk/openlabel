@@ -8,7 +8,7 @@ import type { Automation, AutomationAction, LabelDocument, LabelObject, Template
 import { AUTOMATION_ACTIONS } from './automation.js';
 import { validateDocument } from './document.js';
 import { conditionError } from './expr.js';
-import { validateBarcodeData } from './symbologies.js';
+import { isKnownSymbology, validateBarcodeData } from './symbologies.js';
 import { getSymbol } from './shapes.js';
 
 export interface LintIssue { level: 'error' | 'warning'; objectId?: string; where: string; message: string }
@@ -47,6 +47,7 @@ export function lintDocument(doc: LabelDocument): LintResult {
     if (!KNOWN_OBJECT_TYPES.includes(o.type)) issues.push({ level: 'warning', objectId: id, where, message: `Unknown object type '${o.type}' is not drawn` });
     if (typeof o.visible === 'string') condition(o.visible, `${where}.visible`, id);
     for (const [i, rule] of list<{ when?: unknown }>(o.rules).entries()) condition(rule.when, `${where}.rules[${i}].when`, id);
+    if (o.type === 'barcode' && !isKnownSymbology(o.symbology)) issues.push({ level: 'warning', objectId: id, where, message: `Unknown symbology '${o.symbology}'` });
     if (o.type === 'barcode' && typeof o.data === 'string' && !o.data.includes('{')) {
       const err = validateBarcodeData(o.symbology, o.data);
       if (err) issues.push({ level: 'warning', objectId: id, where, message: err });

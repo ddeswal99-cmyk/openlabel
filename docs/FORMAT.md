@@ -240,14 +240,14 @@ media is the whole sheet and one label cell is stamped once per column/row. Whit
 (`page.invert`) is emitted as `^LRY` (ZPL), `REVERSE` (TSPL) and the text reverse flag (EPL, which has
 no area reverse command). Control characters in data are stripped or hex-escaped so they can never be
 read as printer commands: ZPL text and barcode fields are sent with `^FH` hex escapes (so data such as
-`^FS^XZ` stays data), and EPL/TSPL strings drop line breaks. Tables are drawn natively in all three
-languages (cell boxes plus text, including per-record repeat rows); rotated tables are rasterised.
+`^FS^XZ` stays data), and EPL/TSPL strings drop line breaks. Tables are drawn natively in every
+printer language (cell boxes plus text, including per-record repeat rows); rotated tables are rasterised.
 Text uses each language's block machinery where it exists — ZPL `^FB` (with line spacing from
 `lineHeight`; a single unwrapped left-aligned line is sent plain so it overflows instead of wrapping)
 and TSPL `BLOCK` for wrapping/shrink-to-fit plus `TEXT` alignment anchoring — while EPL text is
 left-aligned at the box edge. Rectangles/ellipses rotated by 90°/270° swap width and height about
 their centre, and diagonal lines use `^GD` (ZPL), `LS` (EPL) and `DIAGONAL` (TSPL). Aztec and
-MaxiCode are native in all three languages; TSPL additionally covers Code 11, Telepen, POSTNET,
+MaxiCode are native in ZPL, EPL and TSPL/TSPL2; TSPL additionally covers Code 11, Telepen, POSTNET,
 Plessey, Industrial 2-of-5, Code 49 and EAN-14 via `BARCODE`, and GS1 DataMatrix via `DMATRIX`
 with `~1` FNC1 separators. TSPL2 uses the same core syntax with the differences the TSPL/TSPL2
 manual documents for TSPL2 firmware: Code 39 is `"39S"` (standard) while `"39"` is full ASCII

@@ -86,6 +86,13 @@ export function resolveSymbology(id: string): Symbology {
   return SYMBOLOGY_MAP.get(key) ?? BY_BWIP.get(key) ?? S(key || 'unknown', key || 'unknown', key || 'unknown', 'linear', '');
 }
 
+/** Whether `id` names a symbology this app knows (by app id or bwip encoder name), as opposed to resolveSymbology's identity fallback. */
+export function isKnownSymbology(id: unknown): boolean {
+  if (typeof id !== 'string') return false;
+  const key = id.toLowerCase();
+  return SYMBOLOGY_MAP.has(key) || BY_BWIP.has(key);
+}
+
 /** Validate data for a symbology. Returns an error string or null. */
 export function validateBarcodeData(symbology: string, data: string): string | null {
   if (typeof symbology !== 'string' || typeof data !== 'string') return 'Unknown symbology or data';

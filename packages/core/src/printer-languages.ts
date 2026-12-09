@@ -15,7 +15,7 @@
 import type { BarcodeObject, LabelDocument, LabelObject, RenderOptions } from './types.js';
 import { interpolate, type InterpolateContext } from './interpolate.js';
 import { normalizeCopies, normalizeDpi, sheetGrid, toMm } from './units.js';
-import { resolveSymbology } from './symbologies.js';
+import { isKnownSymbology, resolveSymbology } from './symbologies.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { bitmapToEplGW, bitmapToTsplBitmap, bitmapToZplGF } from './encoders.js';
 
@@ -67,6 +67,9 @@ const UNSUPPORTED_SYMBOLOGIES: Record<'zpl' | 'epl' | 'tspl' | 'tspl2', Set<stri
   tspl2: new Set(['code32', 'isbn', 'issn', 'matrix2of5', 'pharmacode', 'pzn', 'hibccode128', 'databaromni', 'databarlimited', 'databarexpanded', 'databarstacked', 'pdf417compact', 'micropdf417', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'hibcdatamatrix', 'codeone', 'dotcode', 'hanxin', 'ultracode', 'royalmail', 'kix', 'japanpost', 'onecode', 'auspost']),
 };
 
+/** Standard Code 39 data charset: digits, capitals, space and - . $ / + % (anything else needs full ASCII). */
+const CODE39_STANDARD_DATA = /^[0-9A-Z .$\/+%-]*$/;
+
 export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', options: RenderOptions & { bitmaps?: unknown } = {}, bitmapsSupported = true): string[] {
   const { ctx, objects } = prepare(doc, options);
   const gaps: string[] = [];
@@ -76,8 +79,16 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
     if (o.type === 'barcode') {
       const s = resolveSymbology(o.symbology);
       const rot = ((o.rotation ?? 0) % 360 + 360) % 360;
-      if (UNSUPPORTED_SYMBOLOGIES[format].has(s.bwip) || (format === 'zpl' && s.bwip === 'isbn' && interpolate(o.data, ctx).replace(/\D/g, '').length !== 13)) {
+      if (!isKnownSymbology(o.symbology)) {
+        // Otherwise the generators silently fall back to Code 128 for a symbology that does not exist.
+        gaps.push(`${name} has unknown symbology '${o.symbology}'`);
+      } else if (UNSUPPORTED_SYMBOLOGIES[format].has(s.bwip) || (format === 'zpl' && s.bwip === 'isbn' && interpolate(o.data, ctx).replace(/\D/g, '').length !== 13)) {
         gaps.push(`${name} (${s.label}) has no native ${format.toUpperCase()} command`);
+      } else if ((format === 'tspl' || format === 'tspl2') && s.bwip === 'code39' && !CODE39_STANDARD_DATA.test(interpolate(o.data, ctx))) {
+        gaps.push(`${name} (${s.label}) data has characters outside standard Code 39, which ${format.toUpperCase()} cannot encode`);
+      } else if (format === 'tspl' && s.bwip === 'code39ext' && !CODE39_STANDARD_DATA.test(interpolate(o.data, ctx))) {
+        // Manual: TSPL BARCODE "39" is standard Code 39 only; full ASCII is TSPL2's "39".
+        gaps.push(`${name} (${s.label}) full-ASCII data has no native TSPL command ("39" is standard Code 39; use TSPL2)`);
       } else if (rot !== 0 && format === 'epl' && ['qrcode', 'datamatrix', 'pdf417', 'azteccode', 'maxicode'].includes(s.bwip)) {
         gaps.push(`${name} (${s.label}) rotation is not supported by EPL 2D barcode commands`);
       } else if (rot !== 0 && (format === 'tspl' || format === 'tspl2') && s.bwip === 'maxicode') {
