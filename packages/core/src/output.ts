@@ -3,8 +3,8 @@ import type { LabelDocument, RenderFormat, RenderOptions } from './types.js';
 import { renderSVG, sheetSizeMM } from './render.js';
 import { toZPL, toEPL, toTSPL } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
-import { encodeBMP, encodePBM, encodeTIFF, toBitmap1, type Raster } from './encoders.js';
-import { needsBitmap } from './printer-languages.js';
+import { encodeBMP, encodePBM, encodeTIFF, printerBytes, toBitmap1, type Raster } from './encoders.js';
+import { needsBitmapFor } from './printer-languages.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { normalizeCopies, normalizeDpi, sheetGrid } from './units.js';
 
@@ -62,15 +62,16 @@ export async function renderRaster(doc: LabelDocument, options: RenderOptions = 
 }
 
 /**
- * Rasterise the objects ZPL cannot draw (images, symbols, preset shapes) into 1-bit bitmaps
- * at printer resolution, keyed by object id, ready for `^GFA`.
+ * Rasterise the objects a printer language cannot draw natively (images, symbols, preset
+ * shapes, and format-specific cases like an EPL ellipse) into 1-bit bitmaps at printer
+ * resolution, keyed by object id, ready for `^GFA` (ZPL), `GW` (EPL) or `BITMAP` (TSPL).
  */
-export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = {}): Promise<Record<string, import('./types.js').Bitmap1>> {
+export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = {}, format: 'zpl' | 'epl' | 'tspl' = 'zpl'): Promise<Record<string, import('./types.js').Bitmap1>> {
   const dpi = normalizeDpi(options.dpi, 203);
   const ctx = contextFor(doc, options);
   const out: Record<string, import('./types.js').Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, options.side)) {
-    if (!needsBitmap(o) || !isObjectVisible(o, ctx)) continue;
+    if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
     const solo: LabelDocument = {
       ...doc,
       page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
@@ -120,13 +121,26 @@ export async function renderPDF(doc: LabelDocument, options: RenderOptions = {})
   return Buffer.from(await pdf.save());
 }
 
+const PRINTER_FORMATS = ['zpl', 'epl', 'tspl'] as const;
+type PrinterFormat = (typeof PRINTER_FORMATS)[number];
+
+/**
+ * EPL/TSPL jobs can carry raw bitmap bytes, so the async renderers return them as a Buffer
+ * built from the generators' byte-strings (direct `toEPL`/`toTSPL` calls return the string;
+ * convert with `printerBytes`). ZPL output is pure ASCII and stays a string.
+ */
+function printerOut(format: PrinterFormat, text: string): string | Buffer {
+  return format === 'zpl' ? text : Buffer.from(printerBytes(text));
+}
+
 export async function render(doc: LabelDocument, format: RenderFormat, options: RenderOptions = {}): Promise<string | Buffer> {
   if (format === 'png') return renderPNG(doc, options);
   if (format === 'pdf') return renderPDF(doc, options);
   const bin = await renderBinary(doc, format, options);
   if (bin) return bin;
-  if (format === 'zpl' && !options.bitmaps) {
-    return renderText(doc, format, { ...options, bitmaps: await buildBitmaps(doc, options) });
+  if ((PRINTER_FORMATS as readonly string[]).includes(format) && !options.bitmaps) {
+    const pf = format as PrinterFormat;
+    return printerOut(pf, renderText(doc, format, { ...options, bitmaps: await buildBitmaps(doc, options, pf) }));
   }
   return renderText(doc, format, options);
 }
@@ -152,13 +166,19 @@ export async function renderBatch(
   const list = records.length ? records : [{}];
   const at = batchOptions(options, list);
   if (format === 'zpl' || format === 'epl' || format === 'tspl') {
-    // Bitmaps depend on the record (e.g. a bound image), so they are built per record for ZPL.
-    const parts: string[] = [];
+    // Bitmaps depend on the record (e.g. a bound image), so they are built per record.
+    const parts: Uint8Array[] = [];
     for (let i = 0; i < list.length; i++) {
       const o = at(list[i]!, i);
-      parts.push(renderText(doc, format, format === 'zpl' ? { ...o, bitmaps: await buildBitmaps(doc, o) } : o));
+      const text = renderText(doc, format, { ...o, bitmaps: await buildBitmaps(doc, o, format) });
+      parts.push(format === 'zpl' ? new TextEncoder().encode(i ? `\n${text}` : text) : printerBytes(i ? `\n${text}` : text));
     }
-    return parts.join('\n');
+    if (format === 'zpl') return Buffer.concat(parts).toString('utf8');
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const buf = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) { buf.set(p, offset); offset += p.length; }
+    return Buffer.from(buf);
   }
   if (format === 'pdf') {
     const pdf = await (await pdfLib()).PDFDocument.create();

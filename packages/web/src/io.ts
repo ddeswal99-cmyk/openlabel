@@ -1,4 +1,4 @@
-import { assertDocument, encodeBMP, encodePBM, encodeTIFF, parseDocument, renderSVG, printerLanguageGaps, sheetSizeMM, toEPL, toTSPL, toZPL, type LabelDocument, type RenderFormat } from '@openlabel/core';
+import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, renderSVG, printerLanguageGaps, sheetSizeMM, toBitmap1, toEPL, toTSPL, toZPL, type Bitmap1, type LabelDocument, type RenderFormat } from '@openlabel/core';
 
 export function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -48,15 +48,39 @@ export const EXPORT_FORMATS: { format: RenderFormat; hint: string }[] = [
   { format: 'zpl', hint: 'printer code' }, { format: 'epl', hint: 'printer code' }, { format: 'tspl', hint: 'printer code' },
 ];
 
+/** Rasterise the objects a printer language cannot draw natively, mirroring the server's buildBitmaps. */
+async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl', record: Record<string, unknown>, records: Record<string, unknown>[] | undefined, dpi: number): Promise<Record<string, Bitmap1>> {
+  const ctx = contextFor(doc, { record, records, dpi });
+  const bitmaps: Record<string, Bitmap1> = {};
+  for (const o of effectiveObjects(doc, ctx, undefined)) {
+    if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
+    const solo: LabelDocument = {
+      ...doc,
+      page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
+      objects: [{ ...o, x: 0, y: 0, rotation: 0, rules: undefined } as typeof o],
+      templates: undefined,
+    };
+    const canvas = await toCanvas(renderSVG(solo, { record, records, dpi: 96 }), dpi);
+    const img = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
+    bitmaps[o.id] = toBitmap1({ width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) });
+  }
+  return bitmaps;
+}
+
 export async function exportDocument(doc: LabelDocument, format: RenderFormat, record: Record<string, unknown>, dpi = 300, records?: Record<string, unknown>[]): Promise<void> {
   const base = slug(doc.name);
   if (format === 'svg') return download(new Blob([renderSVG(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
   if (format === 'zpl' || format === 'epl' || format === 'tspl') {
     const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : toTSPL;
-    // Images and symbols need the server's bitmap conversion: refuse rather than export an incomplete label.
-    const gaps = printerLanguageGaps(doc, format, { record, records, dpi: 203 }, false);
-    if (gaps.length) throw new Error(`${gaps.join('; ')}. Use the server print dialog, PDF or PNG.`);
-    return download(new Blob([fn(doc, { record, records, dpi: 203 })], { type: 'text/plain' }), `${base}.${format}`);
+    // Tables/RFID are emitted natively where the language supports them; bitmap objects are
+    // rasterised here on canvas. Anything still unsupported (EPL RFID…) is refused, not dropped.
+    const gaps = printerLanguageGaps(doc, format, { record, records, dpi: 203 });
+    if (gaps.length) throw new Error(`${gaps.join('; ')}. Use ZPL, TSPL, PDF or PNG.`);
+    const bitmaps = await buildBrowserBitmaps(doc, format, record, records, 203);
+    const text = fn(doc, { record, records, dpi: 203, bitmaps });
+    // EPL/TSPL text is a byte-string and may carry raw bitmap bytes: send the exact bytes.
+    const part = format === 'zpl' ? text : printerBytes(text);
+    return download(new Blob([part as BlobPart], { type: 'text/plain' }), `${base}.${format}`);
   }
   const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
   if (format === 'png') return download(await toBlob(canvas, 'image/png'), `${base}.png`);

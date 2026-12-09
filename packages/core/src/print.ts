@@ -9,6 +9,7 @@ import { barcodeErrors } from './render.js';
 import { printWindows } from './windows.js';
 import { normalizeCopies } from './units.js';
 import { printerLanguageGaps } from './printer-languages.js';
+import { printerBytes } from './encoders.js';
 
 export type PrintFormat = 'zpl' | 'epl' | 'tspl' | 'pdf' | 'png';
 
@@ -146,15 +147,16 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
     if (bad.length) throw new Error(`Cannot print record ${i + 1}: ${bad.join('; ')}`);
   }
   if (format === 'zpl' || format === 'epl' || format === 'tspl') {
-    // Refuse rather than print a label that silently lacks objects (tables, RFID, images in EPL/TSPL…).
+    // Tables print natively and bitmap objects are rasterised by renderBatch; what remains
+    // (EPL RFID, TSPL TID writes, non-90° rotation) is refused rather than silently dropped.
     for (const [i, record] of records.entries()) {
       const gaps = printerLanguageGaps(doc, format, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
-      if (gaps.length) throw new Error(`Cannot print as ${format.toUpperCase()}: ${gaps.join('; ')}. Use PDF or PNG instead.`);
+      if (gaps.length) throw new Error(`Cannot print as ${format.toUpperCase()}: ${gaps.join('; ')}. Use ZPL, TSPL, PDF or PNG instead.`);
     }
   }
   const parts = format === 'png'
     ? await renderEachPNG(doc, records, renderOpts)
-    : [((d) => (Buffer.isBuffer(d) ? d : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, renderOpts))];
+    : [((d) => (Buffer.isBuffer(d) ? d : format === 'epl' || format === 'tspl' ? Buffer.from(printerBytes(d)) : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, renderOpts))];
 
   const errors: string[] = [];
   for (const target of targets) {

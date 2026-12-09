@@ -77,15 +77,14 @@ describe('automation lint', () => {
 
 describe('printing refuses incomplete or invalid labels', () => {
   const table = { id: 'tb', type: 'table', name: 'Tb', x: 1, y: 1, width: 30, height: 10, unit: 'mm', columns: 2, rows: 1, cells: [['a', 'b']] };
-  it('reports objects EPL/TSPL cannot print, not ZPL tables', () => {
+  it('tables are native in every printer language (no gaps)', () => {
     const d = withObjects([table]);
-    expect(printerLanguageGaps(d, 'epl')[0]).toMatch(/table/);
-    expect(printerLanguageGaps(d, 'tspl')[0]).toMatch(/table/);
+    expect(printerLanguageGaps(d, 'epl')).toEqual([]);
+    expect(printerLanguageGaps(d, 'tspl')).toEqual([]);
     expect(printerLanguageGaps(d, 'zpl')).toEqual([]);
     expect(printerLanguageGaps(withObjects([text({ rotation: 45 })]), 'zpl')[0]).toMatch(/multiples of 90/);
   });
-  it('printLabel throws for EPL with a table and for an unencodable barcode', async () => {
-    await expect(printLabel(withObjects([table]), 'epl', { transport: 'file', path: 'x.epl', fileRoot: '/nonexistent-root' })).rejects.toThrow(/Cannot print as EPL/);
+  it('printLabel still throws for an unencodable barcode', async () => {
     const bc = { id: 'b', type: 'barcode', name: 'B', x: 1, y: 1, width: 30, height: 10, unit: 'mm', symbology: 'ean13', data: 'ABC' };
     expect(barcodeErrors(withObjects([bc]))[0]).toMatch(/cannot encode "ABC"/);
     await expect(printLabel(withObjects([bc]), 'pdf', { transport: 'file', path: 'x.pdf', fileRoot: '/nonexistent-root' })).rejects.toThrow(/cannot encode/);

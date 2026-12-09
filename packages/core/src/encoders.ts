@@ -112,6 +112,35 @@ export function bitmapToZplGF(bm: Bitmap1): string {
   return `^GFA,${total},${total},${rowBytes},${body}`;
 }
 
+/**
+ * EPL2 `GW` direct graphic write and TSPL `BITMAP` both carry raw binary raster data.
+ * These helpers return a byte-string (one latin1 code point per byte, 1 = white, 0 = black,
+ * MSB-first, top row first) — the opposite polarity to Bitmap1's 1 = black. Convert with
+ * `printerBytes` before sending, or `Buffer.from(s, 'latin1')` in Node.
+ */
+function invertedBytes(bm: Bitmap1): string {
+  let out = '';
+  for (let i = 0; i < bm.bytes.length; i++) out += String.fromCharCode((bm.bytes[i] ?? 0) ^ 0xff);
+  return out;
+}
+
+/** EPL2: `GWx,y,widthBytes,height,<raw bytes>` (Zebra EPL2 Programming Guide, GW command). */
+export function bitmapToEplGW(bm: Bitmap1, x: number, y: number): string {
+  return `GW${x},${y},${Math.ceil(bm.width / 8)},${bm.height},${invertedBytes(bm)}`;
+}
+
+/** TSPL: `BITMAP x,y,widthBytes,height,0,<raw bytes>` (mode 0 = overwrite; TSC TSPL manual). */
+export function bitmapToTsplBitmap(bm: Bitmap1, x: number, y: number): string {
+  return `BITMAP ${x},${y},${Math.ceil(bm.width / 8)},${bm.height},0,${invertedBytes(bm)}`;
+}
+
+/** Bytes of a latin1 byte-string built by the EPL/TSPL generators (text is UTF-8 byte-encoded there). */
+export function printerBytes(byteString: string): Uint8Array {
+  const out = new Uint8Array(byteString.length);
+  for (let i = 0; i < byteString.length; i++) out[i] = byteString.charCodeAt(i) & 0xff;
+  return out;
+}
+
 /** ZPL repeat counts: G..Y = 1..19; g..z = 20..400 in steps of 20. */
 function compressHexRow(row: string): string {
   const small = 'GHIJKLMNOPQRSTUVWXY'; // 1..19

@@ -47,7 +47,7 @@ export interface ServerOptions {
 const MIME: Record<RenderFormat, string> = {
   svg: 'image/svg+xml', png: 'image/png', pdf: 'application/pdf',
   jpg: 'image/jpeg', bmp: 'image/bmp', tiff: 'image/tiff', pbm: 'image/x-portable-bitmap',
-  zpl: 'text/plain; charset=utf-8', epl: 'text/plain; charset=utf-8', tspl: 'text/plain; charset=utf-8',
+  zpl: 'text/plain; charset=utf-8', epl: 'text/plain', tspl: 'text/plain',
 };
 const PRINT_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl', 'pdf', 'png']);
 

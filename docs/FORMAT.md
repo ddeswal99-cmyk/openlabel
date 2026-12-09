@@ -246,8 +246,15 @@ media is the whole sheet and one label cell is stamped once per column/row. Whit
 (`page.invert`) is emitted as `^LRY` (ZPL), `REVERSE` (TSPL) and the text reverse flag (EPL, which has
 no area reverse command). Control characters in data are stripped or hex-escaped so they can never be
 read as printer commands: ZPL text and barcode fields are sent with `^FH` hex escapes (so data such as
-`^FS^XZ` stays data), and EPL/TSPL strings drop line breaks. Images, symbols and preset shapes are
-rasterised to `^GFA` bitmaps for ZPL by the Node layer.
+`^FS^XZ` stays data), and EPL/TSPL strings drop line breaks. Tables are drawn natively in all three
+languages (cell boxes plus text, including per-record repeat rows), and TSPL encodes RFID tags with
+`RFID WRITE` on RFID printers. Images, symbols and the shapes a language cannot draw (EPL ellipses
+and rounded rectangles, filled ellipses in TSPL, polygons and other presets) are rasterised to 1-bit
+bitmaps — `^GFA` for ZPL, `GW` for EPL, `BITMAP` for TSPL — by the Node layer, or on canvas for
+browser exports, so EPL/TSPL jobs are binary streams (`toEPL`/`toTSPL` return byte-strings; the
+async renderers and print paths return the exact bytes). EPL2 has no RFID encoding command, so an
+RFID object in an EPL job is refused with a clear error instead of being dropped; arbitrary-angle
+rotation is likewise refused for printer output rather than approximated.
 
 Copies: printer languages embed them (`^PQ`, `P`, `PRINT`) and a PDF has one page per record and copy,
 so those jobs are sent once. A PNG holds one label, so a PNG batch is one image per record (file
