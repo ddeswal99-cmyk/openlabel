@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { lastStableReading, type FormDef, type FormField, type FormValues } from '@openlabel/core';
 import { readLocal } from '../store';
-import { loadQzSettings, readScaleViaQz } from '../qz';
+import { firstScaleTransport } from '../transports';
 import { Field, Icon } from '../ui';
 
 /** Downscale a picture to at most `max` px on its long side and return a JPEG data URL. */
@@ -126,17 +126,21 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
     } catch (e) { setInfo(`Scale: ${(e as Error).message}`); }
     finally { try { await port?.close(); } catch { /* already closed */ } setBusy(false); }
   };
-  /** Same reading via QZ Tray's serial bridge — works in browsers without Web Serial. */
+  /** Same reading via a print plugin's serial bridge (e.g. QZ Tray) — works without Web Serial. */
   const readQz = async () => {
     setQzBusy(true);
     setInfo('');
+    let bridgeLabel = 'serial bridge';
     try {
-      const { port, text } = await readScaleViaQz(loadQzSettings(), Number(readLocal('openlabel:baud') ?? 9600));
+      const bridge = await firstScaleTransport();
+      if (!bridge) throw new Error('No installed print plugin offers a serial bridge (install the QZ Tray plugin)');
+      bridgeLabel = bridge.label;
+      const { port, text } = await bridge.readScale(Number(readLocal('openlabel:baud') ?? 9600));
       const reading = lastStableReading(text);
       if (!reading) setInfo(`No weight received via QZ Tray (${port}). Check cable, baud rate and that the scale streams data.`);
       else {
         onChangeRef.current(String(reading.value));
-        setInfo(`${reading.value} ${reading.unit}${reading.stable ? '' : ' (unstable)'} · via QZ Tray ${port}`);
+        setInfo(`${reading.value} ${reading.unit}${reading.stable ? '' : ' (unstable)'} · via ${bridgeLabel} ${port}`);
       }
     } catch (e) { setInfo(`QZ scale: ${(e as Error).message}`); }
     finally { setQzBusy(false); }
@@ -150,7 +154,7 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
       <button type="button" class="btn small" disabled={busy || qzBusy || !supported} title={supported ? 'Read from a serial scale' : 'Web Serial needs Chrome or Edge'} onClick={read}>
         {busy ? 'Reading…' : 'Read scale'}
       </button>
-      <button type="button" class="btn small" disabled={busy || qzBusy} title="Read via the local QZ Tray app (works in any browser)" onClick={readQz}>
+      <button type="button" class="btn small" disabled={busy || qzBusy} title="Read via a print plugin's serial bridge (works in any browser)" onClick={readQz}>
         {qzBusy ? 'Reading…' : 'Read via QZ Tray'}
       </button>
       {info && <small class="hint">{info}</small>}

@@ -50,7 +50,6 @@ On top of roles, an admin can switch features **per user** (enforced server-side
 | `export` | File exports (PNG/PDF/JPG/… renders; SVG canvas preview stays on) |
 | `data` | Database/REST data-source queries |
 | `library` | Saving documents and templates to the library |
-| `qz` | QZ Tray signing |
 
 New sign-ups default to everything **except** `plugins` (plugin code runs in the
 browser, so it is opt-in). Administrators always have full access and cannot be

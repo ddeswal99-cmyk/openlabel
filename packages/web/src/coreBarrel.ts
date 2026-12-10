@@ -21,8 +21,8 @@ export { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap
 export { bitmapCacheKey, needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL, undrawableReason, unknownObjectTypes } from '../../core/dist/printer-languages.js';
 // Plugin registries: the same module instances the lazily loaded renderer reads.
 export {
-  ensurePluginsFor, getObjectType, isBuiltinObjectType, isKnownObjectType, listObjectTypes, loadedPluginVersion, missingPlugins,
-  objectTypeDefaults, onRegistryChange, pluginIdOf, registryChanged, registryVersion, setPluginLoader, syncRequires,
+  ensurePluginsFor, getObjectType, getPrintTransport, isBuiltinObjectType, isKnownObjectType, listObjectTypes, loadedPluginVersion, missingPlugins,
+  objectTypeDefaults, onRegistryChange, pluginIdOf, registeredTransports, registryChanged, registryVersion, setPluginLoader, syncRequires,
 } from '../../core/dist/registry.js';
 export { CorePluginHost, corePluginData } from '../../core/dist/plugin-host.js';
 
@@ -30,4 +30,5 @@ export type {
   BarcodeObject, Bitmap1, DataSource, FormDef, FormField, FormValues, ImageObject, InterpolateContext,
   LabelDocument, LabelObject, MediaType, ObjectRule, RenderFormat, RenderOptions, ShapeKind, ShapeObject, Side,
   StockPreset, SymbolObject, TableObject, TextObject, Unit, PropertySchema, RegisteredObjectType, CorePluginData,
+  PrintTransportDef, PrintTransportJob, TransportPanelHost, TransportRender,
 } from '../../core/dist/index.js';

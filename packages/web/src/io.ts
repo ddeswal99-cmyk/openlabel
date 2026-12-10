@@ -146,7 +146,7 @@ export type PrinterLanguageFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2';
 
 /**
  * Render one record to raw printer-language bytes in the browser (native commands plus
- * rasterised bitmap objects). Shared by file export and QZ Tray printing. Anything the
+ * rasterised bitmap objects). Shared by file export and plugin print transports. Anything the
  * language cannot reproduce is refused, not dropped.
  */
 export async function buildPrinterBytes(

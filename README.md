@@ -75,7 +75,7 @@ sources and webhooks must be allow-listed with `OPENLABEL_REST_HOSTS`.
 
 Served deployments also get **user accounts** by default: sign-up/sign-in with server-side
 sessions, a seeded `admin` whose temporary password is printed on first run, and per-user
-roles plus feature switches (plugins, printing, exports, data sources, library, QZ) managed
+roles plus feature switches (plugins, printing, exports, data sources, library) managed
 by admins in the UI or via `openlabel user …`. Legacy `OPENLABEL_TOKENS` bearer tokens keep
 working alongside. See [Users](docs/USERS.md).
 

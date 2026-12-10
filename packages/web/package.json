@@ -13,7 +13,6 @@
     "@openlabel/core": "*",
     "@openlabel/plugin-api": "*",
     "preact": "^11.3.0",
-    "qz-tray": "^2.3.0",
     "zustand": "^5.0.0"
   },
   "devDependencies": {

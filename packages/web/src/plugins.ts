@@ -71,7 +71,7 @@ export function retryPluginLoad(id: string): Promise<void> {
 export function initPluginRuntime(c: DeclarativeContributions): void {
   if (browserSafeMode()) return;
   const urls = new Map(c.coreModules.map((m) => [m.pluginId, m]));
-  const ids = new Set<string>([...c.objectTypes, ...c.symbols, ...c.gs1Ais].map((x) => x.pluginId));
+  const ids = new Set<string>([...c.objectTypes, ...c.symbols, ...c.gs1Ais, ...(c.printTransports ?? [])].map((x) => x.pluginId));
   for (const m of c.coreModules) ids.add(m.pluginId);
   const names: Record<string, { version: string; name: string; hasCode: boolean }> = {};
   for (const id of ids) {

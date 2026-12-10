@@ -3,12 +3,11 @@ import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDoc
 import { ApiError, api, printSubmit, readLocal, reloadApp, removeLocal, repairMargins, storedToken, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
-import { disconnectQz, getQzPrinterStatus, launchQzTray, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
-import { QZ_DEMO_CERTIFICATE_PEM, QZ_DEMO_PRIVATE_KEY_PEM } from '../qzDemo';
-import { QZ_DEMO_CHAIN_PEM } from '../qzDemoChain';
+import { availableTransports, ensureTransport, isPluginTransportId, normalizeTransportId, transportRender } from '../transports';
+import type { PrintTransportDef } from '@openlabel/core';
 import { Field, Icon, Modal, NumberField, Select, TextField, Toggle } from '../ui';
 
-type Transport = 'tcp' | 'cups' | 'windows' | 'file' | 'qz';
+type Transport = string;
 type PFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
 
 const saved = <T,>(key: string, fallback: T): T => {
@@ -202,9 +201,12 @@ export function PrintDialog() {
   const s = useStore.getState;
   const t = useT();
   const records = useStore((st) => st.records);
-  const [cfg, setCfg] = useState(saved('openlabel:print', {
-    transport: 'tcp' as Transport, format: 'zpl' as PFormat, host: '', port: 9100, printer: '', path: '', backup: '', dpi: 203,
-  }));
+  const [cfg, setCfg] = useState(() => {
+    const c = saved('openlabel:print', {
+      transport: 'tcp' as Transport, format: 'zpl' as PFormat, host: '', port: 9100, printer: '', path: '', backup: '', dpi: 203,
+    });
+    return { ...c, transport: normalizeTransportId(String(c.transport)) };
+  });
   const [copies, setCopies] = useState(1);
   const [scope, setScope] = useState<'current' | 'all' | 'source'>('current');
   const [system, setSystem] = useState<{ names: string[]; platform: string }>({ names: [], platform: 'linux' });
@@ -214,22 +216,37 @@ export function PrintDialog() {
   const [needPassword, setNeedPassword] = useState(false);
   const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
   const checkSeq = useRef(0);
-  const launchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => { if (launchTimer.current) clearTimeout(launchTimer.current); }, []);
-  const [qzSettings, setQzSettings] = useState<QzSettings>(() => loadQzSettings());
-  const [qzPrinters, setQzPrinters] = useState<string[]>([]);
-  const [qzStatus, setQzStatus] = useState('Not connected');
-  const [qzBusy, setQzBusy] = useState(false);
-  const updQz = (p: Partial<QzSettings>) => {
-    checkSeq.current++; // QZ settings edits invalidate an in-flight status answer, like cfg edits
-    setQzSettings((prev) => { const next = { ...prev, ...p }; saveQzSettings(next); return next; });
-  };
+  const cfgRef = useRef(cfg);
+  cfgRef.current = cfg;
+  const [transportDef, setTransportDef] = useState<PrintTransportDef | undefined>(undefined);
+  const panelRef = useRef<HTMLDivElement>(null);
   // Any config edit invalidates an in-flight printer check (its answer names the old host/port).
   const up = (p: Partial<typeof cfg>) => { checkSeq.current++; setCfg((prev) => ({ ...prev, ...p })); };
-  /** Fill in a learned default printer without overwriting one the user picked meanwhile. */
-  const setDefaultPrinter = (name?: string) => { if (name) setCfg((prev) => (prev.printer ? prev : { ...prev, printer: name })); };
   const sysTransport: Transport = system.platform === 'win32' ? 'windows' : 'cups';
-  const active: Transport = cfg.transport === 'cups' || cfg.transport === 'windows' ? sysTransport : cfg.transport;
+  const active: Transport = cfg.transport === 'cups' || cfg.transport === 'windows' ? sysTransport : normalizeTransportId(cfg.transport);
+  const isPlugin = isPluginTransportId(active);
+  // Re-render when the server's transport contributions arrive/change.
+  useStore((st) => st.plugins.printTransports);
+
+  // Load the selected plugin transport's code (once), then mount its settings panel.
+  useEffect(() => {
+    if (!isPlugin) { setTransportDef(undefined); return; }
+    let live = true;
+    void ensureTransport(active).then((d) => { if (live) setTransportDef(d); });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+  useEffect(() => {
+    const el = panelRef.current;
+    if (!el || !transportDef?.mountSettings) return;
+    const cleanup = transportDef.mountSettings(el, {
+      get printer() { return cfgRef.current.printer; },
+      setPrinter: (name) => up({ printer: name }),
+      toast: (text, kind) => s().toast(text, kind),
+    });
+    return () => { if (typeof cleanup === 'function') cleanup(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transportDef]);
 
   useEffect(() => {
     let live = true;
@@ -249,51 +266,10 @@ export function PrintDialog() {
     } catch (e) { done({ ok: false, text: (e as Error).message }); }
   };
 
-  const connectQz = async () => {
-    if (qzBusy) return;
-    setQzBusy(true);
-    setQzStatus('Connecting… (click Allow in QZ Tray if prompted)');
-    try {
-      let version: string;
-      try {
-        version = await qzVersion(qzSettings);
-      } catch (e) {
-        setQzStatus(`Error: ${(e as Error).message}`);
-        return;
-      }
-      try {
-        const list = await listQzPrinters(qzSettings);
-        setQzPrinters(list.names);
-        setDefaultPrinter(list.defaultPrinter);
-        setQzStatus(`Connected · QZ Tray ${version}${list.names.length ? ` · ${list.names.length} printer(s)` : ' · no printers found'}`);
-      } catch (e) {
-        setQzStatus(`Connected · QZ Tray ${version} — printer list failed (${(e as Error).message}). Click Allow in QZ Tray if prompted, then Connect again.`);
-      }
-    } finally { setQzBusy(false); }
-  };
-
-  // Opening the dialog with QZ already selected must connect (and list printers) without
-  // waiting for a segment click — otherwise the dropdown sits on "System default" forever.
-  const initialTransport = active;
-  useEffect(() => {
-    if (initialTransport === 'qz') void connectQz();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  /** Merge a printer name learned from a successful call (status/test) into the dropdown. */
-  const mergeQzPrinter = (name?: string) => {
-    if (name) setQzPrinters((prev) => (prev.includes(name) ? prev : [...prev, name]));
-  };
-  /** Re-list printers in the background (e.g. after the user allows the trust prompt). */
-  const refreshQzList = () => {
-    void listQzPrinters(qzSettings).then((l) => {
-      setQzPrinters(l.names);
-      setDefaultPrinter(l.defaultPrinter);
-    }).catch(() => undefined);
-  };
-
-  const submitQz = async () => {
+  const submitPluginTransport = async () => {
     if (busy) return;
+    const def = transportDef ?? (await ensureTransport(active));
+    if (!def) { s().toast('Print transport plugin could not be loaded', 'error'); return; }
     setBusy(true);
     printSubmit.inFlight = true;
     writeLocal('openlabel:print', JSON.stringify(cfg));
@@ -308,20 +284,17 @@ export function PrintDialog() {
         recs = scope === 'all' ? st.records : [st.records[st.activeRecord] ?? {}];
       }
       const merged = recs.map((r) => ({ ...(st.doc.defaults ?? {}), ...r }));
-      const result = await printViaQz({ doc: st.doc, format: cfg.format, printer: cfg.printer, copies, dpi: cfg.dpi, records: merged, settings: qzSettings });
-      mergeQzPrinter(result.printer);
-      setDefaultPrinter(result.printer);
-      st.toast(`Printed ${result.labels} label(s) → QZ Tray: ${result.printer}`, 'success');
+      const result = await def.print({ doc: st.doc, format: cfg.format, printer: cfg.printer, copies, dpi: cfg.dpi, records: merged, render: transportRender() });
+      st.toast(`Printed ${result.labels} label(s) \u2192 ${def.label}: ${result.printer}`, 'success');
       st.set({ dialog: null });
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); st.toast('This label needs its print password', 'error'); }
-      else st.toast(`Print failed: ${(e as Error).message}`, 'error');
+      st.toast(`Print failed: ${(e as Error).message}`, 'error');
     } finally { setBusy(false); printSubmit.inFlight = false; }
   };
 
   const submit = async () => {
     if (busy) return;
-    if (active === 'qz') return submitQz();
+    if (isPlugin) return submitPluginTransport();
     setBusy(true);
     printSubmit.inFlight = true;
     writeLocal('openlabel:print', JSON.stringify(cfg));
@@ -358,8 +331,11 @@ export function PrintDialog() {
       <button class="btn primary" disabled={busy || (active === 'tcp' && !cfg.host)} onClick={submit}><Icon name="print" size={15} /> {busy ? '…' : t('Print')}</button>
     </>}>
       <div class="seg wide" role="group" aria-label={t('Printer')}>
-        {([['tcp', t('Network printer')], [sysTransport, t('System printer')], ['qz', 'QZ Tray'], ['file', t('Save to file')]] as const).map(([v, l]) => (
-          <button key={v} class={active === v ? 'active' : ''} onClick={() => { up({ transport: v as Transport }); setCheck(null); if (v === 'qz') void connectQz(); }}>{l}</button>
+        {([['tcp', t('Network printer')], [sysTransport, t('System printer')], ['file', t('Save to file')]] as const).map(([v, l]) => (
+          <button key={v} class={active === v ? 'active' : ''} aria-pressed={active === v} onClick={() => { up({ transport: v as Transport }); setCheck(null); }}>{l}</button>
+        ))}
+        {availableTransports().map((tr) => (
+          <button key={tr.id} class={active === tr.id ? 'active' : ''} aria-pressed={active === tr.id} title={`Via the ${tr.pluginId} plugin`} onClick={() => { up({ transport: tr.id }); setCheck(null); }}>{tr.label}</button>
         ))}
       </div>
       <div class="grid2">
@@ -399,107 +375,9 @@ export function PrintDialog() {
           </div>
         </>
       )}
-      {active === 'qz' && (
-        <>
-          <div class="grid2">
-            <Field label="Printer (QZ Tray)">
-              <select value={cfg.printer} aria-label="QZ printer" onChange={(e) => up({ printer: (e.target as HTMLSelectElement).value })}>
-                <option value="">{qzPrinters.length ? 'System default' : 'System default — connect to list printers'}</option>
-                {cfg.printer && !qzPrinters.includes(cfg.printer) && <option value={cfg.printer}>{cfg.printer} (custom)</option>}
-                {qzPrinters.map((p) => <option key={p} value={p}>{p}</option>)}
-              </select>
-            </Field>
-            <Field label="Backup printer (optional)">
-              <select value={qzSettings.backupPrinter} aria-label="QZ backup printer" onChange={(e) => updQz({ backupPrinter: (e.target as HTMLSelectElement).value })}>
-                <option value="">(none)</option>
-                {qzSettings.backupPrinter && !qzPrinters.includes(qzSettings.backupPrinter) && <option value={qzSettings.backupPrinter}>{qzSettings.backupPrinter} (custom)</option>}
-                {qzPrinters.map((p) => <option key={p} value={p}>{p}</option>)}
-              </select>
-            </Field>
-          </div>
-          <div class="btn-row">
-            <button class="btn small" disabled={qzBusy || busy} onClick={() => void connectQz()}>{qzBusy ? 'Connecting…' : 'Connect to QZ Tray'}</button>
-            <button class="btn small" disabled={qzBusy || busy} onClick={() => { launchQzTray(); setQzStatus('Launching QZ Tray…'); if (launchTimer.current) clearTimeout(launchTimer.current); launchTimer.current = setTimeout(() => void connectQz(), 1500); }}>Launch QZ Tray</button>
-            <button class="btn small" disabled={qzBusy || busy} onClick={async () => { if (qzBusy || busy) return; if (launchTimer.current) clearTimeout(launchTimer.current); setQzBusy(true); try { await disconnectQz(); setQzPrinters([]); setQzStatus('Disconnected'); } finally { setQzBusy(false); } }}>Disconnect</button>
-            <button class="btn small" disabled={qzBusy || busy} onClick={async () => {
-              if (qzBusy || busy) return;
-              setQzBusy(true);
-              try {
-                const name = await qzTestPrint(qzSettings, cfg.printer);
-                mergeQzPrinter(name);
-                setDefaultPrinter(name);
-                refreshQzList();
-                s().toast(`Test label sent → ${name}`, 'success');
-              }
-              catch (e) { s().toast(`Test failed: ${(e as Error).message}`, 'error'); }
-              finally { setQzBusy(false); }
-            }}>Print test label</button>
-            <button class="btn small" disabled={qzBusy || busy} onClick={async () => {
-              if (qzBusy || busy) return;
-              const seq = ++checkSeq.current;
-              setQzBusy(true);
-              setCheck(null);
-              try {
-                const res = await getQzPrinterStatus(qzSettings, cfg.printer);
-                if (checkSeq.current !== seq) return; // config edited (or a newer check started) meanwhile
-                setCheck({ ok: !/unavailable/i.test(res.text), text: res.text });
-                // A working status call proves the connection/trust — refresh the list so
-                // the dropdown catches up even if the first connect attempt raced the prompt.
-                if (res.printerName) {
-                  mergeQzPrinter(res.printerName);
-                  setDefaultPrinter(res.printerName);
-                }
-                refreshQzList();
-              }
-              catch (e) { if (checkSeq.current === seq) setCheck({ ok: false, text: (e as Error).message }); }
-              finally { setQzBusy(false); }
-            }}>Check printer status</button>
-            <span class={check ? (check.ok ? 'ok-text' : 'warn') : 'hint'} role="status">{check ? `${check.ok ? '● ' : '▲ '}${check.text}` : qzStatus}</span>
-          </div>
-          <div class="btn-row tight" style="margin-top:2px">
-            <Toggle label="Spool each label (ZPL/TSPL)" checked={qzSettings.spool} onChange={(v) => updQz({ spool: v })} />
-            <Toggle label="Force raw (bypass driver, Linux/macOS)" checked={qzSettings.forceRaw} onChange={(v) => updQz({ forceRaw: v })} />
-          </div>
-          <details class="settings">
-            <summary>QZ Tray certificate &amp; signing</summary>
-            <div class="grid2">
-              <Select label="Certificate" value={qzSettings.certMode} options={[['none', 'None — QZ Tray prompts'], ['pem', 'Paste certificate (PEM)'], ['url', 'Fetch certificate URL']]} onChange={(v) => updQz({ certMode: v as QzSettings['certMode'] })} />
-              <Select label="Signing" value={qzSettings.signMode} options={[['none', 'None — prompt each print'], ['local', 'Private key in this browser (dev)'], ['server', 'Signing server (recommended)']]} onChange={(v) => updQz({ signMode: v as QzSettings['signMode'] })} />
-              <Select label="Signature algorithm" value={qzSettings.algorithm} options={[['SHA512', 'SHA-512'], ['SHA256', 'SHA-256'], ['SHA1', 'SHA-1 (QZ 2.0)']]} onChange={(v) => updQz({ algorithm: v as QzSettings['algorithm'] })} />
-              <TextField label="QZ Tray host" value={qzSettings.host} placeholder="localhost" onChange={(v) => updQz({ host: v })} />
-            </div>
-            {qzSettings.certMode === 'pem' && (
-              <Field label="Certificate PEM (public)" wide>
-                <textarea class="mono" rows={5} value={qzSettings.certPem} placeholder="-----BEGIN CERTIFICATE-----" onInput={(e) => updQz({ certPem: (e.target as HTMLTextAreaElement).value })} />
-              </Field>
-            )}
-            {qzSettings.certMode === 'url' && <TextField label="Certificate URL (digital-certificate.txt)" value={qzSettings.certUrl} onChange={(v) => updQz({ certUrl: v })} mono wide placeholder="/api/qz/cert" />}
-            {qzSettings.signMode === 'local' && (
-              <>
-                <Field label="Private key PEM — stored only in this browser" wide>
-                  <textarea class="mono" rows={5} value={qzSettings.privateKeyPem} placeholder="-----BEGIN PRIVATE KEY-----" onInput={(e) => updQz({ privateKeyPem: (e.target as HTMLTextAreaElement).value })} />
-                </Field>
-                <p class="warn">Dev/demo only: a private key in the browser can be copied by anyone who opens this page. For production use signing-server mode and keep the key on the server.</p>
-              </>
-            )}
-            {qzSettings.signMode === 'server' && (
-              <div class="grid2">
-                <TextField label="Sign URL (?request=…&alg=… → base64 signature)" value={qzSettings.signUrl} onChange={(v) => updQz({ signUrl: v })} mono wide placeholder="/api/qz/sign" />
-              </div>
-            )}
-            <div class="btn-row">
-              <button class="btn small" onClick={() => { updQz({ certMode: 'pem', certPem: QZ_DEMO_CHAIN_PEM, signMode: 'none' }); s().toast('QZ demo certificate chain loaded (same as demo.qz.io)', 'info'); }}>Use QZ demo certificate chain</button>
-              <button class="btn small" onClick={() => { updQz({ certMode: 'pem', certPem: QZ_DEMO_CERTIFICATE_PEM, signMode: 'local', privateKeyPem: QZ_DEMO_PRIVATE_KEY_PEM, algorithm: 'SHA512' }); s().toast('Flask-app demo certificate + key loaded (dev only — the pair is public)', 'info'); }}>Use Flask-app demo cert + key</button>
-              <button class="btn small" onClick={() => {
-                const pem = qzSettings.certMode === 'pem' && qzSettings.certPem.trim() ? qzSettings.certPem.trim() : QZ_DEMO_CHAIN_PEM;
-                download(new Blob([pem], { type: 'text/plain' }), 'digital-certificate.txt');
-              }}>Download certificate (.txt)</button>
-              {qzSettings.signMode === 'server' && <button class="btn small" onClick={() => updQz({ signUrl: '/api/qz/sign' })}>Use OpenLabel signing server</button>}
-            </div>
-            <p class="hint">QZ printing happens in this browser: server automations and print-password checks do not run. For silent (prompt-free) printing QZ Tray must trust your certificate — install it in QZ Tray (Site Manager / override.crt) or use QZ's demo certificate, which it trusts on the machine where it was issued.</p>
-          </details>
-        </>
-      )}
+      {isPlugin && (transportDef?.mountSettings
+        ? <div ref={panelRef} />
+        : <p class="hint">{transportDef ? 'This transport has no settings panel.' : 'Loading print transport\u2026'}</p>)}
       {needPassword && <Field label="Print password" wide><input type="password" autoFocus autoComplete="off" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} /></Field>}
     </Modal>
   );

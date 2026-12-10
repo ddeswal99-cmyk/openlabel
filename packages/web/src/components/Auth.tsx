@@ -15,7 +15,6 @@ const FEATURES: { key: string; label: string }[] = [
   { key: 'export', label: 'Export (PNG/PDF/…)' },
   { key: 'data', label: 'Data sources' },
   { key: 'library', label: 'Library (save documents)' },
-  { key: 'qz', label: 'QZ Tray signing' },
 ];
 const ALL_ON: Record<string, boolean> = Object.fromEntries(FEATURES.map((f) => [f.key, true]));
 const SIGNUP_DEFAULTS: Record<string, boolean> = { ...ALL_ON, plugins: false };
