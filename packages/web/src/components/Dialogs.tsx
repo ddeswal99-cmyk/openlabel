@@ -200,16 +200,33 @@ export function PrintDialog() {
 
   const connectQz = async () => {
     setQzBusy(true);
-    setQzStatus('Connecting…');
+    setQzStatus('Connecting… (click Allow in QZ Tray if prompted)');
     try {
-      const [version, list] = await Promise.all([qzVersion(qzSettings), listQzPrinters(qzSettings)]);
-      setQzPrinters(list.names);
-      if (!cfg.printer && list.defaultPrinter) up({ printer: list.defaultPrinter });
-      setQzStatus(`Connected · QZ Tray ${version}${list.names.length ? ` · ${list.names.length} printer(s)` : ' · no printers found'}`);
-    } catch (e) {
-      setQzStatus(`Error: ${(e as Error).message}`);
+      let version: string;
+      try {
+        version = await qzVersion(qzSettings);
+      } catch (e) {
+        setQzStatus(`Error: ${(e as Error).message}`);
+        return;
+      }
+      try {
+        const list = await listQzPrinters(qzSettings);
+        setQzPrinters(list.names);
+        if (!cfg.printer && list.defaultPrinter) up({ printer: list.defaultPrinter });
+        setQzStatus(`Connected · QZ Tray ${version}${list.names.length ? ` · ${list.names.length} printer(s)` : ' · no printers found'}`);
+      } catch (e) {
+        setQzStatus(`Connected · QZ Tray ${version} — printer list failed (${(e as Error).message}). Click Allow in QZ Tray if prompted, then Connect again.`);
+      }
     } finally { setQzBusy(false); }
   };
+
+  // Opening the dialog with QZ already selected must connect (and list printers) without
+  // waiting for a segment click — otherwise the dropdown sits on "System default" forever.
+  const initialTransport = active;
+  useEffect(() => {
+    if (initialTransport === 'qz') void connectQz();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const submitQz = async () => {
     setBusy(true);
@@ -310,7 +327,7 @@ export function PrintDialog() {
           <div class="grid2">
             <Field label="Printer (QZ Tray)">
               <select value={cfg.printer} aria-label="QZ printer" onChange={(e) => up({ printer: (e.target as HTMLSelectElement).value })}>
-                <option value="">System default</option>
+                <option value="">{qzPrinters.length ? 'System default' : 'System default — connect to list printers'}</option>
                 {cfg.printer && !qzPrinters.includes(cfg.printer) && <option value={cfg.printer}>{cfg.printer} (custom)</option>}
                 {qzPrinters.map((p) => <option key={p} value={p}>{p}</option>)}
               </select>

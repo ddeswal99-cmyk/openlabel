@@ -16,6 +16,7 @@ import { sheetGrid, type LabelDocument } from '@openlabel/core';
 import { readLocal, writeLocal } from './store';
 import { buildPdfBytes, buildPngBytes, buildPrinterBytes, type PrinterLanguageFormat } from './io';
 import { bytesToBase64, signWithPrivateKeyPem, type QzSignAlgorithm } from './qzSign';
+import { QZ_DEMO_CERTIFICATE_PEM } from './qzDemo';
 import type { QzTrayApi } from 'qz-tray';
 
 export type QzCertMode = 'none' | 'pem' | 'url';
@@ -41,8 +42,11 @@ export interface QzSettings {
 }
 
 export const QZ_DEFAULT_SETTINGS: QzSettings = {
-  certMode: 'none',
-  certPem: '',
+  // Default to the Flask-app/QZ demo certificate: presenting a certificate at connect
+  // (like the Flask app does) keeps the tray session open; with none configured some
+  // tray builds close the connection right after the certificate exchange.
+  certMode: 'pem',
+  certPem: QZ_DEMO_CERTIFICATE_PEM,
   certUrl: '/api/qz/cert',
   signMode: 'none',
   privateKeyPem: '',
@@ -62,8 +66,8 @@ export function loadQzSettings(): QzSettings {
     const str = (v: unknown, fallback: string) => (typeof v === 'string' ? v : fallback);
     const merged: QzSettings = {
       ...QZ_DEFAULT_SETTINGS,
-      certMode: parsed.certMode === 'pem' || parsed.certMode === 'url' ? parsed.certMode : 'none',
-      certPem: str(parsed.certPem, ''),
+      certMode: parsed.certMode === 'pem' || parsed.certMode === 'url' || parsed.certMode === 'none' ? parsed.certMode : QZ_DEFAULT_SETTINGS.certMode,
+      certPem: str(parsed.certPem, QZ_DEMO_CERTIFICATE_PEM),
       certUrl: str(parsed.certUrl, QZ_DEFAULT_SETTINGS.certUrl),
       signMode: parsed.signMode === 'local' || parsed.signMode === 'server' ? parsed.signMode : 'none',
       privateKeyPem: str(parsed.privateKeyPem, ''),
@@ -133,6 +137,10 @@ function applySecurity(qz: QzTrayApi, s: QzSettings): void {
       if (!res.ok) throw new Error(`Certificate HTTP ${res.status}`);
       return res.text();
     });
+  } else {
+    // Explicitly clear any handler from an earlier configuration in this session:
+    // rejecting makes the library fall back to a null certificate (prompt per call).
+    qz.security.setCertificatePromise(async () => { throw new Error('No QZ certificate configured'); });
   }
   if (s.signMode === 'local') {
     if (!s.privateKeyPem.trim()) throw new Error('QZ signing mode is "local" but no private key is configured (Settings in the Print dialog)');
@@ -174,10 +182,20 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
     applySecurity(qz, s);
     appliedSecurityKey = key;
     try {
-      await qz.websocket.connect({ host: s.host.trim() || 'localhost', retries: 1, delay: 1 });
+      // Bounded: certificate exchange can wait on the tray's trust prompt, which would
+      // otherwise leave the dialog on "Connecting…" forever.
+      await withTimeout(
+        qz.websocket.connect({ host: s.host.trim() || 'localhost', retries: 1, delay: 1 }),
+        15_000,
+        'Connection timed out — click Allow in QZ Tray if prompted, then Connect again',
+      );
     } catch (e) {
       appliedSecurityKey = '';
-      throw new Error(`Could not connect to QZ Tray at ${s.host || 'localhost'} — is QZ Tray running on this computer? (https://qz.io/download) ${e instanceof Error ? e.message : String(e)}`);
+      const raw = e instanceof Error ? e.message : String(e);
+      const hint = /blocked|closed|timed out/i.test(raw)
+        ? ' QZ Tray may be waiting for you to Allow this site/certificate in its window (or it rejected the certificate) — approve it there, or configure your own certificate in Settings, then Connect again.'
+        : '';
+      throw new Error(`Could not connect to QZ Tray at ${s.host || 'localhost'} — is QZ Tray running on this computer? (https://qz.io/download) ${raw}.${hint}`);
     }
     return qz;
   })();
@@ -192,17 +210,27 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
 export async function disconnectQz(): Promise<void> {
   const qz = await loadQz().catch(() => undefined);
   appliedSecurityKey = '';
-  if (qz?.websocket.isActive()) await qz.websocket.disconnect().catch(() => undefined);
+  // Unconditional: disconnect() also handles the CONNECTING state, which isActive() misses.
+  if (qz) await qz.websocket.disconnect().catch(() => undefined);
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
+  return Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(message)), ms))]);
 }
 
 export interface QzPrinterList { names: string[]; defaultPrinter?: string }
 
 export async function listQzPrinters(s: QzSettings): Promise<QzPrinterList> {
   const qz = await ensureQzConnected(s);
-  const found = await qz.printers.find();
-  const names = (Array.isArray(found) ? found : [found]).filter((n): n is string => typeof n === 'string');
+  // A pending trust prompt makes find() hang — bound it and say so, instead of leaving
+  // the dialog on "Connecting…" with an empty printer list forever.
+  const found = await withTimeout(qz.printers.find(), 20_000, 'Printer list timed out — click Allow in QZ Tray if prompted, then Connect again');
+  const names = [...new Set((Array.isArray(found) ? found : [found]).filter((n): n is string => typeof n === 'string'))];
   let defaultPrinter: string | undefined;
-  try { defaultPrinter = await qz.printers.getDefault(); } catch { /* older tray versions */ }
+  try {
+    const d = await withTimeout(qz.printers.getDefault(), 3000, 'getDefault timed out');
+    if (typeof d === 'string' && d) defaultPrinter = d;
+  } catch { /* optional: older tray versions, or a second prompt we decline to wait on */ }
   return { names, defaultPrinter };
 }
 
