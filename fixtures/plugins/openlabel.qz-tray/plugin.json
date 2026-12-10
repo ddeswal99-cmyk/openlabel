@@ -19,8 +19,8 @@
   "configuration": {
     "title": "QZ Tray signing",
     "properties": {
-      "certificate": { "type": "string", "format": "multiline", "maxLength": 10000, "description": "Public certificate PEM served to browsers at /cert for setCertificatePromise (generate a pair at qz.io/docs/generate-certificate). Leave empty to serve none.", "order": 1 },
-      "privateKey": { "type": "string", "secret": true, "format": "multiline", "description": "RSA private key PEM used by /sign. Write-only: stored 0600 and never shown again. The key never leaves the server.", "order": 2 }
+      "certificate": { "type": "string", "format": "multiline", "maxLength": 10000, "description": "Public certificate PEM served to browsers at /cert for setCertificatePromise (generate a pair at qz.io/docs/generate-certificate). Leave empty to serve none — or set OPENLABEL_QZ_CERTIFICATE_PATH.", "order": 1 },
+      "privateKey": { "type": "string", "secret": true, "format": "multiline", "description": "RSA private key PEM used by /sign. Write-only: stored 0600 and never shown again. The key never leaves the server. Leave empty to fall back to OPENLABEL_QZ_PRIVATE_KEY_PATH.", "order": 2 }
     }
   }
 }

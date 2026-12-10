@@ -330,6 +330,26 @@ describe('recheck 5 hardening', () => {
   });
 });
 
+describe('feature migration', () => {
+  it('a legacy qz:true switch migrates to plugins access on load (QZ is a plugin now)', async () => {
+    const dir = tmp();
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(join(dir, 'users.json'), JSON.stringify({
+      version: 1, settings: { signupMode: 'open' }, sessions: [],
+      users: [{
+        id: 'u1', username: 'legacy', passwordHash: 'scrypt$00$00', role: 'operator', status: 'active',
+        features: { plugins: false, printing: true, export: true, data: true, library: true, qz: true },
+        mustChangePassword: false, failedAttempts: 0, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+      }],
+    }));
+    const { UserStore } = await import('../src/users.js');
+    const store = new UserStore(dir);
+    const legacy = store.list().find((u) => u.username === 'legacy');
+    expect(legacy?.features.plugins).toBe(true);
+    expect(legacy?.features).not.toHaveProperty('qz');
+  });
+});
+
 describe('persistence', () => {
   it('accounts survive a restart and sessions keep working', async () => {
     const dir = tmp();

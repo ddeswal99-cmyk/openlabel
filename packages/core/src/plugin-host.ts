@@ -10,7 +10,7 @@ import { DisposableStore, type DeclarativeContributions } from '@openlabel/plugi
 import { registerGs1Ais } from './gs1.js';
 import { registerSymbols } from './shapes.js';
 import {
-  defineObjectType, getObjectType, markPluginLoaded, registerPrintTransport, setObjectTypeRenderer,
+  defineObjectType, getObjectType, getPrintTransport, markPluginLoaded, registerPrintTransport, setObjectTypeRenderer,
   type Disposable, type ObjectTypeRenderer, type PrintTransportDef, type PropertySchema,
 } from './registry.js';
 
@@ -22,6 +22,7 @@ export interface CorePluginData {
   objectTypes: DeclarativeContributions['objectTypes'];
   symbols: DeclarativeContributions['symbols'];
   gs1Ais: DeclarativeContributions['gs1Ais'];
+  printTransports: DeclarativeContributions['printTransports'];
   /** Whether the plugin has a `main.core` entry to activate. */
   hasCode: boolean;
 }
@@ -33,6 +34,7 @@ export function corePluginData(c: DeclarativeContributions, ids: Iterable<string
     objectTypes: c.objectTypes.filter((o) => o.pluginId === id),
     symbols: c.symbols.filter((s) => s.pluginId === id),
     gs1Ais: c.gs1Ais.filter((a) => a.pluginId === id),
+    printTransports: c.printTransports?.filter((tr) => tr.pluginId === id) ?? [],
   }));
 }
 
@@ -127,12 +129,18 @@ export class CorePluginHost {
             },
           },
           transports: {
-            register: (localId, def) => store.add(registerPrintTransport(data.id, localId, def)),
+            register: (localId, def) => {
+              const qualified = `${data.id}:${localId}`;
+              if (!data.printTransports.some((tr) => tr.id === qualified)) throw new Error(`print transport "${localId}" is not declared in contributes.printTransports`);
+              return store.add(registerPrintTransport(data.id, localId, def));
+            },
           },
         };
         await withTimeout(Promise.resolve(module.activate(ctx)), timeoutMs, `Activating ${data.id}`);
         const missing = data.objectTypes.filter((o) => !getObjectType(o.type)?.renderer).map((o) => o.type);
         if (missing.length) this.logger(data.id).warn(`declared object types without a renderer: ${missing.join(', ')}`);
+        const unregistered = data.printTransports.filter((tr) => !getPrintTransport(tr.id)).map((tr) => tr.id);
+        if (unregistered.length) this.logger(data.id).warn(`declared print transports never registered: ${unregistered.join(', ')}`);
       }
       store.add(markPluginLoaded(data.id, data.version, data.name));
       if (this.inflight.get(data.id)?.token !== token) { store.dispose(); return; } // unload() ran while this load was in flight

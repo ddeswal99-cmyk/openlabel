@@ -3,6 +3,18 @@
 // private key lives in this plugin's settings (secret, stored 0600, never returned by
 // the API) — set certificate + privateKey under Plugins → QZ Tray printing → Settings.
 import { createPrivateKey, createSign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+// Upgrade shim: deployments that pointed the old built-in integration at env files keep
+// working — plugin settings win, the OPENLABEL_QZ_* file env vars are the fallback.
+const envPem = (path) => {
+  if (!path) return undefined;
+  try { return readFileSync(path, 'utf8'); } catch { return undefined; }
+};
+const configuredCert = (ctx) => {
+  const v = ctx.config.get('certificate');
+  return (typeof v === 'string' && v.trim()) ? v : envPem(process.env.OPENLABEL_QZ_CERTIFICATE_PATH);
+};
 
 const DIGEST_HEX = { SHA1: 40, SHA256: 64, SHA512: 128 };
 
@@ -10,7 +22,8 @@ export function activate(ctx) {
   let key;
   let keyPem;
   const currentKey = () => {
-    const pem = ctx.config.get('privateKey');
+    const configured = ctx.config.get('privateKey');
+    const pem = (typeof configured === 'string' && configured.trim()) ? configured : envPem(process.env.OPENLABEL_QZ_PRIVATE_KEY_PATH);
     if (typeof pem !== 'string' || !pem.trim()) return undefined;
     if (pem !== keyPem) {
       keyPem = pem;
@@ -43,8 +56,8 @@ export function activate(ctx) {
     {
       method: 'GET', path: '/cert', role: 'operator',
       handler: (req, reply) => {
-        const cert = ctx.config.get('certificate');
-        if (typeof cert !== 'string' || !cert.trim()) throw ctx.error(404, 'No QZ certificate configured (set the plugin\u2019s certificate in Plugins \u2192 Settings)');
+        const cert = configuredCert(ctx);
+        if (!cert) throw ctx.error(404, 'No QZ certificate configured (set the plugin\u2019s certificate in Plugins \u2192 Settings)');
         reply.type('text/plain; charset=utf-8');
         return cert;
       },

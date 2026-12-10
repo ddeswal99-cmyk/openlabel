@@ -352,6 +352,8 @@ export interface TransportPanelHost {
   /** Write the printer field (e.g. a learned default from the transport's own listing). */
   setPrinter(name: string): void;
   toast(text: string, kind?: 'info' | 'success' | 'error'): void;
+  /** Report an in-flight panel operation (connect/print test) so the dialog can refuse to close mid-flight. */
+  setBusy?(busy: boolean): void;
 }
 
 /** The code half of a plugin print transport (registered by the plugin's browser entry). */

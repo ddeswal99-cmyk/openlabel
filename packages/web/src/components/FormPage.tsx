@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { defaultValues, recordFromForm, validateForm, type FormValues, type LabelDocument, type RenderOptions } from '@openlabel/core';
-import { ApiError, api, readLocal } from '../store';
+import { ApiError, api, readLocal, useStore } from '../store';
 import { availableTransports, ensureTransport, isPluginTransportId, normalizeTransportId, transportRender } from '../transports';
 import { Icon, NumberField } from '../ui';
 import { FormFields } from './FormFields';
@@ -31,6 +31,7 @@ function printerLabel(cfg: PrintCfg): string {
  * and a live preview, then prints with the printer last used in the designer. No design tools.
  */
 export function FormPage({ id }: { id: string }) {
+  useStore((s) => s.plugins.printTransports); // re-render the printer label once contributions land
   const [doc, setDoc] = useState<LabelDocument | null>(null);
   const [status, setStatus] = useState<string>('');
   const [loadError, setLoadError] = useState('');

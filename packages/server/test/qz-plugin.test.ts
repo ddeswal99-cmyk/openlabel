@@ -1,6 +1,6 @@
 /** QZ Tray as a plugin: signing routes, secret config, declarative transport, assets. */
 import { createHash, generateKeyPairSync, verify as cryptoVerify } from 'node:crypto';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -78,5 +78,26 @@ describe('QZ Tray plugin', () => {
     // The old core endpoints are gone.
     expect((await app.inject({ url: '/api/qz/cert', headers: { authorization: 'Bearer o' } })).statusCode).toBe(404);
     await app.close();
+  });
+
+  it('falls back to OPENLABEL_QZ_* env files when plugin settings are empty (upgrade shim)', async () => {
+    const dir = tmp();
+    const certFile = join(dir, 'override.crt');
+    const keyFile = join(dir, 'qz-key.pem');
+    writeFileSync(certFile, CERT_PEM);
+    writeFileSync(keyFile, KEY_PEM);
+    process.env.OPENLABEL_QZ_CERTIFICATE_PATH = certFile;
+    process.env.OPENLABEL_QZ_PRIVATE_KEY_PATH = keyFile;
+    try {
+      const { app, call } = serverWithPlugin();
+      expect((await call('GET', '/api/plugins/openlabel.qz-tray/cert', 'o')).body).toBe(CERT_PEM);
+      const signed = await call('POST', '/api/plugins/openlabel.qz-tray/sign', 'o', { request: sha512hex });
+      expect(signed.statusCode, signed.body).toBe(200);
+      expect(cryptoVerify('RSA-SHA512', Buffer.from(sha512hex), publicKey, Buffer.from(signed.body.trim(), 'base64'))).toBe(true);
+      await app.close();
+    } finally {
+      delete process.env.OPENLABEL_QZ_CERTIFICATE_PATH;
+      delete process.env.OPENLABEL_QZ_PRIVATE_KEY_PATH;
+    }
   });
 });

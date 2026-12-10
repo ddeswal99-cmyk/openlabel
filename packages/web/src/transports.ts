@@ -33,17 +33,32 @@ export function transportRender(): TransportRender {
   };
 }
 
-/** The registered handler for a transport id, loading its plugin's code first if needed. */
+let runtimeInitialized = false;
+
+/** The registered handler for a transport id, loading its plugin's code first if needed.
+ *  Resolves `undefined` (never rejects) when the transport cannot be loaded. */
 export async function ensureTransport(id: string): Promise<PrintTransportDef | undefined> {
   const wanted = normalizeTransportId(id);
   const direct = getPrintTransport(wanted);
   if (direct) return direct;
   const pluginId = wanted.split(':')[0];
   if (!pluginId) return undefined;
-  await loadPluginContributions().catch(() => undefined);
-  // The awaitable runtime loader (pluginHooks.loadPlugin is fire-and-forget for tool clicks).
-  const { loadPlugin } = await import('./plugins');
-  await loadPlugin(pluginId);
+  try {
+    await loadPluginContributions();
+    // The awaitable runtime loader (pluginHooks.loadPlugin is fire-and-forget for tool clicks).
+    const runtime = await import('./plugins');
+    // loadPlugin resolves immediately when its registry map has no entry — that map is
+    // filled by initPluginRuntime, which App triggers from its own contributions load.
+    // Initialize it here too so a print/form opened before that import resolved (slow
+    // chunk) still loads the transport instead of silently no-opping.
+    if (!runtimeInitialized) {
+      runtimeInitialized = true;
+      runtime.initPluginRuntime(useStore.getState().plugins);
+    }
+    await runtime.loadPlugin(pluginId);
+  } catch {
+    return undefined;
+  }
   return getPrintTransport(wanted);
 }
 

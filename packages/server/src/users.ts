@@ -215,7 +215,14 @@ export class UserStore {
         ...u,
         role: ROLES.includes(u.role) ? u.role : 'viewer',
         status: STATUSES.includes(u.status) ? u.status : 'active',
-        features: { ...DEFAULT_FEATURES, ...(isRecord(u.features) ? Object.fromEntries(FEATURE_KEYS.filter((k) => typeof (u.features as Record<string, unknown>)[k] === 'boolean').map((k) => [k, (u.features as Record<string, unknown>)[k]])) : {}) },
+        // Migration: QZ Tray moved from a built-in (own `qz` switch) to a plugin, whose
+        // routes/UI fall under `plugins`. Accounts that had QZ on keep access to it.
+        features: (() => {
+          const raw = isRecord(u.features) ? (u.features as Record<string, unknown>) : {};
+          const features = { ...DEFAULT_FEATURES, ...Object.fromEntries(FEATURE_KEYS.filter((k) => typeof raw[k] === 'boolean').map((k) => [k, raw[k]])) };
+          if (raw.qz === true) features.plugins = true;
+          return features;
+        })(),
         mustChangePassword: u.mustChangePassword === true,
         failedAttempts: Number.isFinite(u.failedAttempts) ? Math.max(0, Math.floor(u.failedAttempts)) : 0,
         createdAt: typeof u.createdAt === 'string' ? u.createdAt : new Date().toISOString(),

@@ -342,6 +342,10 @@ input[type='color'] { width: 44px; height: 32px; padding: 2px; border: 1px solid
 .seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--radius-sm); background: var(--surface-3); margin: 6px 0 12px; flex-wrap: wrap; }
 .seg.wide { display: flex; margin-bottom: 14px; }
 .seg.wide button { flex: 1; }
+/* Print transports: tabs keep their label width and scroll sideways instead of
+   squeezing until button text wraps out of the fixed pill height. */
+.seg.tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.seg.tabs button { flex: 0 0 auto; white-space: nowrap; }
 .seg button {
   min-width: 30px; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: none; cursor: pointer;
   color: var(--text-2); display: inline-grid; place-items: center; transition: background .12s, color .12s;

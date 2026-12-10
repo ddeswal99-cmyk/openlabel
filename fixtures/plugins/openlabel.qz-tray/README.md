@@ -30,6 +30,11 @@ Silent, prompt-free printing needs QZ Tray to trust your site's certificate:
 
 Without signing configured, QZ Tray prompts on every print/connect — that works too.
 
+Upgrading from the built-in integration? If the server was started with
+`OPENLABEL_QZ_CERTIFICATE_PATH` / `OPENLABEL_QZ_PRIVATE_KEY_PATH`, the plugin falls back to
+those files when its settings are empty, so existing setups keep signing until you move the
+PEM contents into the plugin settings.
+
 ## Notes
 
 - `web.mjs` registers the `qz` print transport (browser only; inert on server/CLI).

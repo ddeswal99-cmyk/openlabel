@@ -219,6 +219,8 @@ export function PrintDialog() {
   const cfgRef = useRef(cfg);
   cfgRef.current = cfg;
   const [transportDef, setTransportDef] = useState<PrintTransportDef | undefined>(undefined);
+  const [transportMissing, setTransportMissing] = useState(false);
+  const [pluginBusy, setPluginBusy] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   // Any config edit invalidates an in-flight printer check (its answer names the old host/port).
   const up = (p: Partial<typeof cfg>) => { checkSeq.current++; setCfg((prev) => ({ ...prev, ...p })); };
@@ -230,9 +232,15 @@ export function PrintDialog() {
 
   // Load the selected plugin transport's code (once), then mount its settings panel.
   useEffect(() => {
-    if (!isPlugin) { setTransportDef(undefined); return; }
+    if (!isPlugin) { setTransportDef(undefined); setTransportMissing(false); return; }
     let live = true;
-    void ensureTransport(active).then((d) => { if (live) setTransportDef(d); });
+    setTransportMissing(false);
+    setTransportDef(undefined); // never show the previous transport's panel while this one loads
+    void ensureTransport(active).then((d) => {
+      if (!live) return;
+      setTransportDef(d);
+      if (!d) setTransportMissing(true);
+    }).catch(() => { if (live) { setTransportDef(undefined); setTransportMissing(true); } });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
@@ -243,6 +251,7 @@ export function PrintDialog() {
       get printer() { return cfgRef.current.printer; },
       setPrinter: (name) => up({ printer: name }),
       toast: (text, kind) => s().toast(text, kind),
+      setBusy: (b) => setPluginBusy(b),
     });
     return () => { if (typeof cleanup === 'function') cleanup(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -268,13 +277,16 @@ export function PrintDialog() {
 
   const submitPluginTransport = async () => {
     if (busy) return;
-    const def = transportDef ?? (await ensureTransport(active));
-    if (!def) { s().toast('Print transport plugin could not be loaded', 'error'); return; }
+    // Claim the job synchronously, BEFORE any await: ensureTransport can take a network
+    // round-trip + chunk import, and a second click (or Cancel) in that window must not
+    // start a duplicate print or abandon this one mid-flight.
     setBusy(true);
     printSubmit.inFlight = true;
     writeLocal('openlabel:print', JSON.stringify(cfg));
     const st = s();
     try {
+      const def = transportDef ?? (await ensureTransport(active));
+      if (!def) { st.toast('Print transport plugin could not be loaded', 'error'); return; }
       let recs: Record<string, unknown>[];
       if (scope === 'source') {
         const res = await api<{ records: Record<string, unknown>[] }>('/api/data/query', { document: st.doc });
@@ -324,13 +336,13 @@ export function PrintDialog() {
 
   // Closing while a job runs does not cancel it (the request continues), and a reopened
   // dialog could submit a second job — so the dialog stays put until the job settles.
-  const close = () => { if (!busy) s().set({ dialog: null }); };
+  const close = () => { if (!busy && !pluginBusy) s().set({ dialog: null }); };
   return (
     <Modal title={t('Print')} onClose={close} footer={<>
       <button class="btn" disabled={busy} onClick={close}>{t('Cancel')}</button>
       <button class="btn primary" disabled={busy || (active === 'tcp' && !cfg.host)} onClick={submit}><Icon name="print" size={15} /> {busy ? '…' : t('Print')}</button>
     </>}>
-      <div class="seg wide" role="group" aria-label={t('Printer')}>
+      <div class="seg wide tabs" role="group" aria-label={t('Printer')}>
         {([['tcp', t('Network printer')], [sysTransport, t('System printer')], ['file', t('Save to file')]] as const).map(([v, l]) => (
           <button key={v} class={active === v ? 'active' : ''} aria-pressed={active === v} onClick={() => { up({ transport: v as Transport }); setCheck(null); }}>{l}</button>
         ))}
@@ -338,7 +350,7 @@ export function PrintDialog() {
           <button key={tr.id} class={active === tr.id ? 'active' : ''} aria-pressed={active === tr.id} title={`Via the ${tr.pluginId} plugin`} onClick={() => { up({ transport: tr.id }); setCheck(null); }}>{tr.label}</button>
         ))}
       </div>
-      <div class="grid2">
+      <div class="grid2 stack-narrow">
         {active === 'tcp' && <>
           <TextField label="Printer address" value={cfg.host} placeholder="192.168.1.50" onChange={(v) => { up({ host: v }); setCheck(null); }} />
           <NumberField label="Port" value={cfg.port} step={1} onChange={(v) => up({ port: v })} />
@@ -352,6 +364,7 @@ export function PrintDialog() {
           </Field>
         )}
         {active === 'file' && <TextField label="File name (server output folder)" value={cfg.path} placeholder="label.zpl" onChange={(v) => up({ path: v })} />}
+        {isPlugin && transportDef && !transportDef.mountSettings && <TextField label="Printer" value={cfg.printer} placeholder="(transport default)" onChange={(v) => up({ printer: v })} />}
         <Select<PFormat> label={t('Printer language')} value={cfg.format} onChange={(v) => up({ format: v, ...(v === 'pdf' || v === 'png' ? { dpi: 300 } : {}) })}
           options={[['zpl', 'ZPL (Zebra)'], ['epl', 'EPL2 (Eltron/Zebra)'], ['tspl', 'TSPL (TSC, Xprinter…)'], ['tspl2', 'TSPL2 (TSC)'], ['pdf', 'PDF (any printer)'], ['png', 'PNG image']]} />
         {['zpl', 'epl', 'tspl', 'tspl2'].includes(cfg.format) && <Select label="Printer resolution" value={String(cfg.dpi)} options={[['203', '203 dpi'], ['300', '300 dpi'], ['600', '600 dpi']]} onChange={(v) => up({ dpi: Number(v) })} />}
@@ -376,8 +389,10 @@ export function PrintDialog() {
         </>
       )}
       {isPlugin && (transportDef?.mountSettings
-        ? <div ref={panelRef} />
-        : <p class="hint">{transportDef ? 'This transport has no settings panel.' : 'Loading print transport\u2026'}</p>)}
+        ? <div ref={panelRef} style={{ marginTop: '10px', pointerEvents: busy ? 'none' : 'auto', opacity: busy ? 0.6 : undefined }} />
+        : <p class="hint">{transportMissing
+          ? 'This print transport’s plugin is not installed or not enabled on this server. Pick another transport, or install it from Plugins.'
+          : transportDef ? 'This transport has no settings panel.' : 'Loading print transport\u2026'}</p>)}
       {needPassword && <Field label="Print password" wide><input type="password" autoFocus autoComplete="off" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} /></Field>}
     </Modal>
   );

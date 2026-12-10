@@ -265,7 +265,14 @@ async function listPrinters(s) {
   return { names, defaultPrinter };
 }
 
-async function getStatus(s, printer) {
+let statusChain = Promise.resolve();
+function getStatus(s, printer) {
+  const run = statusChain.then(() => getStatusOnce(s, printer), () => getStatusOnce(s, printer));
+  statusChain = run.catch(() => undefined);
+  return run;
+}
+
+async function getStatusOnce(s, printer) {
   const qz = await ensureConnected(s);
   return await new Promise((resolve) => {
     let settled = false;
@@ -455,7 +462,7 @@ function mountSettings(el, host) {
   const root = h('div', {});
   el.append(root);
 
-  const statusEl = h('span', { class: 'hint', role: 'status', text: 'Not connected' });
+  const statusEl = h('span', { class: 'hint', role: 'status', text: 'Not connected', style: { flex: '1 1 100%', overflowWrap: 'anywhere', marginTop: '2px' } });
   const printerSel = h('select', { 'aria-label': 'QZ printer' });
   const backupSel = h('select', { 'aria-label': 'QZ backup printer' });
   const buttons = [];
@@ -464,7 +471,7 @@ function mountSettings(el, host) {
     statusEl.textContent = text;
     statusEl.className = ok ? 'ok-text' : 'hint';
   };
-  const setBusy = (b) => { busy = b; for (const btn of buttons) btn.disabled = b; };
+  const setBusy = (b) => { busy = b; for (const btn of buttons) btn.disabled = b; host.setBusy?.(b); };
   const upd = (patch) => {
     checkSeq++;
     settings = { ...settings, ...patch };
@@ -473,7 +480,10 @@ function mountSettings(el, host) {
   const mergePrinter = (name) => {
     if (name && !printers.includes(name)) printers = [...printers, name];
   };
-  const setDefaultPrinter = (name) => { if (name && !host.printer) host.setPrinter(name); };
+  let printerValue = host.printer;
+  const setDefaultPrinter = (name) => {
+    if (name && !printerValue) { printerValue = name; host.setPrinter(name); }
+  };
 
   function renderPrinterOptions() {
     const fill = (sel, value, firstLabel) => {
@@ -482,7 +492,7 @@ function mountSettings(el, host) {
       for (const p of printers) sel.append(h('option', { value: p, text: p }));
       sel.value = value;
     };
-    fill(printerSel, host.printer, printers.length ? 'System default' : 'System default — connect to list printers');
+    fill(printerSel, printerValue, printers.length ? 'System default' : 'System default — connect to list printers');
     fill(backupSel, settings.backupPrinter, '(none)');
   }
 
@@ -534,6 +544,7 @@ function mountSettings(el, host) {
   });
   const disconnectBtn = btn('Disconnect', async () => {
     if (busy) return;
+    if (launchTimer) { clearTimeout(launchTimer); launchTimer = undefined; }
     setBusy(true);
     try { await disconnect(); printers = []; renderPrinterOptions(); setStatus('Disconnected'); }
     finally { setBusy(false); }
@@ -570,7 +581,7 @@ function mountSettings(el, host) {
     } finally { setBusy(false); }
   });
 
-  printerSel.addEventListener('change', () => host.setPrinter(printerSel.value));
+  printerSel.addEventListener('change', () => { printerValue = printerSel.value; host.setPrinter(printerSel.value); });
   backupSel.addEventListener('change', () => { upd({ backupPrinter: backupSel.value }); });
 
   renderPrinterOptions();
@@ -582,14 +593,20 @@ function mountSettings(el, host) {
   };
 
   const detailControls = h('div', {});
-  const renderDetails = () => {
+  const renderDetails = (focusKey) => {
+    // Rebuilding the controls must not strand keyboard users on <body> (the modal trap
+    // would then fling focus to the dialog's first element): remember, then restore.
+    const activeEl = document.activeElement;
+    const key = focusKey ?? (activeEl instanceof HTMLElement ? activeEl.dataset.fkey : undefined);
     detailControls.replaceChildren();
-    const certModeSel = select([['none', 'None — QZ Tray prompts'], ['pem', 'Paste certificate (PEM)'], ['url', 'Fetch certificate URL']], settings.certMode, (v) => { upd({ certMode: v }); renderDetails(); });
-    const signModeSel = select([['none', 'None — prompt each print'], ['local', 'Private key in this browser (dev)'], ['server', 'Signing server (recommended)']], settings.signMode, (v) => { upd({ signMode: v }); renderDetails(); });
+    const certModeSel = select([['none', 'None — QZ Tray prompts'], ['pem', 'Paste certificate (PEM)'], ['url', 'Fetch certificate URL']], settings.certMode, (v) => { upd({ certMode: v }); renderDetails('certMode'); });
+    certModeSel.dataset.fkey = 'certMode';
+    const signModeSel = select([['none', 'None — prompt each print'], ['local', 'Private key in this browser (dev)'], ['server', 'Signing server (recommended)']], settings.signMode, (v) => { upd({ signMode: v }); renderDetails('signMode'); });
+    signModeSel.dataset.fkey = 'signMode';
     const algSel = select([['SHA512', 'SHA-512'], ['SHA256', 'SHA-256'], ['SHA1', 'SHA-1 (QZ 2.0)']], settings.algorithm, (v) => upd({ algorithm: v }));
     const hostInput = h('input', { value: settings.host, placeholder: 'localhost', spellcheck: 'false' });
     hostInput.addEventListener('change', () => upd({ host: hostInput.value }));
-    const grid = h('div', { class: 'grid2' }, [
+    const grid = h('div', { class: 'grid2 stack-narrow' }, [
       field('Certificate', certModeSel),
       field('Signing', signModeSel),
       field('Signature algorithm', algSel),
@@ -619,27 +636,30 @@ function mountSettings(el, host) {
       input.addEventListener('change', () => upd({ signUrl: input.value }));
       detailControls.append(field('Sign URL (?request=…&alg=… → base64 signature)', input, true));
     }
-    const demoChainBtn = h('button', { class: 'btn small', type: 'button', text: 'Use QZ demo certificate chain', onclick: () => { upd({ certMode: 'pem', certPem: DEMO_CHAIN_PEM, signMode: 'none' }); renderDetails(); host.toast('QZ demo certificate chain loaded (same as demo.qz.io)', 'info'); } });
-    const flaskBtn = h('button', { class: 'btn small', type: 'button', text: 'Use Flask-app demo cert + key', onclick: () => { upd({ certMode: 'pem', certPem: DEMO_CERT_PEM, signMode: 'local', privateKeyPem: DEMO_KEY_PEM, algorithm: 'SHA512' }); renderDetails(); host.toast('Flask-app demo certificate + key loaded (dev only — the pair is public)', 'info'); } });
+    const demoChainBtn = h('button', { class: 'btn small', type: 'button', text: 'Use QZ demo certificate chain', 'data-fkey': 'demoChain', onclick: () => { upd({ certMode: 'pem', certPem: DEMO_CHAIN_PEM, signMode: 'none' }); renderDetails('demoChain'); host.toast('QZ demo certificate chain loaded (same as demo.qz.io)', 'info'); } });
+    const flaskBtn = h('button', { class: 'btn small', type: 'button', text: 'Use Flask-app demo cert + key', 'data-fkey': 'flaskDemo', onclick: () => { upd({ certMode: 'pem', certPem: DEMO_CERT_PEM, signMode: 'local', privateKeyPem: DEMO_KEY_PEM, algorithm: 'SHA512' }); renderDetails('flaskDemo'); host.toast('Flask-app demo certificate + key loaded (dev only — the pair is public)', 'info'); } });
     const downloadBtn = h('button', {
       class: 'btn small', type: 'button', text: 'Download certificate (.txt)',
       onclick: () => {
         const pem = settings.certMode === 'pem' && settings.certPem.trim() ? settings.certPem.trim() : DEMO_CHAIN_PEM;
-        const a = h('a', { href: URL.createObjectURL(new Blob([pem], { type: 'text/plain' })), download: 'digital-certificate.txt' });
+        const url = URL.createObjectURL(new Blob([pem], { type: 'text/plain' }));
+        const a = h('a', { href: url, download: 'digital-certificate.txt' });
         document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
       },
     });
     const row = [demoChainBtn, flaskBtn, downloadBtn];
     if (settings.signMode === 'server') {
-      row.push(h('button', { class: 'btn small', type: 'button', text: 'Use this plugin\u2019s signing server', onclick: () => { upd({ signUrl: SIGN_URL }); renderDetails(); } }));
+      row.push(h('button', { class: 'btn small', type: 'button', text: 'Use this plugin\u2019s signing server', 'data-fkey': 'signServer', onclick: () => { upd({ signUrl: SIGN_URL }); renderDetails('signServer'); } }));
     }
     detailControls.append(h('div', { class: 'btn-row' }, row));
     detailControls.append(h('p', { class: 'hint', text: 'QZ printing happens in this browser: server automations and print-password checks do not run. For silent (prompt-free) printing QZ Tray must trust your certificate — install it in QZ Tray (Site Manager / override.crt) or use QZ\u2019s demo certificate, which it trusts on the machine where it was issued.' }));
+    if (key) detailControls.querySelector(`[data-fkey="${key}"]`)?.focus();
   };
   renderDetails();
 
   root.append(
-    h('div', { class: 'grid2' }, [
+    h('div', { class: 'grid2 stack-narrow' }, [
       field('Printer (QZ Tray)', printerSel),
       field('Backup printer (optional)', backupSel),
     ]),
@@ -654,6 +674,7 @@ function mountSettings(el, host) {
     ]),
   );
 
+  void connect();
   return () => {
     if (launchTimer) clearTimeout(launchTimer);
     root.remove();
