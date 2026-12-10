@@ -510,6 +510,13 @@ export async function api<T = unknown>(path: string, body?: unknown, raw = false
     signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(120_000) : undefined,
   });
   if (!res.ok) {
+    // A 401 outside the auth endpoints means the session was revoked or expired under
+    // this tab: forget it locally so the sign-in gate replaces the stale designer
+    // (and the retained CSRF token stops suppressing a freshly pasted bearer token).
+    if (res.status === 401 && !path.startsWith('/api/auth/') && useStore.getState().authState === 'authed') {
+      setCsrfToken(null);
+      useStore.getState().set({ account: null, authState: 'anon', dialog: null });
+    }
     // Error bodies in the wild are not always JSON objects: null, a bare string, an empty
     // body or a proxy's HTML page must still surface as an ApiError (callers branch on .code).
     const parsed: unknown = await res.json().catch(() => undefined);

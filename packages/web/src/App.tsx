@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
-import { api, isReloading, loadPluginContributions, printSubmit, readLocal, storedToken, useStore, writeLocal } from './store';
+import { api, getCsrfToken, isReloading, loadPluginContributions, printSubmit, readLocal, storedToken, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
 import { useLanguages, useT } from './i18n';
 import { loadPlugin, startPluginRuntime } from './pluginHooks';
@@ -381,6 +381,19 @@ function TopBar() {
     };
   }, [menu]);
 
+  // At phone widths the Export menu anchors to the button's left edge and can run past
+  // the right edge of the viewport (body overflow is hidden): nudge it back inside.
+  useEffect(() => {
+    if (!menu) return;
+    const raf = requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>('.topbar .menu.right');
+      if (!el || innerWidth > 700) return;
+      const overflow = el.getBoundingClientRect().right - (innerWidth - 8);
+      if (overflow > 0) el.style.left = `${-overflow}px`;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [menu]);
+
   const doExport = async (f: RenderFormat) => {
     if (exporting) return;
     setMenu(null);
@@ -552,8 +565,8 @@ function useLiveUpdates() {
       let fatal = false;
       let gotData = false;
       try {
-        const token = storedToken();
-        const res = await fetch(`/api/documents/${encodeURIComponent(id)}/events`, { signal: ctl.signal, headers: token ? { authorization: `Bearer ${token}` } : {} });
+        const token = getCsrfToken() ? null : storedToken();
+        const res = await fetch(`/api/documents/${encodeURIComponent(id)}/events`, { signal: ctl.signal, credentials: 'same-origin', headers: token ? { authorization: `Bearer ${token}` } : {} });
         if (!res.ok || !res.body) {
           if (res.status === 401 || res.status === 403) fatal = true; // retrying without credentials will never succeed (a token fix bumps authVersion and restarts us)
           throw new Error(`events HTTP ${res.status}`);

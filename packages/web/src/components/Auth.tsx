@@ -6,7 +6,7 @@
  * account's features (hiding what is off) but never relies on hiding for security.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { api, setCsrfToken, useStore, type AccountUser } from '../store';
+import { api, removeLocal, setCsrfToken, useStore, type AccountUser } from '../store';
 import { Field, Modal, Select, Toggle } from '../ui';
 
 const FEATURES: { key: string; label: string }[] = [
@@ -47,6 +47,9 @@ export async function initAuth(): Promise<void> {
 export async function signOut(): Promise<void> {
   try { await api('/api/auth/logout', {}); } catch { /* the cookie is cleared below either way */ }
   setCsrfToken(null);
+  // A stored legacy bearer token would silently re-authenticate this browser on the
+  // next load (the server accepts it alongside sessions) — signing out clears it too.
+  removeLocal('openlabel:token');
   useStore.getState().set({ account: null, authState: 'anon', dialog: null });
 }
 
@@ -115,9 +118,12 @@ export function LoginGate() {
   const submit = async (e: Event) => {
     e.preventDefault();
     if (busy) return;
+    // Branch on the EFFECTIVE mode: if the async config answered signupMode:'off' after
+    // the visitor clicked Sign up, the rendered form is the sign-in one.
+    const eff = config?.signupMode === 'off' ? 'signin' : mode;
     setBusy(true); setError(''); setNotice('');
     try {
-      if (mode === 'signin') {
+      if (eff === 'signin') {
         const r = await api<{ user: AccountUser; csrfToken: string }>('/api/auth/login', { username, password });
         setCsrfToken(r.csrfToken);
         useStore.getState().set({ account: r.user, authState: 'authed' });
@@ -144,7 +150,7 @@ export function LoginGate() {
     <main class="auth-page"><section class="auth-card">
       <h1>{effectiveMode === 'signin' ? 'Sign in to OpenLabel' : 'Create your account'}</h1>
       {!signupOff && (
-        <div class="seg" role="group" aria-label="Sign in or create account">
+        <div class="seg wide" role="group" aria-label="Sign in or create account">
           <button class={effectiveMode === 'signin' ? 'active' : ''} aria-pressed={effectiveMode === 'signin'} onClick={() => { setMode('signin'); setError(''); }}>Sign in</button>
           <button class={effectiveMode === 'signup' ? 'active' : ''} aria-pressed={effectiveMode === 'signup'} onClick={() => { setMode('signup'); setError(''); }}>Sign up</button>
         </div>
@@ -185,7 +191,8 @@ export function AccountDialog() {
         </ul>
         <p class="hint">Features are set by an administrator{account.role === 'admin' ? ' — administrators always have full access' : ''}.</p>
         {!account.legacy && <><h3>Change password</h3><ChangePasswordForm /></>}
-        <div class="btn-row"><button class="btn" onClick={() => void signOut()}>Sign out</button></div>
+        {!account.legacy && <div class="btn-row"><button class="btn" onClick={() => void signOut()}>Sign out</button></div>}
+        {account.legacy && <p class="hint">Signed in with a server token — there is no session to end. Clearing the token under Library → Server access token switches to account sign-in.</p>}
       </>) : (
         <p class="hint">This server runs without user accounts (legacy token / local mode), so there is no account to show.</p>
       )}
@@ -199,6 +206,9 @@ function UserRow({ user, isSelf, onChanged }: { user: AdminUser; isSelf: boolean
   const [role, setRole] = useState(user.role);
   const [status, setStatus] = useState(user.status ?? 'active');
   const [features, setFeatures] = useState<Record<string, boolean>>({ ...SIGNUP_DEFAULTS, ...user.features });
+  // The row is a draft: when the server copy changes underneath (a refused save, a
+  // reload), resync instead of showing edits the server never accepted.
+  useEffect(() => { setRole(user.role); setStatus(user.status ?? 'active'); setFeatures({ ...SIGNUP_DEFAULTS, ...user.features }); }, [user.role, user.status, user.features]);
   const [resetPw, setResetPw] = useState('');
   const [busy, setBusy] = useState(false);
   const save = async () => {
@@ -210,6 +220,7 @@ function UserRow({ user, isSelf, onChanged }: { user: AdminUser; isSelf: boolean
       if (isSelf) await fetchMe().catch(() => undefined);
     } catch (e) {
       useStore.getState().toast((e as Error).message, 'error');
+      onChanged(); // reload so the row shows the server's values again, not the refused edit
     } finally { setBusy(false); }
   };
   const reset = async () => {
@@ -242,7 +253,7 @@ function UserRow({ user, isSelf, onChanged }: { user: AdminUser; isSelf: boolean
         {isSelf && <span class="muted"> · you</span>}
         {user.mustChangePassword && <span class="warn-inline">must change password</span>}
       </div>
-      <div class="grid2">
+      <div class="grid2 stack-narrow">
         <Select label="Role" value={role} options={['viewer', 'operator', 'designer', 'admin']} onChange={(v) => setRole(v)} />
         <Select label="Status" value={status} options={[['active', 'Active'], ['pending', 'Pending approval'], ['disabled', 'Disabled']]} onChange={(v) => setStatus(v)} />
       </div>
@@ -253,8 +264,11 @@ function UserRow({ user, isSelf, onChanged }: { user: AdminUser; isSelf: boolean
       </div>
       <div class="btn-row">
         <button class="btn small primary" disabled={busy} onClick={() => void save()}>Save</button>
-        <input type="password" placeholder="Temporary password" value={resetPw} aria-label={`Temporary password for ${user.username}`} onInput={(e) => setResetPw((e.target as HTMLInputElement).value)} />
-        <button class="btn small" disabled={busy || !resetPw} onClick={() => void reset()}>Reset password</button>
+        {!isSelf && (<>
+          <input type="password" placeholder="Temporary password" value={resetPw} style={{ flex: '1 1 180px', height: '26px' }} aria-label={`Temporary password for ${user.username}`} onInput={(e) => setResetPw((e.target as HTMLInputElement).value)} />
+          <button class="btn small" disabled={busy || !resetPw} onClick={() => void reset()}>Reset password</button>
+        </>)}
+        {isSelf && <span class="hint">Use “Your account” to change your own password (a reset here would end this session).</span>}
         <button class="btn small danger" disabled={busy || isSelf} title={isSelf ? 'You cannot delete your own account' : undefined} onClick={() => void remove()}>Delete</button>
       </div>
     </div>
@@ -288,9 +302,9 @@ export function UsersDialog() {
     if (busy) return;
     setBusy(true);
     try {
-      await api('/api/users', { username: newName, password: newPw, role: newRole, features: newFeatures });
+      await api('/api/users', { username: newName, password: newPw, role: newRole, features: newFeatures, mustChangePassword: true });
       setNewName(''); setNewPw('');
-      useStore.getState().toast(`Created ${newName.trim().toLowerCase()}`, 'success');
+      useStore.getState().toast(`Created ${newName.trim().toLowerCase()} — they must change the password at first sign-in`, 'success');
       await load();
     } catch (err) {
       setError((err as Error).message);
@@ -307,7 +321,7 @@ export function UsersDialog() {
     <Modal title="User management" onClose={close} wide>
       {error && <p class="warn">{error}</p>}
       <h3>Registration</h3>
-      <div class="btn-row">
+      <div class="btn-row end">
         <Select label="Who can sign up" value={signupMode} options={[['open', 'Anyone (viewer account)'], ['approval', 'New accounts need approval'], ['off', 'Sign-up disabled']]} onChange={(v) => setSignupMode(v as typeof signupMode)} />
         <button class="btn small" onClick={() => void saveSignupMode()}>Save</button>
       </div>
@@ -321,7 +335,7 @@ export function UsersDialog() {
       ))}
       <h3>Create user</h3>
       <form onSubmit={create}>
-        <div class="grid2">
+        <div class="grid2 stack-narrow">
           <Field label="Username"><input value={newName} required autocapitalize="off" spellcheck={false} onInput={(e) => setNewName((e.target as HTMLInputElement).value)} /></Field>
           <Field label="Password (at least 10 characters)"><input type="password" value={newPw} required autocomplete="new-password" onInput={(e) => setNewPw((e.target as HTMLInputElement).value)} /></Field>
         </div>

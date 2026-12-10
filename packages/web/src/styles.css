@@ -577,18 +577,32 @@ input[type='color'] { width: 44px; height: 32px; padding: 2px; border: 1px solid
 .secret-row input { flex: 1; }
 
 /* Sign-in gate and account/user management */
-.auth-page { min-height: 100%; display: grid; place-items: center; padding: 32px 16px; overflow: auto; }
-.auth-card { width: min(420px, 100%); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 28px; display: grid; gap: 10px; }
+.auth-page { height: 100%; display: flex; padding: 32px 16px; overflow-y: auto; }
+.auth-card { width: min(420px, 100%); margin: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 28px; display: grid; gap: 10px; }
 .auth-card h1 { font-size: 21px; margin: 0 0 4px; letter-spacing: -0.015em; }
 .auth-card h3 { margin: 14px 0 0; font-size: 14px; }
 .feature-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .feature-list li { display: flex; justify-content: space-between; padding: 6px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 13px; }
 .feature-list .on { color: var(--success); font-weight: 650; }
 .feature-list .off { color: var(--muted); font-weight: 650; }
-.feature-toggles { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0; }
+.feature-toggles { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 2px 18px; margin: 8px 0; }
+.feature-toggles .toggle { align-items: flex-start; }
+.feature-toggles .toggle .track { margin-top: 1px; }
+/* Two-column field rows in dialogs stack before the controls clip (phones). */
+@media (max-width: 520px) { .grid2.stack-narrow { grid-template-columns: 1fr; } }
+/* Topbar crowding: shed the brand name first, then the document title, before fixed
+   controls (account, Users, Export, Print) can clip at mid widths. */
+@media (max-width: 1180px) { .brand-name { display: none; } }
+@media (max-width: 1080px) { .doc-title { display: none; } .account-btn { max-width: 120px; } }
 .user-row { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); padding: 12px 14px; margin-bottom: 10px; display: grid; gap: 8px; }
 .user-head { font-size: 14px; }
 .user-head .muted { color: var(--muted); }
 .warn-inline { color: var(--warn); font-size: 12px; margin-left: 8px; }
 .account-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 170px; }
-.account-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+/* The undo/redo pair must never wrap into a vertical stack when the topbar is crowded
+   (the document title absorbs the shrink instead). */
+.topbar .btn-row.tight { flex-wrap: nowrap; flex: none; }
+/* Field + button rows: the button aligns with the control, not the label above it. */
+.btn-row.end { align-items: flex-end; }
+.btn-row.end .field { flex: none; }
