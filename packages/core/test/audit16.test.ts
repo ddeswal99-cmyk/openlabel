@@ -3,7 +3,7 @@
  * default 1.3 mm side margins prints SIZE 100 mm, objects offset by the margin). On
  * multi-label sheets margins remain the sheet edges around the cells (unchanged). */
 import { describe, expect, it } from 'vitest';
-import { defaultPage, emptyDocument, sheetSizeMM, toTSPL, validateDocument, type LabelDocument } from '../src/index.js';
+import { applyStock, defaultPage, emptyDocument, sheetGrid, sheetSizeMM, toTSPL, validateDocument, type LabelDocument } from '../src/index.js';
 
 describe('single-label margins are inside the page size', () => {
   it('defaultPage has 1.3 mm left/right margins and none top/bottom', () => {
@@ -19,6 +19,15 @@ describe('single-label margins are inside the page size', () => {
     // page: 10 + 778 + 10 dots = 99.8 mm (the unrounded sheet is exactly 100 mm).
     expect(toTSPL(d)).toContain('SIZE 99.8 mm,50.0 mm');
     expect(toTSPL(d)).toMatch(/^TEXT 10,\d+,/m);
+  });
+  it('wizard-style custom preset: sheet stays the entered size, cell is size minus margins', () => {
+    const page = applyStock(emptyDocument('x').page, {
+      id: 'custom', group: 'Thermal roll', label: 'Custom', width: 76.2, height: 127,
+      margin: { top: 0, right: 1.3, bottom: 0, left: 1.3 },
+    });
+    expect(sheetSizeMM({ ...emptyDocument('x'), page })).toEqual({ width: 76.2, height: 127 });
+    expect(sheetGrid(page).cellW).toBeCloseTo(73.6);
+    expect(sheetGrid(page).left).toBeCloseTo(1.3);
   });
   it('validation rejects margins that consume a single-label page, but not multi-up sheets', () => {
     const d = emptyDocument('x');

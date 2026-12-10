@@ -30,6 +30,8 @@ export function WizardDialog() {
   const [templateId, setTemplateId] = useState<string>('blank');
   const [query, setQuery] = useState('');
   const [custom, setCustom] = useState({ w: 100, h: 50 });
+  const [customMargin, setCustomMargin] = useState({ top: 0, right: 1.3, bottom: 0, left: 1.3 });
+  const customPreset = (): StockPreset => ({ id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h, margin: { ...customMargin } });
   const close = () => s().set({ dialog: null });
   const q = query.trim().toLowerCase();
   const stock = useMemo(() => STOCK_PRESETS.filter((p) => !q || p.label.toLowerCase().includes(q)), [q]);
@@ -46,13 +48,13 @@ export function WizardDialog() {
   const preview = useMemo(() => {
     const entry = TEMPLATE_LIBRARY.find((x) => x.id === templateId);
     let preset: StockPreset | undefined;
-    if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h, margin: { top: 0, right: 1.3, bottom: 0, left: 1.3 } };
+    if (stockId === 'custom') preset = customPreset();
     else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
     const basePage = entry ? entry.build().page : emptyDocument('preview').page;
     if (!entry && !preset) return null;
     const page = preset ? applyStock(basePage, preset) : basePage;
     return { g: sheetGrid(page), preset };
-  }, [stockId, templateId, custom.w, custom.h]);
+  }, [stockId, templateId, custom.w, custom.h, customMargin]);
   const fmtMm = (n: number) => `${+n.toFixed(1)} mm`;
 
   const create = async () => {
@@ -62,7 +64,7 @@ export function WizardDialog() {
       if (templateId.startsWith('user:')) doc = await api<LabelDocument>(`/api/templates/${encodeURIComponent(templateId)}`);
       else doc = entry ? entry.build() : emptyDocument('Untitled label');
       let preset: StockPreset | undefined;
-      if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h, margin: { top: 0, right: 1.3, bottom: 0, left: 1.3 } };
+      if (stockId === 'custom') preset = customPreset();
       else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
       if (preset) doc = { ...doc, page: applyStock(doc.page, preset) };
       // newId() has a fallback outside secure contexts (crypto.randomUUID is missing on plain LAN HTTP).
@@ -100,10 +102,24 @@ export function WizardDialog() {
             <button type="button" role="option" aria-selected={stockId === 'custom'} class={`stock${stockId === 'custom' ? ' active' : ''}`} onClick={() => setStockId('custom')}>{t('Custom size')}</button>
           </div>
           {stockId === 'custom' && (
-            <div class="grid2" style="margin-top:8px">
-              <NumberField label={`${t('Width')} (mm)`} value={custom.w} min={5} max={MAX_DIMENSION_MM} onChange={(v) => setCustom({ ...custom, w: v })} />
-              <NumberField label={`${t('Height')} (mm)`} value={custom.h} min={5} max={MAX_DIMENSION_MM} onChange={(v) => setCustom({ ...custom, h: v })} />
-            </div>
+            <>
+              <div class="grid2" style="margin-top:8px">
+                <NumberField label={`${t('Width')} (mm)`} value={custom.w} min={5} max={MAX_DIMENSION_MM} onChange={(v) => setCustom({ ...custom, w: v })} />
+                <NumberField label={`${t('Height')} (mm)`} value={custom.h} min={5} max={MAX_DIMENSION_MM} onChange={(v) => setCustom({ ...custom, h: v })} />
+              </div>
+              <div class="menu-label" style="margin-top:10px">{t('Margins')} (mm)</div>
+              <div class="grid2">
+                <NumberField label={t('Top')} suffix="mm" value={customMargin.top} min={0} max={Math.max(0, custom.h - customMargin.bottom - 0.1)} step={0.1}
+                  onChange={(v) => setCustomMargin({ ...customMargin, top: v })} />
+                <NumberField label={t('Right')} suffix="mm" value={customMargin.right} min={0} max={Math.max(0, custom.w - customMargin.left - 0.1)} step={0.1}
+                  onChange={(v) => setCustomMargin({ ...customMargin, right: v })} />
+                <NumberField label={t('Bottom')} suffix="mm" value={customMargin.bottom} min={0} max={Math.max(0, custom.h - customMargin.top - 0.1)} step={0.1}
+                  onChange={(v) => setCustomMargin({ ...customMargin, bottom: v })} />
+                <NumberField label={t('Left')} suffix="mm" value={customMargin.left} min={0} max={Math.max(0, custom.w - customMargin.right - 0.1)} step={0.1}
+                  onChange={(v) => setCustomMargin({ ...customMargin, left: v })} />
+              </div>
+              <p class="hint">{t('Margins are inside the page size — the design area is the size minus margins.')}</p>
+            </>
           )}
         </div>
         <div>
