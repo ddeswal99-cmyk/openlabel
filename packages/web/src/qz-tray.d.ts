@@ -21,7 +21,9 @@ declare module 'qz-tray' {
       connect(options?: { host?: string | string[]; retries?: number; delay?: number; usingSecure?: boolean }): Promise<unknown>;
       disconnect(): Promise<unknown>;
       isActive(): boolean;
-      getVersion(): Promise<string>;
+    };
+    api: {
+      getVersion(options?: Record<string, unknown>): Promise<string>;
     };
     printers: {
       find(query?: string): Promise<string | string[]>;

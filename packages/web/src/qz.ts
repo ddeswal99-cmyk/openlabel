@@ -16,7 +16,7 @@ import { sheetGrid, type LabelDocument } from '@openlabel/core';
 import { readLocal, writeLocal } from './store';
 import { buildPdfBytes, buildPngBytes, buildPrinterBytes, type PrinterLanguageFormat } from './io';
 import { bytesToBase64, signWithPrivateKeyPem, type QzSignAlgorithm } from './qzSign';
-import { QZ_DEMO_CERTIFICATE_PEM } from './qzDemo';
+import { QZ_DEMO_CHAIN_PEM } from './qzDemoChain';
 import type { QzTrayApi } from 'qz-tray';
 
 export type QzCertMode = 'none' | 'pem' | 'url';
@@ -42,11 +42,12 @@ export interface QzSettings {
 }
 
 export const QZ_DEFAULT_SETTINGS: QzSettings = {
-  // Default to the Flask-app/QZ demo certificate: presenting a certificate at connect
-  // (like the Flask app does) keeps the tray session open; with none configured some
-  // tray builds close the connection right after the certificate exchange.
+  // Default to the QZ demo certificate CHAIN (exactly what demo.qz.io sends): presenting
+  // a chainable certificate at connect keeps the tray session open and lets the user
+  // allow the site once in the tray prompt. (The Flask app's older self-signed demo cert
+  // fails chain building on current tray builds — available as a preset regardless.)
   certMode: 'pem',
-  certPem: QZ_DEMO_CERTIFICATE_PEM,
+  certPem: QZ_DEMO_CHAIN_PEM,
   certUrl: '/api/qz/cert',
   signMode: 'none',
   privateKeyPem: '',
@@ -67,7 +68,7 @@ export function loadQzSettings(): QzSettings {
     const merged: QzSettings = {
       ...QZ_DEFAULT_SETTINGS,
       certMode: parsed.certMode === 'pem' || parsed.certMode === 'url' || parsed.certMode === 'none' ? parsed.certMode : QZ_DEFAULT_SETTINGS.certMode,
-      certPem: str(parsed.certPem, QZ_DEMO_CERTIFICATE_PEM),
+      certPem: str(parsed.certPem, QZ_DEMO_CHAIN_PEM),
       certUrl: str(parsed.certUrl, QZ_DEFAULT_SETTINGS.certUrl),
       signMode: parsed.signMode === 'local' || parsed.signMode === 'server' ? parsed.signMode : 'none',
       privateKeyPem: str(parsed.privateKeyPem, ''),
@@ -184,8 +185,16 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
     try {
       // Bounded: certificate exchange can wait on the tray's trust prompt, which would
       // otherwise leave the dialog on "Connecting…" forever.
+      // Host normalization like the QZ demo page: accept pasted URLs ("https://host"),
+      // strip any path/port, and derive the secure flag from the scheme when given.
+      const rawHost = s.host.trim() || 'localhost';
+      let host = rawHost.replace(/\/.*$/, '');
+      let usingSecure: boolean | undefined;
+      if (/^(https|wss):\/\//i.test(rawHost)) { usingSecure = true; host = rawHost.replace(/^(?:\w+:)?\/\/([^/]+).*/i, '$1'); }
+      else if (/^(ws|http):\/\//i.test(rawHost)) { usingSecure = false; host = rawHost.replace(/^(?:\w+:)?\/\/([^/]+).*/i, '$1'); }
+      host = host.replace(/:\d+$/, '');
       await withTimeout(
-        qz.websocket.connect({ host: s.host.trim() || 'localhost', retries: 1, delay: 1 }),
+        qz.websocket.connect({ host, retries: 1, delay: 1, ...(usingSecure !== undefined ? { usingSecure } : {}) }),
         15_000,
         'Connection timed out — click Allow in QZ Tray if prompted, then Connect again',
       );
@@ -204,6 +213,11 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
   } finally {
     connectPromise = undefined;
   }
+}
+
+/** Ask the OS to launch QZ Tray via its registered `qz:` protocol handler (as the demo page does). */
+export function launchQzTray(): void {
+  try { window.location.assign('qz:launch'); } catch { /* browser refused the protocol jump */ }
 }
 
 /** Disconnect from QZ Tray (the next print/connect will re-establish with current settings). */
@@ -225,36 +239,52 @@ export async function listQzPrinters(s: QzSettings): Promise<QzPrinterList> {
   // A pending trust prompt makes find() hang — bound it and say so, instead of leaving
   // the dialog on "Connecting…" with an empty printer list forever.
   const found = await withTimeout(qz.printers.find(), 20_000, 'Printer list timed out — click Allow in QZ Tray if prompted, then Connect again');
-  const names = [...new Set((Array.isArray(found) ? found : [found]).filter((n): n is string => typeof n === 'string'))];
+  const names = [...new Set(
+    (Array.isArray(found) ? found : [found])
+      .map((n) => (typeof n === 'string' ? n : (n as { name?: unknown; printerName?: unknown } | null)?.name ?? (n as { printerName?: unknown } | null)?.printerName))
+      .filter((n): n is string => typeof n === 'string' && !!n),
+  )];
   let defaultPrinter: string | undefined;
   try {
     const d = await withTimeout(qz.printers.getDefault(), 3000, 'getDefault timed out');
     if (typeof d === 'string' && d) defaultPrinter = d;
   } catch { /* optional: older tray versions, or a second prompt we decline to wait on */ }
+  if (!names.length) {
+    // Some tray/printer setups answer find() with nothing — details() is the richer listing.
+    try {
+      const details = await withTimeout(qz.printers.details(), 5000, 'details timed out');
+      for (const d of Array.isArray(details) ? details : []) {
+        const name = (d as { name?: unknown })?.name;
+        if (typeof name === 'string' && name) names.push(name);
+      }
+    } catch { /* keep whatever find() gave us */ }
+  }
+  if (defaultPrinter && !names.includes(defaultPrinter)) names.push(defaultPrinter);
   return { names, defaultPrinter };
 }
 
 export async function qzVersion(s: QzSettings): Promise<string> {
   const qz = await ensureQzConnected(s);
-  return qz.websocket.getVersion();
+  return qz.api.getVersion();
 }
 
 /**
  * One-shot printer status: start listening to the printer (or all), then ask QZ for the
- * most recent status. Resolves with a human-readable summary (never rejects on timeout).
+ * most recent status. Resolves with a human-readable summary (never rejects on timeout),
+ * plus the reporting printer's name when the event carries one.
  */
-export async function getQzPrinterStatus(s: QzSettings, printer: string): Promise<string> {
+export async function getQzPrinterStatus(s: QzSettings, printer: string): Promise<{ text: string; printerName?: string }> {
   const qz = await ensureQzConnected(s);
-  return await new Promise<string>((resolve) => {
+  return await new Promise<{ text: string; printerName?: string }>((resolve) => {
     let settled = false;
-    const finish = (text: string) => { if (!settled) { settled = true; resolve(text); } };
+    const finish = (text: string, printerName?: string) => { if (!settled) { settled = true; resolve({ text, printerName }); } };
     const timer = setTimeout(() => finish('Connected — no status event reported (this printer may not report status)'), 4000);
     qz.printers.setPrinterCallbacks((evt) => {
       clearTimeout(timer);
       const status = String(evt.statusText ?? evt.status ?? evt.eventType ?? 'status');
       const message = evt.message ? `: ${String(evt.message)}` : '';
       const name = evt.printerName ? `${String(evt.printerName)} · ` : '';
-      finish(`${name}${status}${message}`);
+      finish(`${name}${status}${message}`, typeof evt.printerName === 'string' ? evt.printerName : undefined);
     });
     (async () => {
       try {

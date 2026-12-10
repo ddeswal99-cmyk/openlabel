@@ -3,8 +3,9 @@ import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDoc
 import { ApiError, api, readLocal, removeLocal, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
-import { disconnectQz, getQzPrinterStatus, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
+import { disconnectQz, getQzPrinterStatus, launchQzTray, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
 import { QZ_DEMO_CERTIFICATE_PEM, QZ_DEMO_PRIVATE_KEY_PEM } from '../qzDemo';
+import { QZ_DEMO_CHAIN_PEM } from '../qzDemoChain';
 import { Field, Icon, Modal, NumberField, Select, TextField, Toggle } from '../ui';
 
 type Transport = 'tcp' | 'cups' | 'windows' | 'file' | 'qz';
@@ -228,6 +229,18 @@ export function PrintDialog() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /** Merge a printer name learned from a successful call (status/test) into the dropdown. */
+  const mergeQzPrinter = (name?: string) => {
+    if (name) setQzPrinters((prev) => (prev.includes(name) ? prev : [...prev, name]));
+  };
+  /** Re-list printers in the background (e.g. after the user allows the trust prompt). */
+  const refreshQzList = () => {
+    void listQzPrinters(qzSettings).then((l) => {
+      setQzPrinters(l.names);
+      if (!cfg.printer && l.defaultPrinter) up({ printer: l.defaultPrinter });
+    }).catch(() => undefined);
+  };
+
   const submitQz = async () => {
     setBusy(true);
     writeLocal('openlabel:print', JSON.stringify(cfg));
@@ -243,6 +256,8 @@ export function PrintDialog() {
       }
       const merged = recs.map((r) => ({ ...(st.doc.defaults ?? {}), ...r }));
       const result = await printViaQz({ doc: st.doc, format: cfg.format, printer: cfg.printer, copies, dpi: cfg.dpi, records: merged, settings: qzSettings });
+      mergeQzPrinter(result.printer);
+      if (!cfg.printer) { up({ printer: result.printer }); writeLocal('openlabel:print', JSON.stringify({ ...cfg, printer: result.printer })); }
       st.toast(`Printed ${result.labels} label(s) → QZ Tray: ${result.printer}`, 'success');
       st.set({ dialog: null });
     } catch (e) {
@@ -342,14 +357,31 @@ export function PrintDialog() {
           </div>
           <div class="btn-row">
             <button class="btn small" disabled={qzBusy} onClick={() => void connectQz()}>{qzBusy ? 'Connecting…' : 'Connect to QZ Tray'}</button>
+            <button class="btn small" disabled={qzBusy} onClick={() => { launchQzTray(); setQzStatus('Launching QZ Tray…'); setTimeout(() => void connectQz(), 1500); }}>Launch QZ Tray</button>
             <button class="btn small" disabled={qzBusy} onClick={async () => { await disconnectQz(); setQzPrinters([]); setQzStatus('Disconnected'); }}>Disconnect</button>
             <button class="btn small" disabled={qzBusy} onClick={async () => {
-              try { const name = await qzTestPrint(qzSettings, cfg.printer); s().toast(`Test label sent → ${name}`, 'success'); }
+              try {
+                const name = await qzTestPrint(qzSettings, cfg.printer);
+                mergeQzPrinter(name);
+                if (!cfg.printer) up({ printer: name });
+                refreshQzList();
+                s().toast(`Test label sent → ${name}`, 'success');
+              }
               catch (e) { s().toast(`Test failed: ${(e as Error).message}`, 'error'); }
             }}>Print test label</button>
             <button class="btn small" disabled={qzBusy} onClick={async () => {
               setCheck(null);
-              try { const text = await getQzPrinterStatus(qzSettings, cfg.printer); setCheck({ ok: !/unavailable/i.test(text), text }); }
+              try {
+                const res = await getQzPrinterStatus(qzSettings, cfg.printer);
+                setCheck({ ok: !/unavailable/i.test(res.text), text: res.text });
+                // A working status call proves the connection/trust — refresh the list so
+                // the dropdown catches up even if the first connect attempt raced the prompt.
+                if (res.printerName) {
+                  mergeQzPrinter(res.printerName);
+                  if (!cfg.printer) up({ printer: res.printerName });
+                }
+                refreshQzList();
+              }
               catch (e) { setCheck({ ok: false, text: (e as Error).message }); }
             }}>Check printer status</button>
             <span class={check ? (check.ok ? 'ok-text' : 'warn') : 'hint'} role="status">{check ? `${check.ok ? '● ' : '▲ '}${check.text}` : qzStatus}</span>
@@ -386,9 +418,10 @@ export function PrintDialog() {
               </div>
             )}
             <div class="btn-row">
+              <button class="btn small" onClick={() => { updQz({ certMode: 'pem', certPem: QZ_DEMO_CHAIN_PEM, signMode: 'none' }); s().toast('QZ demo certificate chain loaded (same as demo.qz.io)', 'info'); }}>Use QZ demo certificate chain</button>
               <button class="btn small" onClick={() => { updQz({ certMode: 'pem', certPem: QZ_DEMO_CERTIFICATE_PEM, signMode: 'local', privateKeyPem: QZ_DEMO_PRIVATE_KEY_PEM, algorithm: 'SHA512' }); s().toast('Flask-app demo certificate + key loaded (dev only — the pair is public)', 'info'); }}>Use Flask-app demo cert + key</button>
               <button class="btn small" onClick={() => {
-                const pem = qzSettings.certMode === 'pem' && qzSettings.certPem.trim() ? qzSettings.certPem.trim() : QZ_DEMO_CERTIFICATE_PEM;
+                const pem = qzSettings.certMode === 'pem' && qzSettings.certPem.trim() ? qzSettings.certPem.trim() : QZ_DEMO_CHAIN_PEM;
                 download(new Blob([pem], { type: 'text/plain' }), 'digital-certificate.txt');
               }}>Download certificate (.txt)</button>
               {qzSettings.signMode === 'server' && <button class="btn small" onClick={() => updQz({ signUrl: '/api/qz/sign' })}>Use OpenLabel signing server</button>}
