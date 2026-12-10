@@ -34,13 +34,14 @@ export interface PluginLogLine { at: string; level: 'info' | 'warn' | 'error'; m
 /** Last lines logged by each plugin (core and server code, activation, route and event errors). */
 export class PluginLogs {
   private lines = new Map<string, PluginLogLine[]>();
-  constructor(private echo: (line: string) => void = (l) => console.warn(l)) {}
+  /** `echo` also receives the level, plugin id and bare message (the server routes it into its log). */
+  constructor(private echo: (line: string, level: PluginLogLine['level'], id: string, message: string) => void = (l) => console.warn(l)) {}
   write(id: string, level: PluginLogLine['level'], message: string): void {
     const list = this.lines.get(id) ?? [];
     list.push({ at: new Date().toISOString(), level, message: message.slice(0, 4000) });
     if (list.length > LOG_LINES) list.splice(0, list.length - LOG_LINES);
     this.lines.set(id, list);
-    this.echo(`[plugin ${id}] ${level === 'info' ? '' : `${level}: `}${message}`);
+    this.echo(`[plugin ${id}] ${level === 'info' ? '' : `${level}: `}${message}`, level, id, message);
   }
   get(id: string): PluginLogLine[] { return [...(this.lines.get(id) ?? [])]; }
   logger(id: string) {

@@ -646,3 +646,10 @@ fieldset.feature-toggles[disabled] { opacity: 0.55; }
 /* Field + button rows: the button aligns with the control, not the label above it. */
 .btn-row.end { align-items: flex-end; }
 .btn-row.end .field { flex: none; }
+
+/* Logs dialog */
+.log-view { margin-top: 10px; max-height: min(52vh, 460px); overflow: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; }
+.log-line { font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; padding: 1px 0; border-bottom: 1px solid var(--border); }
+.log-line:last-child { border-bottom: 0; }
+.log-time, .log-data { color: var(--muted); }
+.log-scope { color: var(--text-2); }

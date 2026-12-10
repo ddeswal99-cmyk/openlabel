@@ -46,6 +46,8 @@ export interface PrintOptions extends RenderOptions {
   allocateIndex?: () => number;
   /** Receives the rendered job (one buffer, or one per record for PNG) for a `download` target. */
   onOutput?: (parts: Buffer[]) => void;
+  /** Called after each target attempt (failover included), for logging. */
+  onAttempt?: (info: { target: PrinterTarget; ok: boolean; ms: number; bytes: number; error?: string }) => void;
 }
 
 export interface PrintJobRecord {
@@ -224,9 +226,12 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
 
   const errors: string[] = [];
   let refusals = 0;
+  const bytes = parts.reduce((n, b) => n + b.length, 0);
   for (const target of targets) {
+    const started = Date.now();
     try {
       await sendToTarget(parts, format, copies, target, options.fileRoot, options.onOutput);
+      options.onAttempt?.({ target, ok: true, ms: Date.now() - started, bytes });
       // A PNG file holds one picture: copies only exist once it reaches a printer.
       const fileImages = format === 'png' && (target.transport === 'file' || target.transport === 'download');
       return {
@@ -246,6 +251,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
         renderedAt: now.toISOString(),
       };
     } catch (e) {
+      options.onAttempt?.({ target, ok: false, ms: Date.now() - started, bytes, error: e instanceof Error ? e.message : String(e) });
       errors.push(`${target.transport}:${target.host ?? target.name ?? target.path ?? ''} → ${e instanceof Error ? e.message : String(e)}`);
       if (isPrintRefusal(e)) refusals++;
     }

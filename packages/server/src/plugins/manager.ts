@@ -140,7 +140,7 @@ export class PluginManager {
   readonly policy: PluginPolicyStore;
   private dataRoot: string;
 
-  constructor(dataDir: string, private host: HostInfo, private enabled = true, log: (msg: string) => void = (m) => console.warn(m)) {
+  constructor(dataDir: string, private host: HostInfo, private enabled = true, log: (msg: string, level: 'info' | 'warn' | 'error', id: string, message: string) => void = (m) => console.warn(m)) {
     this.logs = new PluginLogs(log);
     this.core = new CorePluginHost({ version: host.version, apiVersion: host.apiVersion, runtime: 'server' }, (id) => this.logs.logger(id));
     this.root = join(dataDir, 'plugins');
@@ -236,6 +236,11 @@ export class PluginManager {
       const errors = [...s.errors, ...(why.get(id) ?? [])];
       const status: PluginStatus = errors.length ? 'error' : m && disabled.includes(m.id) ? 'disabled' : blocked.has(id) ? 'blocked' : 'active';
       this.bootInfo.set(id, this.info(m, id, status, errors, s.warnings, s.sha256));
+      // Boot decisions are logged (they otherwise only show in the Plugins dialog).
+      if (status === 'error') this.logs.write(id, 'error', `not loaded: ${errors.join('; ')}`);
+      else if (status === 'blocked') this.logs.write(id, 'warn', blocked.get(id)!);
+      else if (status === 'disabled') this.logs.write(id, 'info', 'disabled (not loaded)');
+      for (const w of s.warnings) this.logs.write(id, 'warn', w);
     }
     for (const id of res.order) {
       const s = scanned.find((x) => x.s.manifest?.id === id)!.s;

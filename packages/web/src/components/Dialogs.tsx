@@ -3,6 +3,10 @@ import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDoc
 import { ApiError, api, printSubmit, readLocal, reloadApp, removeLocal, repairMargins, storedToken, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
+import { logFor } from '../log';
+
+const printLog = logFor('print');
+const libLog = logFor('library');
 import { availableTransports, ensureTransport, isPluginTransportId, normalizeTransportId, transportRender } from '../transports';
 import type { PrintTransportDef } from '@openlabel/core';
 import { Field, Icon, Modal, NumberField, Select, TextField, Toggle } from '../ui';
@@ -311,10 +315,13 @@ export function PrintDialog() {
         recs = scope === 'all' ? st.records : [st.records[st.activeRecord] ?? {}];
       }
       const merged = recs.map((r) => ({ ...(st.doc.defaults ?? {}), ...r }));
+      printLog.info('printing via plugin transport', { transport: active, format: cfg.format, printer: cfg.printer, copies, records: merged.length });
       const result = await def.print({ doc: st.doc, format: cfg.format, printer: cfg.printer, copies, dpi: cfg.dpi, records: merged, render: transportRender() });
+      printLog.info('printed via plugin transport', { transport: active, labels: result.labels, printer: result.printer });
       st.toast(`Printed ${result.labels} label(s) \u2192 ${def.label}: ${result.printer}`, 'success');
       st.set({ dialog: null });
     } catch (e) {
+      printLog.warn('plugin transport print failed', { transport: active, error: e });
       st.toast(`Print failed: ${(e as Error).message}`, 'error');
     } finally { setBusy(false); printSubmit.inFlight = false; }
   };
@@ -338,11 +345,14 @@ export function PrintDialog() {
         return { transport: 'tcp' as const, host: host!.trim(), port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9100 };
       }) : []),
     ];
+    const started = performance.now();
+    printLog.info('print submitted', { document: st.doc.name, transport: downloading ? 'download' : active, format: cfg.format, copies, dpi: cfg.dpi, scope, targets: failover.length });
     try {
       const job = await api<{ labels: number; target?: string; automationErrors?: string[]; pluginDrift?: string[]; files?: { name: string; mime: string; data: string }[] }>('/api/print', {
         document: st.doc, format: cfg.format, copies, dpi: cfg.dpi, failover, printPassword: password || undefined,
         ...(scope === 'current' ? { records: [st.records[st.activeRecord] ?? {}] } : scope === 'all' ? { records: st.records } : { allRecords: true }),
       });
+      printLog.info('print done', { labels: job.labels, target: job.target, ms: Math.round(performance.now() - started), files: job.files?.map((f) => f.name), automationErrors: job.automationErrors, pluginDrift: job.pluginDrift });
       for (const f of job.files ?? []) download(new Blob([Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0))], { type: f.mime }), f.name);
       const where = downloading ? `downloaded ${job.files?.map((f) => f.name).join(', ') ?? ''}` : `→ ${job.target ?? active}`;
       st.toast(`${downloading ? 'Rendered' : active === 'file' ? 'Saved' : 'Printed'} ${job.labels} label(s) ${where}${job.automationErrors?.length ? ` (${job.automationErrors.length} automation warning(s))` : ''}`, job.automationErrors?.length ? 'info' : 'success');
@@ -350,6 +360,7 @@ export function PrintDialog() {
       if (job.pluginDrift?.length) st.toast(`Plugin changes since approval — check the output: ${job.pluginDrift.join('; ')}`, 'error');
       st.set({ dialog: null });
     } catch (e) {
+      printLog[e instanceof ApiError && e.status < 500 ? 'info' : 'warn']('print failed', { ms: Math.round(performance.now() - started), error: (e as Error).message, ...(e instanceof ApiError ? { status: e.status, code: e.code } : {}) });
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); st.toast(password ? 'Wrong print password' : 'This label needs its print password', 'error'); }
       else st.toast(`Print failed: ${(e as Error).message}`, 'error');
     } finally { setBusy(false); printSubmit.inFlight = false; }
@@ -479,7 +490,9 @@ export function LibraryDialog() {
       if (baseRev === undefined && !force) {
         try { baseRev = (await api<{ rev: number }>(`/api/documents/${encodeURIComponent(st.doc.id)}`)).rev; } catch { /* not stored yet */ }
       }
+      libLog.debug('saving to library', { id: st.doc.id, name: st.doc.name, baseRev, force: !!force });
       const r = await api<{ rev: number; status: string }>('/api/documents', { document: st.doc, note: 'saved from designer', baseRev, force });
+      libLog.info('saved to library', { id: st.doc.id, rev: r.rev, status: r.status });
       // The dialog may have closed and another label opened (or this one been edited)
       // while the save was in flight: only the exact document that was saved may be
       // marked clean / pointed at the new revision — never whatever is open now.

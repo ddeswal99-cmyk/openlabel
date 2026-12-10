@@ -24,6 +24,7 @@ import { Monitors, type MonitorConfig } from './monitors.js';
 import { syncDocuments } from './sync.js';
 import { PluginError, PluginManager, type InstallCandidate } from './plugins/manager.js';
 import { PolicyError } from './plugins/policy.js';
+import { Logger, errorInfo, isLogLevel, redact, LOG_LEVELS, type LogLevel } from './log.js';
 import { PluginRouteTable } from './plugins/dispatcher.js';
 import { compareVersions, parseVersion, pluginDrift, PLUGIN_API_VERSION } from '@openlabel/plugin-api';
 import { ConfigError, HostEventBus, ServiceRegistry } from './plugins/server-host.js';
@@ -50,7 +51,8 @@ export interface ServerOptions {
   connections?: Record<string, string>;
   /** Hostnames REST data sources may call. Empty = REST sources disabled. */
   allowHosts?: string[];
-  logger?: boolean;
+  /** Structured logger (startServer passes one shared across restarts); default: from the environment, file only. */
+  log?: Logger;
   /** Load plugins from <dataDir>/plugins (default: on unless OPENLABEL_PLUGINS=off). Off = safe mode. */
   plugins?: boolean;
   /** Provided by startServer: restarts the server in-process (reloads plugins). */
@@ -131,8 +133,16 @@ function safeEqual(a: string, b: string): boolean {
 
 export function buildServer(options: ServerOptions = {}) {
   // forceCloseConnections: an in-process restart must not wait for open SSE streams.
-  const app = Fastify({ logger: options.logger ?? false, bodyLimit: 32 * 1024 * 1024, forceCloseConnections: true });
+  // Request ids are random (not req-1, req-2…) so lines from different restarts never collide.
+  const app = Fastify({ logger: false, bodyLimit: 32 * 1024 * 1024, forceCloseConnections: true, genReqId: () => randomBytes(5).toString('hex') });
   const dataDir = resolve(options.dataDir ?? process.env.OPENLABEL_DATA_DIR ?? join(homedir(), '.openlabel'));
+  const logger = options.log ?? Logger.fromEnv(dataDir, { console: 'off' });
+  const ownLogger = !options.log;
+  const log = {
+    server: logger.scope('server'), http: logger.scope('http'), auth: logger.scope('auth'), users: logger.scope('users'),
+    print: logger.scope('print'), render: logger.scope('render'), data: logger.scope('data'), automation: logger.scope('automation'),
+    plugins: logger.scope('plugins'), docs: logger.scope('documents'), triggers: logger.scope('triggers'), web: logger.scope('web'),
+  };
   const outputDir = join(dataDir, 'output');
   mkdirSync(outputDir, { recursive: true });
   const store = new DocumentStore(dataDir);
@@ -145,6 +155,8 @@ export function buildServer(options: ServerOptions = {}) {
     adminPassword: options.adminPassword ?? process.env.OPENLABEL_ADMIN_PASSWORD,
     signupMode: options.signupMode ?? envSignupMode(process.env.OPENLABEL_SIGNUP),
     onAdminCreated: (username, temporaryPassword) => {
+      // The password itself goes to the console only, never to the log.
+      log.auth.warn('first-run administrator account created with a temporary password (printed on the console)', { username });
       console.log([
         '',
         '================================================================',
@@ -183,9 +195,21 @@ export function buildServer(options: ServerOptions = {}) {
   addFontDir(fontsDir);
   // File data sources may read the data directory, but never the server's own state in it
   // (accounts and sessions, plugin code/secrets, stored documents, logs, counters, monitors).
-  const PRIVATE_DATA = /^(users\.json|counters\.json|deleted\.json|monitors[^/]*\.json|[^/]*\.jsonl|[^/]*\.lock|[^/]*\.tmp)$|^(plugins|plugin-data|documents|fonts|templates)(\/|$)|^\./;
-  const loadOpts = { sandbox: dataDir, sandboxDeny: (rel: string) => PRIVATE_DATA.test(rel), allowHosts: options.allowHosts ?? [], sql: (c: string, q: string) => connections.select(c, q) };
-  const plugins = new PluginManager(dataDir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, options.plugins ?? process.env.OPENLABEL_PLUGINS !== 'off');
+  const PRIVATE_DATA = /^(users\.json|counters\.json|deleted\.json|monitors[^/]*\.json|[^/]*\.jsonl|[^/]*\.lock|[^/]*\.tmp)$|^(plugins|plugin-data|documents|fonts|templates|logs)(\/|$)|^\./;
+  // Case-insensitive file systems (Windows, macOS): `LOGS/x` is `logs/x`.
+  const foldCase = process.platform === 'win32' || process.platform === 'darwin';
+  // A log directory set inside the data dir (OPENLABEL_LOG_DIR) is private wherever it is.
+  const logDir = logger.file ? dirname(logger.file) : undefined;
+  const inLogDir = (rel: string) => {
+    if (!logDir) return false;
+    const abs = resolve(dataDir, rel);
+    const [a, d] = foldCase ? [abs.toLowerCase(), logDir.toLowerCase()] : [abs, logDir];
+    return a === d || a.startsWith(d + sep);
+  };
+  const sandboxDeny = (rel: string) => PRIVATE_DATA.test(foldCase ? rel.toLowerCase() : rel) || inLogDir(rel);
+  const loadOpts = { sandbox: dataDir, sandboxDeny, allowHosts: options.allowHosts ?? [], sql: (c: string, q: string) => connections.select(c, q) };
+  const plugins = new PluginManager(dataDir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, options.plugins ?? process.env.OPENLABEL_PLUGINS !== 'off',
+    (_line, level, id, message) => logger.write(level, `plugin:${id}`, message));
   /** Changes on every (re)start: lets a browser tell that an in-process restart finished. */
   const bootId = randomBytes(6).toString('hex');
   const watchers = new Map<string, FSWatcher>();
@@ -206,6 +230,48 @@ export function buildServer(options: ServerOptions = {}) {
   const PUBLIC_AUTH_PATHS = new Set(['/api/auth/config', '/api/auth/signup', '/api/auth/login']);
   /** What a must-change-password session may still do. */
   const MUST_CHANGE_ALLOWED = new Set(['/api/auth/config', '/api/auth/me', '/api/auth/change-password', '/api/auth/logout']);
+  // --- anonymous log budget ----------------------------------------------------------------------
+  // Unauthenticated callers (failed sign-ins, probes) may write a bounded number of lines per
+  // address, so a flood cannot rotate away the log (and with it the trace of the flood).
+  const anonBudget = new Map<string, { n: number; reset: number; dropped: number }>();
+  const ANON_LINES_PER_MIN = 120;
+  const anonMayLog = (ip: string): boolean => {
+    const now = Date.now();
+    let b = anonBudget.get(ip);
+    if (!b || b.reset <= now) {
+      if (b?.dropped) log.auth.warn('log lines from an unauthenticated address were suppressed', { ip, suppressed: b.dropped, perMinute: ANON_LINES_PER_MIN });
+      b = { n: 0, reset: now + 60_000, dropped: 0 };
+      anonBudget.set(ip, b);
+      if (anonBudget.size > 10_000) for (const [k, v] of anonBudget) if (v.reset <= now) anonBudget.delete(k);
+    }
+    if (++b.n <= ANON_LINES_PER_MIN) return true;
+    if (b.n === ANON_LINES_PER_MIN + 1) log.auth.warn('too many log lines from an unauthenticated address: suppressing for the rest of the minute', { ip });
+    b.dropped++;
+    return false;
+  };
+
+  // --- request log: one line per request, with who, how long and the outcome -------------------
+  app.addHook('onRequest', async (req, reply) => {
+    reply.header('x-request-id', req.id);
+    if (logger.enabled('trace')) log.http.trace(`→ ${req.method} ${req.url.split('?')[0]}`, { reqId: req.id, ip: req.ip, ua: req.headers['user-agent'] });
+  });
+  app.addHook('onResponse', async (req, reply) => {
+    const path = req.url.split('?')[0]!;
+    const status = reply.statusCode;
+    // Polling and static files are trace; API calls debug; client errors info; server errors are logged by the error handler.
+    const quiet = path === '/health' || path.startsWith('/api/logs') || /\/events$/.test(path);
+    const level: LogLevel = status >= 500 ? 'warn' : status >= 400 ? (quiet ? 'debug' : 'info') : quiet || !path.startsWith('/api/') ? 'trace' : 'debug';
+    if (!logger.enabled(level)) return;
+    if (!req.user && status >= 400 && !anonMayLog(req.ip)) return;
+    const len = reply.getHeader('content-length');
+    log.http[level](`${req.method} ${path} ${status}`, {
+      reqId: req.id, ms: Math.round(reply.elapsedTime * 10) / 10, ip: req.ip,
+      ...(req.user ? { user: req.user } : {}), ...(req.authVia ? { via: req.authVia } : {}),
+      ...(len !== undefined ? { bytes: Number(len) } : {}),
+      ...(req.url.includes('?') ? { query: Object.keys((req.query ?? {}) as object).join(',') } : {}),
+    });
+  });
+
   app.addHook('onRequest', async (req, reply) => {
     // Judge the path the router will use: %61pi/… decodes to api/… and must not skip authentication.
     const rawPath = req.url.split('?')[0]!;
@@ -235,6 +301,7 @@ export function buildServer(options: ServerOptions = {}) {
         }
         if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)
           && !userStore.checkCsrf(req.sessionToken, req.headers['x-csrf-token'] as string | undefined)) {
+          log.auth.warn('CSRF check failed', { reqId: req.id, user: req.user, method: req.method, path: decoded, ip: req.ip, hasHeader: !!req.headers['x-csrf-token'] });
           return reply.code(403).send({ error: 'Missing or invalid CSRF token', code: 'CSRF' });
         }
         return;
@@ -260,20 +327,21 @@ export function buildServer(options: ServerOptions = {}) {
         }
         return;
       }
+      if (anonMayLog(req.ip)) log.auth.debug('unauthenticated API request', { reqId: req.id, path: decoded, ip: req.ip, hadCookie: !!rawCookie, hadBearer: !!given });
       return reply.code(401).send({ error: 'Unauthorized' });
     }
     if (tokenList.length) {
       const match = tokenList.find(([t]) => safeEqual(t, given));
-      if (!match) return reply.code(401).send({ error: 'Unauthorized' });
+      if (!match) { if (anonMayLog(req.ip)) log.auth.debug('bad or missing bearer token', { reqId: req.id, path: decoded, ip: req.ip, hadBearer: !!given }); return reply.code(401).send({ error: 'Unauthorized' }); }
       req.role = match[1].role;
       req.user = match[1].name;
       req.authVia = 'token';
     } else {
-      if (!isLoopback(req.ip)) return reply.code(401).send({ error: 'Remote access requires OPENLABEL_TOKENS' });
+      if (!isLoopback(req.ip)) { if (anonMayLog(req.ip)) log.auth.info('remote request refused: no tokens configured', { ip: req.ip, path: decoded }); return reply.code(401).send({ error: 'Remote access requires OPENLABEL_TOKENS' }); }
       // Loopback-admin is only safe for genuinely local names: a DNS-rebinding page
       // resolves its domain to 127.0.0.1 but arrives with its own Host header.
       const hostName = (req.headers.host ?? '').toLowerCase().replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1');
-      if (!['localhost', '127.0.0.1', '::1'].includes(hostName)) return reply.code(403).send({ error: 'Invalid Host header' });
+      if (!['localhost', '127.0.0.1', '::1'].includes(hostName)) { if (anonMayLog(req.ip)) log.auth.warn('loopback request with a foreign Host header refused (DNS rebinding?)', { host: hostName, path: decoded }); return reply.code(403).send({ error: 'Invalid Host header' }); }
       req.role = 'admin';
       req.user = 'local';
       req.authVia = 'loopback';
@@ -289,7 +357,10 @@ export function buildServer(options: ServerOptions = {}) {
   });
 
   const need = (req: FastifyRequest, role: Role) => {
-    if (!hasPermission(req.role, role)) throw new HttpError(403, `Requires ${role} role`);
+    if (!hasPermission(req.role, role)) {
+      log.auth.info('refused: role too low', { reqId: req.id, user: req.user, role: req.role, needs: role, path: req.url.split('?')[0] });
+      throw new HttpError(403, `Requires ${role} role`);
+    }
   };
 
   /**
@@ -299,7 +370,10 @@ export function buildServer(options: ServerOptions = {}) {
    */
   const needFeature = (req: FastifyRequest, feature: FeatureKey) => {
     if (!req.account || req.account.role === 'admin') return;
-    if (!req.account.features[feature]) throw new HttpError(403, `The '${feature}' feature is disabled for your account`, 'FEATURE_DISABLED');
+    if (!req.account.features[feature]) {
+      log.auth.info('refused: feature off for account', { reqId: req.id, user: req.user, feature, path: req.url.split('?')[0] });
+      throw new HttpError(403, `The '${feature}' feature is disabled for your account`, 'FEATURE_DISABLED');
+    }
   };
   /** Print destinations and the feature each one needs (on top of `printing`). */
   const TRANSPORT_FEATURE: Record<string, FeatureKey> = { tcp: 'printNetwork', cups: 'printSystem', windows: 'printSystem', file: 'printFile', download: 'printDownload' };
@@ -307,7 +381,10 @@ export function buildServer(options: ServerOptions = {}) {
   const hasFeature = (req: FastifyRequest, feature: FeatureKey): boolean => !req.account || req.account.role === 'admin' || !!req.account.features[feature];
   const needTransport = (req: FastifyRequest, transport: string) => {
     const f = TRANSPORT_FEATURE[transport];
-    if (f && !hasFeature(req, f)) throw new HttpError(403, `Printing to ${TRANSPORT_NAME[transport]} is disabled for your account`, 'FEATURE_DISABLED');
+    if (f && !hasFeature(req, f)) {
+      log.auth.info('refused: print destination off for account', { reqId: req.id, user: req.user, transport, feature: f });
+      throw new HttpError(403, `Printing to ${TRANSPORT_NAME[transport]} is disabled for your account`, 'FEATURE_DISABLED');
+    }
   };
   /** Whether the caller may use one plugin: the plugins feature plus the account's plugin allow-list. */
   const pluginAllowed = (req: FastifyRequest, pluginId: string): boolean => {
@@ -322,7 +399,8 @@ export function buildServer(options: ServerOptions = {}) {
 
   // --- user accounts: signup / signin / sessions -------------------------------------
   const auditUser = (req: FastifyRequest, action: string, detail?: string) => {
-    try { store.auditLog().record({ user: req.user, action, detail }); } catch { /* audit is best-effort here */ }
+    log.users.info(action, { by: req.user, ...(detail ? { detail } : {}) });
+    try { store.auditLog().record({ user: req.user, action, detail }); } catch (e) { log.server.error('could not write the audit log', { err: errorInfo(e) }); }
   };
   /** Cross-origin form posts must not be able to drive signup/signin (login CSRF). */
   const rejectCrossOrigin = (req: FastifyRequest) => {
@@ -372,9 +450,10 @@ export function buildServer(options: ServerOptions = {}) {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
     rejectCrossOrigin(req);
     const body = req.body as { username?: unknown; password?: unknown; displayName?: unknown; email?: unknown };
-    if (signupThrottled(req.ip)) throw new HttpError(429, 'Too many sign-ups from this address. Try again later.', 'LOCKED');
+    if (signupThrottled(req.ip)) { if (anonMayLog(req.ip)) log.auth.warn('sign-up throttled', { ip: req.ip }); throw new HttpError(429, 'Too many sign-ups from this address. Try again later.', 'LOCKED'); }
     let result: ReturnType<UserStore['signup']>;
-    try { result = userStore.signup(body); } catch (e) { userError(e); }
+    try { result = userStore.signup(body); } catch (e) { if (anonMayLog(req.ip)) log.auth.info('sign-up refused', { ip: req.ip, username: typeof body.username === 'string' ? body.username.slice(0, 40) : undefined, reason: (e as Error).message }); userError(e); }
+    log.auth.info('account signed up', { username: result!.user.username, pending: result!.pending, ip: req.ip });
     recordSignup(req.ip);
     auditUser(req, 'user-signup', `${result!.user.username}${result!.pending ? ' (pending approval)' : ''}`);
     if (result!.pending) return reply.code(201).send({ user: result!.user, pending: true });
@@ -385,10 +464,17 @@ export function buildServer(options: ServerOptions = {}) {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
     rejectCrossOrigin(req);
     const body = req.body as { username?: unknown; password?: unknown };
-    if (loginThrottled(req.ip)) throw new HttpError(429, 'Too many sign-in attempts. Try again later.', 'LOCKED');
+    const who = typeof body.username === 'string' ? body.username.trim().toLowerCase().slice(0, 40) : undefined;
+    if (loginThrottled(req.ip)) { if (anonMayLog(req.ip)) log.auth.warn('sign-in throttled for this address', { ip: req.ip, username: who }); throw new HttpError(429, 'Too many sign-in attempts. Try again later.', 'LOCKED'); }
     let auth: ReturnType<UserStore['authenticate']>;
     try { auth = userStore.authenticate(body.username, body.password); }
-    catch (e) { recordLoginFailure(req.ip); userError(e); }
+    catch (e) {
+      recordLoginFailure(req.ip);
+      const code = (e as UserError).code;
+      if (anonMayLog(req.ip)) log.auth[code === 'LOCKED' ? 'warn' : 'info']('sign-in failed', { username: who, ip: req.ip, status: (e as UserError).statusCode, ...(code ? { code } : {}) });
+      userError(e);
+    }
+    log.auth.info('signed in', { username: auth!.user.username, role: auth!.user.role, ip: req.ip });
     setSessionCookie(req, reply, auth!.sessionToken);
     try { store.auditLog().record({ user: auth!.user.username, action: 'user-login' }); } catch { /* best-effort */ }
     return { user: auth!.user, csrfToken: auth!.csrfToken, expiresAt: auth!.expiresAt };
@@ -396,6 +482,7 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/auth/logout', async (req, reply) => {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
     if (req.sessionToken) userStore.logout(req.sessionToken);
+    log.auth.info('signed out', { username: req.account?.username ?? req.user, ip: req.ip });
     clearSessionCookie(reply);
     return { loggedOut: true, ...(req.account ? { user: req.account.username } : {}) };
   });
@@ -417,6 +504,7 @@ export function buildServer(options: ServerOptions = {}) {
     try { userStore.changePassword(req.account.id, body.currentPassword, body.newPassword, req.sessionToken); }
     catch (e) {
       if (e instanceof UserError && e.statusCode === 401) { recordLoginFailure(req.ip); auditUser(req, 'user-password-change-failed'); }
+      log.auth.info('password change refused', { username: req.account.username, reason: (e as Error).message });
       userError(e);
     }
     auditUser(req, 'user-password-changed');
@@ -506,8 +594,20 @@ export function buildServer(options: ServerOptions = {}) {
     return asDoc(body.document);
   };
 
-  const loadRecords = (doc: LabelDocument) => recordsForDocument(doc, loadOpts)
-    .catch((e: unknown) => { throw new HttpError(400, `Data source: ${e instanceof Error ? e.message : String(e)}`); });
+  const dataSourceInfo = (doc: LabelDocument) => {
+    const d = doc.data as { kind?: string; path?: string; url?: string; connection?: string } | undefined;
+    return { documentId: doc.id, kind: d?.kind ?? 'none', ...(d?.path ? { path: d.path } : {}), ...(d?.url ? { host: (() => { try { return new URL(d.url!).host; } catch { return 'invalid'; } })() } : {}), ...(d?.connection ? { connection: d.connection } : {}) };
+  };
+  const loadRecords = (doc: LabelDocument) => {
+    const started = Date.now();
+    return recordsForDocument(doc, loadOpts).then((rows) => {
+      log.data.debug('data source loaded', { ...dataSourceInfo(doc), records: rows.length, ms: Date.now() - started });
+      return rows;
+    }, (e: unknown) => {
+      log.data.warn('data source failed', { ...dataSourceInfo(doc), ms: Date.now() - started, err: errorInfo(e) });
+      throw new HttpError(400, `Data source: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  };
 
   const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
   const recordsFor = async (doc: LabelDocument, body: { record?: Record<string, unknown>; records?: Record<string, unknown>[]; allRecords?: boolean; formValues?: Record<string, string | number | boolean> }) => {
@@ -546,6 +646,8 @@ export function buildServer(options: ServerOptions = {}) {
   /** Run one side-effecting automation action; never throws (failures are returned). */
   const runAction = async (doc: LabelDocument, action: AutomationAction, record: Record<string, unknown>, user?: string): Promise<string | undefined> => {
     const ctx = { record: { ...(doc.defaults ?? {}), ...record }, defaults: doc.defaults, variables: doc.variables };
+    const started = Date.now();
+    log.automation.debug(`running ${action.type} action`, { documentId: doc.id, user });
     try {
       switch (action.type) {
         case 'log':
@@ -574,9 +676,11 @@ export function buildServer(options: ServerOptions = {}) {
           break;
         default: break;
       }
+      log.automation.debug(`${action.type} action done`, { documentId: doc.id, ms: Date.now() - started });
       return undefined;
     } catch (e) {
       const msg = `${action.type}: ${e instanceof Error ? e.message : String(e)}`;
+      log.automation.warn(`${action.type} action failed`, { documentId: doc.id, user, ms: Date.now() - started, err: errorInfo(e) });
       store.auditLog().record({ user, action: 'automation:failed', documentId: doc.id, detail: msg });
       return msg;
     }
@@ -652,6 +756,14 @@ export function buildServer(options: ServerOptions = {}) {
     if (opts.req && !hasFeature(opts.req, 'data') && (autoDoc.automations ?? []).some((au) => au.actions.some((x) => x.type === 'sql'))) {
       throw new HttpError(403, 'This label runs SQL automations, which need the data feature', 'FEATURE_DISABLED');
     }
+    const started = Date.now();
+    const plog = log.print.child('job', { reqId: opts.req?.id, documentId: doc.id, user });
+    plog.debug('print requested', {
+      document: doc.name, format: body.format ?? 'zpl', copies: body.copies ?? 1, dpi: body.dpi, reprint: !!reprint,
+      targets: (body.failover?.length ? body.failover : [{ transport: body.transport ?? 'file', host: body.host, port: body.port, name: body.printer, path: body.path }])
+        .map((tg) => `${tg.transport}${tg.host ? `:${tg.host}:${tg.port ?? 9100}` : ''}${(tg as { name?: string }).name ? `:${(tg as { name?: string }).name}` : ''}${tg.path ? `:${tg.path}` : ''}`),
+      records: Array.isArray(body.records) ? body.records.length : body.allRecords ? 'data source' : body.formValues ? 'form' : 1,
+    });
     const first = await recordsFor(doc, body);
     if (first.length > MAX_PRINT_RECORDS) throw new HttpError(413, `Too many records in one job (${first.length}; the limit is ${MAX_PRINT_RECORDS})`, 'TOO_MANY_RECORDS');
     // A reprint's records already went through beforePrint (computed fields are stored).
@@ -665,6 +777,7 @@ export function buildServer(options: ServerOptions = {}) {
     const baseline = reprint?.plugins ?? approval?.plugins;
     const drift = baseline && used.length ? pluginDrift(baseline, plugins.fingerprints(), used, reprint ? 'the original print' : 'approval') : [];
     if (drift.length) {
+      plog.warn('plugin drift since approval/original print', { drift });
       store.auditLog().record({ user, action: 'print:plugin-drift', documentId: doc.id, detail: drift.join('; ').slice(0, 500) });
     }
     const validPort = (p: unknown): boolean => p === undefined || (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535);
@@ -682,6 +795,9 @@ export function buildServer(options: ServerOptions = {}) {
         index: reprint?.index,
         allocateIndex: reprint ? undefined : () => counterStart(doc, records.length),
         now: reprint?.now,
+        onAttempt: (a) => plog[a.ok ? 'debug' : 'warn'](a.ok ? 'sent to target' : 'target failed', {
+          transport: a.target.transport, target: a.target.host ? `${a.target.host}:${a.target.port ?? 9100}` : a.target.name ?? a.target.path, ms: a.ms, bytes: a.bytes, ...(a.error ? { error: a.error } : {}),
+        }),
         onOutput: opts.download ? (parts) => {
           // Refused before the job is recorded (no history, audit or automations for it).
           const size = parts.reduce((n, b) => n + b.length, 0);
@@ -691,6 +807,8 @@ export function buildServer(options: ServerOptions = {}) {
       });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
+      if (isPrintRefusal(e)) plog.info('print refused', { ms: Date.now() - started, reason: message });
+      else plog.error('print failed', { ms: Date.now() - started, err: errorInfo(e) });
       store.auditLog().record({ user, action: 'print-failed', documentId: doc.id, detail: message.slice(0, 300) });
       // Client-caused refusals (bad document/target) are 422s, not printer outages:
       // no onError automations, alert mail or plugin failure events for a bad request.
@@ -709,6 +827,7 @@ export function buildServer(options: ServerOptions = {}) {
     store.printHistory().add(job);
     pluginEvents.emit('print:after', { documentId: doc.id, jobId: job.id, labels: job.labels, format, target: job.target, user, reprint: !!reprint });
     store.auditLog().record({ user, action: 'print', documentId: doc.id, detail: `${job.labels} label(s) → ${job.target ?? job.transport}` });
+    plog.info('printed', { jobId: job.id, labels: job.labels, records: records.length, format, transport: job.transport, target: job.target, ms: Date.now() - started, ...(output ? { bytes: output.reduce((n, b) => n + b.length, 0) } : {}) });
     const automationErrors: string[] = [];
     for (let i = 0; i < records.length; i++) {
       const rec = { ...records[i]!, job_id: job.id, labels: job.labels, printer: job.target ?? job.transport, user: user ?? '' };
@@ -897,10 +1016,12 @@ export function buildServer(options: ServerOptions = {}) {
     catch (e) {
       const code = (e as { code?: string }).code;
       if (code === 'PLUGIN_NOT_APPROVED' || code === 'PLUGIN_UNSIGNED' || code === 'PLUGIN_DOWNGRADE') {
+        log.plugins.warn('plugin install refused', { by: req.user, code, reason: (e as Error).message });
         store.auditLog().record({ user: req.user, action: 'plugin-install-refused', detail: `${code}: ${(e as Error).message}`.slice(0, 400) });
       }
       throw e;
     }
+    log.plugins.info('plugin installed', { id: info.id, version: info.version, by: req.user, replaced: body.replace === true, signatureStatus: info.signature, approved: info.approved, status: info.status });
     store.auditLog().record({ user: req.user, action: 'plugin-installed', detail: `${info.id} ${info.version}${body.replace === true ? ' (replaced)' : ''} sha256=${(info.sha256 ?? '?').slice(0, 16)}${info.signature ? ` [signature: ${info.signature}${info.signer ? ` by ${info.signer}` : ''}]` : ''}${info.approved ? '' : ' [not on the approved list]'}` });
     return info;
   });
@@ -919,6 +1040,7 @@ export function buildServer(options: ServerOptions = {}) {
     need(req, 'admin');
     const body = req.body as { approved?: unknown; allowUnapproved?: unknown; requireSigned?: unknown };
     try { plugins.policy.update(body); } catch (e) { policyError(e); }
+    log.plugins.info('plugin policy changed', { by: req.user, change: body });
     store.auditLog().record({ user: req.user, action: 'plugin-policy', detail: Object.entries(body).filter(([k]) => ['approved', 'allowUnapproved', 'requireSigned'].includes(k)).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(',') : String(v)}`).join('; ').slice(0, 500) });
     return policyView();
   });
@@ -957,6 +1079,7 @@ export function buildServer(options: ServerOptions = {}) {
     const body = req.body as { id?: unknown; enabled?: unknown };
     if (typeof body.id !== 'string' || typeof body.enabled !== 'boolean') throw new HttpError(400, 'id and enabled (boolean) are required');
     const info = plugins.setEnabled(body.id, body.enabled);
+    log.plugins.info(body.enabled ? 'plugin enabled' : 'plugin disabled', { id: body.id, by: req.user });
     store.auditLog().record({ user: req.user, action: body.enabled ? 'plugin-enabled' : 'plugin-disabled', detail: body.id });
     return info;
   });
@@ -965,6 +1088,7 @@ export function buildServer(options: ServerOptions = {}) {
     const body = req.body as { id?: unknown };
     if (typeof body.id !== 'string') throw new HttpError(400, 'id is required');
     plugins.uninstall(body.id);
+    log.plugins.info('plugin uninstalled', { id: body.id, by: req.user });
     store.auditLog().record({ user: req.user, action: 'plugin-uninstalled', detail: body.id });
     return { uninstalled: body.id };
   });
@@ -974,6 +1098,7 @@ export function buildServer(options: ServerOptions = {}) {
     if (!options.restart) throw new HttpError(501, 'This server cannot restart itself; restart the process to apply plugin changes', 'NO_RESTART');
     if (restarting) return { restarting: true };
     restarting = true;
+    log.server.info('restart requested', { by: req.user });
     store.auditLog().record({ user: req.user, action: 'server-restart', detail: 'requested from the API' });
     // Answer first; the restart closes every connection, including this one.
     const restart = options.restart;
@@ -1009,6 +1134,61 @@ export function buildServer(options: ServerOptions = {}) {
     doc.objects = doc.objects.map((o) => (o.id === 'title' ? { ...o, text: 'OpenLabel test' } : o));
     return doPrint({ document: doc, format: body.format ?? 'zpl', transport: body.transport ?? 'tcp', host: body.host, port: body.port, printer: body.printer, record: { sku: 'TEST-0001' } }, req.user, undefined, { req });
   });
+  // --- logs: admin viewer, runtime level, browser error reports ---------------------------------
+  app.get('/api/logs', async (req) => {
+    need(req, 'admin');
+    const q = req.query as { level?: string; scope?: string; q?: string; limit?: string; before?: string };
+    if (q.level !== undefined && !isLogLevel(q.level)) throw new HttpError(400, `level must be one of ${LOG_LEVELS.join(', ')}`);
+    return {
+      level: logger.level, levels: LOG_LEVELS, file: logger.file ?? null,
+      entries: logger.recent({ level: q.level as LogLevel | undefined, scope: q.scope || undefined, q: q.q?.slice(0, 200) || undefined, limit: Math.max(1, Math.min(2000, Number(q.limit) || 200)), before: q.before ? Number(q.before) : undefined }),
+    };
+  });
+  app.get('/api/logs/download', async (req, reply) => {
+    need(req, 'admin');
+    log.server.info('log file downloaded', { by: req.user });
+    return reply.type('application/x-ndjson; charset=utf-8').header('content-disposition', 'attachment; filename="openlabel-log.jsonl"').send(logger.fileText());
+  });
+  app.post('/api/logs/level', async (req) => {
+    need(req, 'admin');
+    const level = (req.body as { level?: unknown }).level;
+    if (!isLogLevel(level)) throw new HttpError(400, `level must be one of ${LOG_LEVELS.join(', ')}`);
+    const before = logger.level;
+    logger.setLevel(level);
+    // warn, so the change itself is kept whatever the new threshold is.
+    log.server.warn('log level changed', { from: before, to: level, by: req.user });
+    store.auditLog().record({ user: req.user, action: 'log-level', detail: `${before} → ${level}` });
+    return { level };
+  });
+  /** Browser errors (and debug lines the client chooses to send), per signed-in caller, rate-limited. */
+  const clientLogBudget = new Map<string, { n: number; bytes: number; reset: number }>();
+  const CLIENT_BYTES_PER_MIN = 64 * 1024;
+  app.post('/api/logs/client', { bodyLimit: 64 * 1024 }, async (req) => {
+    const key = req.user ?? req.ip;
+    const now = Date.now();
+    let b = clientLogBudget.get(key);
+    if (!b || b.reset <= now) { b = { n: 0, bytes: 0, reset: now + 60_000 }; clientLogBudget.set(key, b); }
+    if (++b.n > 30 || b.bytes >= CLIENT_BYTES_PER_MIN) return { accepted: 0, throttled: true };
+    if (clientLogBudget.size > 5000) for (const [k, v] of clientLogBudget) if (v.reset <= now) clientLogBudget.delete(k);
+    const entries = (req.body as { entries?: unknown }).entries;
+    if (!Array.isArray(entries)) throw new HttpError(400, 'entries must be a list');
+    let accepted = 0;
+    for (const e of entries.slice(0, 20)) {
+      if (!isRecord(e)) continue;
+      const level: LogLevel = isLogLevel(e.level) && e.level !== 'trace' ? e.level : 'info';
+      const msg = String(e.msg ?? '').slice(0, 500);
+      // Each entry's data is capped after redaction (a 64KB body of tiny strings stays small).
+      let data: unknown = isRecord(e.data) ? redact(e.data) : undefined;
+      const dataText = data === undefined ? '' : JSON.stringify(data);
+      if (dataText.length > 4096) data = { truncated: `${dataText.slice(0, 4000)}…`, bytes: dataText.length };
+      b.bytes += msg.length + Math.min(dataText.length, 4100);
+      if (b.bytes > CLIENT_BYTES_PER_MIN) break;
+      log.web[level](msg, { user: req.user, ip: req.ip, ...(data !== undefined ? { data } : {}), ...(typeof e.url === 'string' ? { page: e.url.slice(0, 200) } : {}), ...(typeof e.t === 'string' ? { clientTime: e.t.slice(0, 40) } : {}) });
+      accepted++;
+    }
+    return { accepted };
+  });
+
   app.get('/api/stats', async (req) => {
     need(req, 'operator');
     const m = process.memoryUsage();
@@ -1039,6 +1219,7 @@ export function buildServer(options: ServerOptions = {}) {
     const missing = [...new Set(records.flatMap((record) => missingPluginObjects(doc, { record, records })))];
     if (missing.length) throw new HttpError(422, `Cannot render: ${missing.join('; ')}`, 'PLUGIN_MISSING');
     let out: string | Buffer;
+    const started = Date.now();
     try {
       out = await renderBatch(doc, format, records, {
         dpi: body.dpi ?? (format === 'svg' ? 96 : (['png', 'pdf', 'jpg', 'bmp', 'tiff', 'pbm'] as RenderFormat[]).includes(format) ? 300 : 203),
@@ -1049,6 +1230,7 @@ export function buildServer(options: ServerOptions = {}) {
       if (e instanceof Error && (/^Output would be .* pixels \(limit/.test(e.message) || /^Cannot render/.test(e.message))) throw new HttpError(400, e.message);
       throw e;
     }
+    log.render.debug('rendered', { reqId: req.id, documentId: doc.id, format, records: records.length, copies: body.copies, ms: Date.now() - started, bytes: typeof out === 'string' ? Buffer.byteLength(out) : out.length });
     return reply.type(MIME[format]).send(out);
   });
 
@@ -1135,11 +1317,15 @@ export function buildServer(options: ServerOptions = {}) {
       if (!incoming.security.printPassword) delete incoming.security.printPassword;
     }
     const stored = store.put(syncRequires(incoming), { by: req.user, note: body.note, baseRev: body.force ? undefined : body.baseRev });
+    log.docs.info('document saved', { reqId: req.id, id: stored.id, name: incoming.name, rev: stored.rev, by: req.user, forced: !!body.force, objects: incoming.objects.length });
     return { id: stored.id, rev: stored.rev, revisions: stored.revisions.length, status: stored.status };
   });
   app.delete('/api/documents/:id', async (req) => {
     need(req, 'admin');
-    return { deleted: store.delete((req.params as { id: string }).id, req.user) };
+    const id = (req.params as { id: string }).id;
+    const deleted = store.delete(id, req.user);
+    log.docs.info('document deleted', { id, by: req.user, deleted });
+    return { deleted };
   });
 
   /** Signed workflow step: submit → review → approve/reject → retire. The caller's name is the signer. */
@@ -1153,6 +1339,7 @@ export function buildServer(options: ServerOptions = {}) {
     const doc = store.get(id)?.document;
     // An approval also records the plugins whose code shapes the label's output (drift is warned at print).
     const updated = store.transition(id, action, req.user ?? 'unknown', body.reason ?? '', options.fourEyes, action === 'approve' && doc ? { plugins: pluginsFor(doc) } : {});
+    log.docs.info(`document ${action}`, { id, by: req.user, status: updated.status, rev: updated.rev });
     return { id, status: updated.status, signature: updated.signatures.at(-1) };
   });
 
@@ -1261,16 +1448,23 @@ export function buildServer(options: ServerOptions = {}) {
   const monitors = new Monitors(join(dataDir, 'monitors.json'),
     async (c) => {
       const stored = store.get(c.documentId);
-      if (!stored) throw new Error(`Document not found: ${c.documentId}`);
-      return recordsForDocument(stored.document, loadOpts);
+      if (!stored) { log.triggers.warn('monitor document missing', { monitor: c.id, documentId: c.documentId }); throw new Error(`Document not found: ${c.documentId}`); }
+      const started = Date.now();
+      try {
+        const rows = await recordsForDocument(stored.document, loadOpts);
+        log.triggers.trace('monitor polled', { monitor: c.id, rows: rows.length, ms: Date.now() - started });
+        return rows;
+      } catch (e) { log.triggers.warn('monitor poll failed', { monitor: c.id, ms: Date.now() - started, err: errorInfo(e) }); throw e; }
     },
     async (c, rows) => {
-      await doPrint({ documentId: c.documentId, format: c.format, records: rows, failover: c.target ? [c.target] : undefined }, `monitor:${c.id}`);
+      log.triggers.info('monitor found new rows', { monitor: c.id, rows: rows.length });
+      try { await doPrint({ documentId: c.documentId, format: c.format, records: rows, failover: c.target ? [c.target] : undefined }, `monitor:${c.id}`); }
+      catch (e) { log.triggers.warn('monitor print failed (retried next poll)', { monitor: c.id, err: errorInfo(e) }); throw e; }
     });
   // Restart monitors persisted by a previous run (seen keys persisted alongside, so
   // rows printed before the restart are not reprinted).
   for (const cfg of monitors.savedConfigs()) {
-    void monitors.start(cfg).catch((e) => console.warn(`OpenLabel: could not restart monitor ${cfg.id}: ${e instanceof Error ? e.message : String(e)}`));
+    void monitors.start(cfg).then(() => log.triggers.info('monitor restored', { monitor: cfg.id, documentId: cfg.documentId }), (e) => log.triggers.warn('could not restart monitor', { monitor: cfg.id, err: errorInfo(e) }));
   }
   app.get('/api/monitors', async (req) => { need(req, 'operator'); return monitors.list(); });
   app.post('/api/monitors/start', async (req) => {
@@ -1285,6 +1479,7 @@ export function buildServer(options: ServerOptions = {}) {
     if (!store.get(c.documentId)) throw new HttpError(404, `Document not found: ${c.documentId}`);
     checkTriggerTarget(c);
     const state = await monitors.start({ intervalSec: 30, ...c } as MonitorConfig);
+    log.triggers.info('monitor started', { monitor: c.id, documentId: c.documentId, intervalSec: c.intervalSec ?? 30, by: req.user });
     return state;
   });
   app.post('/api/monitors/:id/poll', async (req) => {
@@ -1407,6 +1602,7 @@ export function buildServer(options: ServerOptions = {}) {
       await doPrint({ documentId: t.documentId, format: t.format, records, failover: t.target ? [t.target] : undefined }, source);
       return true;
     } catch (e) {
+      log.triggers.warn('triggered print failed', { source, documentId: t.documentId, records: records.length, err: errorInfo(e) });
       store.auditLog().record({ user: source, action: 'print-failed', documentId: t.documentId, detail: String(e) });
       return false;
     }
@@ -1475,6 +1671,7 @@ export function buildServer(options: ServerOptions = {}) {
       directory,
       extensions: ['.csv', '.json'],
       onFile: (path, contents) => {
+        log.triggers.info('file dropped', { watch: id, file: path.split(/[\\/]/).pop(), bytes: contents.length });
         const text = contents.toString('utf8');
         const records = path.toLowerCase().endsWith('.json')
           ? ((p) => (Array.isArray(p) ? p : [p]))(JSON.parse(text))
@@ -1482,6 +1679,7 @@ export function buildServer(options: ServerOptions = {}) {
         trackPrint(triggerPrint(body, records, `file-drop:${id}`));
       },
     }));
+    log.triggers.info('file-drop watch started', { watch: id, documentId: body.documentId, by: req.user });
     return { id, directory };
   });
   app.post('/api/watch/stop', async (req) => {
@@ -1530,6 +1728,7 @@ export function buildServer(options: ServerOptions = {}) {
     socketTriggerOpts = opts;
     socketClientSets.set(launched.srv, launched.clients);
     await closeSocketServer(prev);
+    log.triggers.info('socket trigger listening', { port: body.port, host: opts.host, documentId: body.documentId });
     return { port: body.port };
   };
   app.post('/api/socket/start', async (req) => {
@@ -1566,8 +1765,10 @@ export function buildServer(options: ServerOptions = {}) {
 
   app.setErrorHandler((error: Error & { statusCode?: number; code?: string; validation?: unknown }, _req, reply: FastifyReply) => {
     const status = error.statusCode ?? (error instanceof DocumentError || error instanceof SyntaxError ? 400 : 500);
-    if (status >= 500) app.log.error(error);
+    if (status >= 500) log.server.error(`unhandled error in ${_req.method} ${_req.url.split('?')[0]}`, { reqId: _req.id, user: _req.user, status, err: errorInfo(error) });
+    else log.http.debug(`${_req.method} ${_req.url.split('?')[0]} answered ${status}`, { reqId: _req.id, error: error.message, ...(error.code ? { code: error.code } : {}) });
     void reply.code(status).send({
+      ...(status >= 500 ? { requestId: _req.id } : {}),
       error: status >= 500 && !(error.statusCode) ? `Internal error: ${error.message}` : error.message,
       ...(error instanceof HttpError && error.code ? { code: error.code } : {}),
       ...(error instanceof ConflictError ? { code: 'CONFLICT', currentRev: error.current } : {}),
@@ -1593,28 +1794,70 @@ export function buildServer(options: ServerOptions = {}) {
     socketPort = undefined;
     socketTriggerOpts = undefined;
     await Promise.all([connections.close(), mailer.close()]);
+    log.server.info('server stopped', { boot: bootId, uptimeS: Math.round(process.uptime()) });
+    if (ownLogger) logger.close();
+  });
+
+  app.addHook('onReady', async () => {
+    const list = plugins.list();
+    log.server.info('server ready', {
+      version: OPENLABEL_VERSION, boot: bootId, node: process.version, platform: process.platform, dataDir,
+      auth: userStore ? `accounts (sign-up ${userStore.signupMode})` : tokenList.length ? 'tokens' : 'loopback only',
+      tokens: tokenList.length, requireApproval: !!options.requireApproval, fourEyes: !!options.fourEyes,
+      restHosts: (options.allowHosts ?? []).length, mail: mailer.enabled, safeMode: plugins.safeMode,
+      plugins: list.map((x) => `${x.id}@${x.version}:${x.status}`), logLevel: logger.level, logFile: logger.file,
+      policy: (({ requireSigned, allowUnapproved, approved, trustedKeys }) => ({ requireSigned, allowUnapproved, approved: approved.length, trustedKeys: trustedKeys.length }))(plugins.policy.get()),
+    });
   });
 
   return app;
 }
 
+const RANK_OF = (l: LogLevel) => LOG_LEVELS.indexOf(l);
+let processLoggingInstalled = false;
+/** Log crashes and stray promise rejections (a rejection is logged instead of killing the server). */
+function installProcessLogging(logger: Logger): void {
+  if (processLoggingInstalled) return;
+  processLoggingInstalled = true;
+  const plog = logger.scope('process');
+  process.on('uncaughtExceptionMonitor', (e) => plog.error('uncaught exception (the process exits)', { err: errorInfo(e) }));
+  // Listening for unhandledRejection disables Node's default crash, so keep it: log, then exit
+  // as Node would — unless something else (a test runner, an embedder) also handles them.
+  process.on('unhandledRejection', (e) => {
+    const alone = process.listenerCount('unhandledRejection') === 1;
+    plog.error(`unhandled promise rejection${alone ? ' (the process exits)' : ''}`, { err: errorInfo(e) });
+    if (alone) { process.exitCode = 1; process.exit(1); }
+  });
+}
+
 /** Start with environment configuration; refuses insecure network exposure. */
-export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string; safeMode?: boolean; auth?: boolean } = {}) {
+export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string; safeMode?: boolean; auth?: boolean; logLevel?: LogLevel; logConsole?: 'pretty' | 'json' | 'off' } = {}) {
   const host = opts.host ?? process.env.HOST ?? '127.0.0.1';
+  // One logger for the process: it survives in-process restarts (same file, same viewer buffer).
+  const dataDirResolved = resolve(opts.dataDir ?? process.env.OPENLABEL_DATA_DIR ?? join(homedir(), '.openlabel'));
+  const logger = Logger.fromEnv(dataDirResolved, {
+    ...(opts.logLevel ? { level: opts.logLevel } : {}),
+    console: opts.logConsole ?? (process.env.OPENLABEL_LOG_CONSOLE === 'json' || process.env.OPENLABEL_LOG_CONSOLE === 'off' ? process.env.OPENLABEL_LOG_CONSOLE : 'pretty'),
+    // The file and viewer keep debug; the terminal shows info and above unless asked (every API
+    // request on stdout drowns what matters). --log-level or OPENLABEL_LOG_CONSOLE_LEVEL raise it.
+    ...(isLogLevel(process.env.OPENLABEL_LOG_CONSOLE_LEVEL) ? {} : { consoleLevel: opts.logLevel ?? (isLogLevel(process.env.OPENLABEL_LOG_LEVEL) && RANK_OF(process.env.OPENLABEL_LOG_LEVEL) < RANK_OF('info') ? process.env.OPENLABEL_LOG_LEVEL : 'info') }),
+  });
+  const slog = logger.scope('server');
+  installProcessLogging(logger);
   const tokens = parseTokens(process.env.OPENLABEL_TOKENS ?? (process.env.OPENLABEL_TOKEN ? `${process.env.OPENLABEL_TOKEN}:admin` : ''));
   // Real deployments get user accounts by default (seeded admin, printed once); the
   // desktop shell and tests opt out. Legacy tokens remain valid alongside sessions.
   const authEnabled = opts.auth ?? process.env.OPENLABEL_AUTH !== 'off';
   if (authEnabled) {
-    if (Object.keys(tokens).length) console.log('OpenLabel: user sign-in enabled (legacy OPENLABEL_TOKENS bearer tokens also accepted).');
+    if (Object.keys(tokens).length) slog.info('user sign-in enabled (legacy OPENLABEL_TOKENS bearer tokens also accepted)');
   } else if (!['127.0.0.1', 'localhost', '::1'].includes(host) && !Object.keys(tokens).length) {
-    console.warn(`Listening on ${host} without OPENLABEL_TOKENS: the API only answers loopback clients.`);
+    slog.warn(`listening on ${host} without OPENLABEL_TOKENS: the API only answers loopback clients`);
   }
   let restarting: Promise<void> | undefined;
   let disposed = false;
   const make = () => {
     const instance = buildServer({
-      dataDir: opts.dataDir, webDir: opts.webDir, tokens, auth: authEnabled,
+      dataDir: dataDirResolved, webDir: opts.webDir, tokens, auth: authEnabled, log: logger,
       requireApproval: process.env.OPENLABEL_REQUIRE_APPROVAL === '1',
       fourEyes: process.env.OPENLABEL_FOUR_EYES === '1',
       allowHosts: (process.env.OPENLABEL_REST_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
@@ -1652,7 +1895,7 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
           next = make();
           await next.listen({ port, host });
           app = next;
-          console.log(`OpenLabel restarted on ${host}:${port}`);
+          slog.info(`restarted on ${host}:${port}`);
           return;
         } catch (e) {
           await next?.close().catch(() => undefined);
@@ -1662,7 +1905,7 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
       }
     } catch (e) {
       // Never leave a process that serves nothing: exit so a supervisor (systemd, Docker) restarts it.
-      console.error(`OpenLabel restart failed: ${e instanceof Error ? e.message : String(e)}`);
+      slog.error('restart failed', { err: errorInfo(e) });
       process.exit(1);
     } finally {
       restarting = undefined;
@@ -1682,5 +1925,6 @@ export { DocumentStore } from './store.js';
 export { UserStore, UserError, FEATURE_KEYS, FEATURE_LABELS, generateTemporaryPassword, type PublicUser, type UserFeatures, type FeatureKey, type SignupMode } from './users.js';
 export { PluginManager, PluginError } from './plugins/manager.js';
 export { doctorPlugin, type DoctorReport } from './plugins/doctor.js';
+export { Logger, LOG_LEVELS, redact, type LogLevel, type LogEntry } from './log.js';
 export { PluginPolicyStore, SIGNATURE_FILE, checkSignature, generateSigningKey, signPluginHash, signaturePayload, signatureHash, type PluginPolicy } from './plugins/policy.js';
 export { syncDocuments } from './sync.js';

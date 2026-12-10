@@ -5,6 +5,9 @@ import {
 } from '@openlabel/core';
 import { emptyContributions, type DeclarativeContributions } from '@openlabel/plugin-api';
 import { repairMargins } from './pageMargins';
+import { logFor, setLogReporter } from './log';
+
+const apiLog = logFor('api');
 export { repairMargins };
 
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
@@ -44,7 +47,7 @@ interface State {
   future: HistoryEntry[];
   dirty: boolean;
   toasts: Toast[];
-  dialog: null | 'print' | 'library' | 'export' | 'wizard' | 'help' | 'plugins' | 'account' | 'users';
+  dialog: null | 'print' | 'library' | 'export' | 'wizard' | 'help' | 'plugins' | 'account' | 'users' | 'logs';
   /** Signed-in account (null in legacy-token/loopback mode, where `account` stays null but authState is 'off'). */
   account: AccountUser | null;
   /** 'checking' until /api/auth/config answers; 'off' when the server has no user accounts. */
@@ -517,16 +520,29 @@ export class ApiError extends Error {
 export async function api<T = unknown>(path: string, body?: unknown, raw = false, method?: string): Promise<T> {
   const token = csrfToken ? null : storedToken();
   const verb = method ?? (body === undefined ? 'GET' : 'POST');
+  // The log endpoints are not logged themselves (the viewer polls; reports must not loop).
+  const quiet = path.startsWith('/api/logs');
+  const started = performance.now();
+  const bare = path.split('?')[0];
+  if (!quiet) apiLog.trace(`→ ${verb} ${bare}`);
   // Bound every request: a hung server (or a printer that never answers) must surface as an
   // error the user can see, not as a spinner that never ends. Rendering/printing large
   // batches legitimately takes a while, hence the generous ceiling.
-  const res = await fetch(path, {
+  let res: Response;
+  try {
+   res = await fetch(path, {
     method: verb,
     credentials: 'same-origin',
     headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(csrfToken && verb !== 'GET' ? { 'x-csrf-token': csrfToken } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(120_000) : undefined,
-  });
+   });
+  } catch (e) {
+    if (!quiet) apiLog.warn(`${verb} ${bare} failed: no response`, { ms: Math.round(performance.now() - started), error: (e as Error).message });
+    throw e;
+  }
+  const ms = Math.round(performance.now() - started);
+  const reqId = res.headers.get('x-request-id') ?? undefined;
   if (!res.ok) {
     // A 401 outside the auth endpoints means the session was revoked or expired under
     // this tab: forget it locally so the sign-in gate replaces the stale designer
@@ -540,11 +556,20 @@ export async function api<T = unknown>(path: string, body?: unknown, raw = false
     const parsed: unknown = await res.json().catch(() => undefined);
     const err = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as { error?: unknown; code?: unknown } : {};
     const message = typeof err.error === 'string' && err.error ? err.error : res.statusText || `HTTP ${res.status}`;
+    if (!quiet) {
+      // Expected refusals (bad input, conflicts, sign-in) are info; server faults are errors.
+      const lvl = res.status >= 500 ? 'error' : res.status === 401 || res.status === 409 || res.status === 400 || res.status === 404 ? 'info' : 'warn';
+      apiLog[lvl](`${verb} ${bare} → ${res.status}`, { ms, reqId, error: message, ...(typeof err.code === 'string' ? { code: err.code } : {}) });
+    }
     throw new ApiError(message, res.status, typeof err.code === 'string' ? err.code : undefined, err as Record<string, unknown>);
   }
+  if (!quiet) apiLog.debug(`${verb} ${bare} → ${res.status}`, { ms, reqId });
   if (raw) return res as unknown as Promise<T>;
   if (!res.headers.get('content-type')?.includes('json')) return res.text() as unknown as Promise<T>;
   const text = await res.text();
   if (!text) return text as unknown as Promise<T>;
   try { return JSON.parse(text) as T; } catch { return text as unknown as Promise<T>; }
 }
+
+// Browser warnings/errors go to the server log (dropped silently when signed out or offline).
+setLogReporter((entries) => api('/api/logs/client', { entries }));

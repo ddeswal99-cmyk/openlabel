@@ -667,9 +667,13 @@ program.command('serve')
   .option('-H, --host <host>', 'bind address (use 0.0.0.0 with OPENLABEL_TOKENS for remote access)', process.env.HOST ?? '127.0.0.1')
   .option('--data-dir <dir>', 'documents, counters and print-to-file output (default ~/.openlabel)')
   .option('--safe-mode', 'start without loading any plugins (or set OPENLABEL_PLUGINS=off)')
+  .option('--log-level <level>', 'error | warn | info | debug | trace (default debug, or OPENLABEL_LOG_LEVEL); written to <data-dir>/logs/openlabel.log')
+  .option('--log-console <mode>', 'pretty | json | off (default pretty, or OPENLABEL_LOG_CONSOLE)')
   .action(async (opts) => {
-    const { startServer } = await import('@openlabel/server');
-    const { url } = await startServer({ port: Number(opts.port), host: opts.host, dataDir: opts.dataDir, safeMode: !!opts.safeMode });
+    const { startServer, LOG_LEVELS } = await import('@openlabel/server');
+    if (opts.logLevel && !(LOG_LEVELS as readonly string[]).includes(opts.logLevel)) throw new Error(`--log-level must be one of ${LOG_LEVELS.join(', ')}`);
+    if (opts.logConsole && !['pretty', 'json', 'off'].includes(opts.logConsole)) throw new Error('--log-console must be pretty, json or off');
+    const { url } = await startServer({ port: Number(opts.port), host: opts.host, dataDir: opts.dataDir, safeMode: !!opts.safeMode, logLevel: opts.logLevel, logConsole: opts.logConsole });
     console.log(`OpenLabel listening on ${url}`);
   });
 

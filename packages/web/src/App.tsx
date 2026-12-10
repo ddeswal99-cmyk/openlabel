@@ -9,6 +9,10 @@ import { ensureFontFaces } from './fonts';
 import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
 import { AccountDialog, LoginGate, UsersDialog, initAuth } from './components/Auth';
+import { LogsDialog } from './components/LogsDialog';
+import { logFor } from './log';
+
+const appLog = logFor('app');
 import { CellFormatPanel, Inspector, ObjectPanel } from './components/Inspector';
 import { pluginToolId, tools, type ToolId } from './components/tools';
 
@@ -254,6 +258,7 @@ function Designer() {
       {dialog === 'help' && <HelpDialog />}
       {dialog === 'account' && <AccountDialog />}
       {dialog === 'users' && <UsersDialog />}
+      {dialog === 'logs' && <LogsDialog />}
     </div>
   );
 }
@@ -371,7 +376,9 @@ async function handleImport(file: File, confirmDrop = false) {
   const seq = ++importSeq;
   const docAtStart = useStore.getState().doc;
   try {
+    appLog.debug('import started', { file: file.name, bytes: file.size });
     const res = await importFile(file);
+    appLog.info('imported', { file: file.name, note: res.note, document: res.doc?.name, objects: res.doc?.objects.length, records: res.records?.length });
     if (seq !== importSeq) return; // a newer import superseded this one
     if (useStore.getState().doc !== docAtStart) {
       st.toast(`Import of ${file.name} discarded: the label changed while it was being read.`, 'error');
@@ -381,6 +388,7 @@ async function handleImport(file: File, confirmDrop = false) {
     if (res.records) st.setRecords(res.records);
     st.toast(res.note, 'success');
   } catch (e) {
+    appLog.warn('import failed', { file: file.name, error: e });
     if (seq === importSeq) st.toast(`Could not import ${file.name}: ${(e as Error).message}`, 'error');
   }
 }
@@ -441,9 +449,12 @@ function TopBar() {
     setExporting(true);
     const st = s();
     try {
+      const started = performance.now();
+      appLog.debug(`export ${f}`, { document: st.doc.name, records: st.records.length });
       await exportDocument(st.doc, f, { ...(st.doc.defaults ?? {}), ...(st.records[st.activeRecord] ?? {}) }, 300, st.records.map((r) => ({ ...(st.doc.defaults ?? {}), ...r })));
+      appLog.info(`exported ${f}`, { document: st.doc.name, ms: Math.round(performance.now() - started) });
       st.toast(`Exported ${f.toUpperCase()}`, 'success');
-    } catch (e) { st.toast(`Export failed: ${(e as Error).message}`, 'error'); }
+    } catch (e) { appLog.warn(`export ${f} failed`, { document: st.doc.name, error: e }); st.toast(`Export failed: ${(e as Error).message}`, 'error'); }
     finally { setExporting(false); }
   };
 
@@ -459,6 +470,7 @@ function TopBar() {
             <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'library' }); }}><Icon name="save" size={15} /> {t('Library…')} <kbd>Ctrl S</kbd></button>
             <button role="menuitem" onClick={() => { setMenu(null); saveJson(s().doc); s().markSaved(); }}><Icon name="download" size={15} /> {t('Download .label.json')}</button>
             {pluginsAllowed && <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'plugins' }); }}><Icon name="layers" size={15} /> {t('Plugins…')}</button>}
+            <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'logs' }); }}><Icon name="file" size={15} /> {t('Logs…')}</button>
             <hr />
             <span class="menu-label">{t('Templates')}</span>
             {TEMPLATE_LIBRARY.map((tp) => (

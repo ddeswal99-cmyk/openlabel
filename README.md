@@ -92,7 +92,7 @@ docs             Format spec, features, performance, reverse-engineering notes
 ```
 
 Full detail: [Features](docs/FEATURES.md) · [Format spec](docs/FORMAT.md) ·
-[Users](docs/USERS.md) · [Performance](docs/PERFORMANCE.md) ·
+[Users](docs/USERS.md) · [Logging](docs/LOGGING.md) · [Performance](docs/PERFORMANCE.md) ·
 [BTW notes](docs/BTW-REVERSE-ENGINEERING.md).
 
 ## License
