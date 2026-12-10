@@ -351,6 +351,9 @@ export interface BarcodeFit {
   /** The bars alone (no text). */
   barsWidth: number;
   barsHeight: number;
+  /** 2D symbols: the module grid (row-major, 1 = dark) as the canvas encodes it, so a symbol
+   *  too large for the printer's native magnification can be sent as a whole-dot bitmap. */
+  matrix?: { cols: number; rows: number; cells: Uint8Array };
 }
 
 export interface RenderOptions {

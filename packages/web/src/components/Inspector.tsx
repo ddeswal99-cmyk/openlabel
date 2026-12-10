@@ -462,6 +462,95 @@ function ImageProps({ o }: { o: ImageObject }) {
   );
 }
 
+const alignSeg = (value: Align, set: (a: Align) => void, label: string) => (
+  <div class="seg" role="group" aria-label={label}>
+    {(['left', 'center', 'right'] as const).map((a) => (
+      <button key={a} class={value === a ? 'active' : ''} title={`Align ${a}`} onClick={() => set(a)}>
+        <Icon name={a === 'left' ? 'alignL' : a === 'center' ? 'alignC' : 'alignR'} size={15} />
+      </button>
+    ))}
+  </div>
+);
+const valignSeg = (value: VAlign, set: (a: VAlign) => void, label: string) => (
+  <div class="seg" role="group" aria-label={label}>
+    {(['top', 'middle', 'bottom'] as const).map((a) => (
+      <button key={a} class={value === a ? 'active' : ''} title={`Vertical ${a}`} onClick={() => set(a)}>
+        <Icon name={a === 'top' ? 'alignT' : a === 'middle' ? 'alignM' : 'alignB'} size={15} />
+      </button>
+    ))}
+  </div>
+);
+
+/** Write one cell's text, padding the row so no sparse holes serialise to null. */
+function writeCellText(o: TableObject, r: number, c: number, value: string) {
+  const cells = (o.cells ?? []).map((row) => (Array.isArray(row) ? [...row] : []));
+  const target = (cells[r] ??= []);
+  while (target.length < c) target.push('');
+  target[c] = value;
+  useStore.getState().updateObject(o.id, { cells } as never, `cell:${o.id}:${r}:${c}`);
+}
+
+/**
+ * Per-cell formatting for one table cell, shown in its own floating "Cell format" window
+ * (not mixed into the table's properties). Overrides live in `cellStyles["r,c"]`.
+ */
+export function CellFormatPanel({ o, r, c }: { o: TableObject; r: number; c: number }) {
+  const up = (p: Partial<TableObject>) => useStore.getState().updateObject(o.id, p);
+  const key = `${r},${c}`;
+  const own = o.cellStyles?.[key] ?? {};
+  const patchCell = (patch: Partial<TableCellStyle>) => {
+    const next: Record<string, TableCellStyle> = { ...(o.cellStyles ?? {}) };
+    const cur: TableCellStyle = { ...(next[key] ?? {}) };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) delete (cur as Record<string, unknown>)[k]; else (cur as Record<string, unknown>)[k] = v;
+    }
+    if (Object.keys(cur).length) next[key] = cur; else delete next[key];
+    up({ cellStyles: Object.keys(next).length ? next : undefined });
+  };
+  const applyCellStyle = (targets: [number, number][]) => {
+    const style = { ...own };
+    const next: Record<string, TableCellStyle> = { ...(o.cellStyles ?? {}) };
+    for (const [tr, tc] of targets) {
+      if (Object.keys(style).length) next[`${tr},${tc}`] = { ...style }; else delete next[`${tr},${tc}`];
+    }
+    up({ cellStyles: Object.keys(next).length ? next : undefined });
+  };
+  const resolved = resolveTableCell(o, r, c);
+  const styled = Object.keys(own).length > 0;
+  return (
+    <>
+      <TextField label="Text" value={o.cells?.[r]?.[c] ?? ''} onChange={(v) => writeCellText(o, r, c, v)} wide />
+      <div class="grid2">
+        <div>
+          <span class="seg-label">Alignment</span>
+          {alignSeg(resolved.align, (a) => patchCell({ align: a }), 'Cell alignment')}
+        </div>
+        <div>
+          <span class="seg-label">Vertical</span>
+          {valignSeg(resolved.verticalAlign, (a) => patchCell({ verticalAlign: a }), 'Cell vertical alignment')}
+        </div>
+      </div>
+      <div class="grid2">
+        <NumberField label="Font size" suffix="pt" value={resolved.fontSize} step={1} min={3} onChange={(v) => patchCell({ fontSize: v })} />
+        <NumberField label="Padding" suffix="mm" value={own.padding ?? o.padding ?? 1} step={0.25} min={0} onChange={(v) => patchCell({ padding: v })} />
+        <ColorField label="Text colour" value={resolved.color ?? '#000000'} onChange={(v) => patchCell({ color: v })} />
+        <ColorField label="Cell fill" value={resolved.fill} allowNone onChange={(v) => patchCell({ fill: v === 'none' ? undefined : v })} />
+      </div>
+      <FontPicker value={resolved.fontFamily} onChange={(v) => patchCell({ fontFamily: v })} />
+      <div class="btn-row tight">
+        <button class={`chip${resolved.bold ? ' active' : ''}`} aria-pressed={resolved.bold} onClick={() => patchCell({ bold: !resolved.bold })}><b>B</b>&nbsp;bold</button>
+        <button class={`chip${resolved.italic ? ' active' : ''}`} aria-pressed={resolved.italic} onClick={() => patchCell({ italic: !resolved.italic })}><i>I</i>&nbsp;italic</button>
+      </div>
+      <div class="cell-format-actions">
+        <button class="btn small" disabled={!styled} title="Copy this cell's formatting to every cell in its row" onClick={() => applyCellStyle(Array.from({ length: o.columns }, (_, cc) => [r, cc] as [number, number]))}>Apply to row</button>
+        <button class="btn small" disabled={!styled} title="Copy this cell's formatting to every cell in its column" onClick={() => applyCellStyle(Array.from({ length: o.rows }, (_, rr) => [rr, c] as [number, number]))}>Apply to column</button>
+        <button class="btn small danger" disabled={!styled} onClick={() => patchCell({ align: undefined, verticalAlign: undefined, fontSize: undefined, fontFamily: undefined, bold: undefined, italic: undefined, color: undefined, fill: undefined, padding: undefined })}>Clear formatting</button>
+      </div>
+      <p class="hint">{styled ? 'This cell overrides the table defaults.' : 'This cell uses the table defaults; any change here applies to this cell only.'}</p>
+    </>
+  );
+}
+
 function TableProps({ o }: { o: TableObject }) {
   const up = (p: Partial<TableObject>) => useStore.getState().updateObject(o.id, p);
   const cellGrid = o.cells ?? [];
@@ -485,56 +574,9 @@ function TableProps({ o }: { o: TableObject }) {
     ws[i] = +(ws[i]! * (v / curMm)).toFixed(4);
     up(axis === 'col' ? { columnWidths: ws } : { rowHeights: ws });
   };
-  const setCellText = (r: number, c: number, value: string) => {
-    const cells = cellGrid.map((row) => (Array.isArray(row) ? [...row] : []));
-    const target = (cells[r] ??= []);
-    // Pad first: assigning past the end would leave sparse holes that serialise to
-    // null and then fail document validation on the next load.
-    while (target.length < c) target.push('');
-    target[c] = value;
-    useStore.getState().updateObject(o.id, { cells } as never, `cell:${o.id}:${r}:${c}`);
-  };
-  const keyOf = (r: number, c: number) => `${r},${c}`;
-  const patchCell = (patch: Partial<TableCellStyle>) => {
-    if (!sel) return;
-    const next: Record<string, TableCellStyle> = { ...(o.cellStyles ?? {}) };
-    const cur: TableCellStyle = { ...(next[keyOf(sel.r, sel.c)] ?? {}) };
-    for (const [k, v] of Object.entries(patch)) {
-      if (v === undefined) delete (cur as Record<string, unknown>)[k]; else (cur as Record<string, unknown>)[k] = v;
-    }
-    if (Object.keys(cur).length) next[keyOf(sel.r, sel.c)] = cur; else delete next[keyOf(sel.r, sel.c)];
-    up({ cellStyles: Object.keys(next).length ? next : undefined });
-  };
-  const applyCellStyle = (targets: [number, number][]) => {
-    if (!sel) return;
-    const style = { ...(o.cellStyles?.[keyOf(sel.r, sel.c)] ?? {}) };
-    const next: Record<string, TableCellStyle> = { ...(o.cellStyles ?? {}) };
-    for (const [r, c] of targets) {
-      if (Object.keys(style).length) next[keyOf(r, c)] = { ...style }; else delete next[keyOf(r, c)];
-    }
-    up({ cellStyles: Object.keys(next).length ? next : undefined });
-  };
-  const resolved = sel ? resolveTableCell(o, sel.r, sel.c) : null;
+  const setCellText = (r: number, c: number, value: string) => writeCellText(o, r, c, value);
   const colSpansNow = columnSpans(o);
   const rowSpansNow = rowSpans(o);
-  const alignSeg = (value: Align, set: (a: Align) => void, label: string) => (
-    <div class="seg" role="group" aria-label={label}>
-      {(['left', 'center', 'right'] as const).map((a) => (
-        <button key={a} class={value === a ? 'active' : ''} title={`Align ${a}`} onClick={() => set(a)}>
-          <Icon name={a === 'left' ? 'alignL' : a === 'center' ? 'alignC' : 'alignR'} size={15} />
-        </button>
-      ))}
-    </div>
-  );
-  const valignSeg = (value: VAlign, set: (a: VAlign) => void, label: string) => (
-    <div class="seg" role="group" aria-label={label}>
-      {(['top', 'middle', 'bottom'] as const).map((a) => (
-        <button key={a} class={value === a ? 'active' : ''} title={`Vertical ${a}`} onClick={() => set(a)}>
-          <Icon name={a === 'top' ? 'alignT' : a === 'middle' ? 'alignM' : 'alignB'} size={15} />
-        </button>
-      ))}
-    </div>
-  );
   return (
     <>
       <h3>Table</h3>
@@ -587,39 +629,11 @@ function TableProps({ o }: { o: TableObject }) {
         <button class="btn small" onClick={() => up({ rowHeights: Array.from({ length: o.rows }, () => 1) })}>Equal heights</button>
       </div>
 
-      {sel && resolved && (
-        <div class="cell-panel">
-          <h3>Cell R{sel.r + 1}C{sel.c + 1}{resolved.isHeader ? ' (header)' : ''}</h3>
-          <TextField label="Cell text — double-click the cell on the canvas to edit too" value={cellGrid[sel.r]?.[sel.c] ?? ''} onChange={(v) => setCellText(sel.r, sel.c, v)} wide />
-          <div class="grid2">
-            <div>
-              <span class="seg-label">Alignment</span>
-              {alignSeg(resolved.align, (a) => patchCell({ align: a }), 'Cell alignment')}
-            </div>
-            <div>
-              <span class="seg-label">Vertical</span>
-              {valignSeg(resolved.verticalAlign, (a) => patchCell({ verticalAlign: a }), 'Cell vertical alignment')}
-            </div>
-          </div>
-          <div class="grid2">
-            <NumberField label="Font size" suffix="pt" value={resolved.fontSize} step={1} min={3} onChange={(v) => patchCell({ fontSize: v })} />
-            <NumberField label="Padding" suffix="mm" value={o.cellStyles?.[keyOf(sel.r, sel.c)]?.padding ?? o.padding ?? 1} step={0.25} min={0} onChange={(v) => patchCell({ padding: v })} />
-            <ColorField label="Text colour" value={resolved.color ?? '#000000'} onChange={(v) => patchCell({ color: v })} />
-            <ColorField label="Cell fill" value={resolved.fill} allowNone onChange={(v) => patchCell({ fill: v === 'none' ? undefined : v })} />
-            <FontPicker value={resolved.fontFamily} onChange={(v) => patchCell({ fontFamily: v })} />
-          </div>
-          <div class="btn-row tight">
-            <button class={`chip${resolved.bold ? ' active' : ''}`} onClick={() => patchCell({ bold: !resolved.bold })}><b>B</b></button>
-            <button class={`chip${resolved.italic ? ' active' : ''}`} onClick={() => patchCell({ italic: !resolved.italic })}><i>I</i></button>
-            <span class="seg-sep" />
-            <button class="btn small" onClick={() => applyCellStyle(Array.from({ length: o.columns }, (_, c) => [sel.r, c] as [number, number]))}>Apply to row</button>
-            <button class="btn small" onClick={() => applyCellStyle(Array.from({ length: o.rows }, (_, r) => [r, sel.c] as [number, number]))}>Apply to column</button>
-            <button class="btn small danger" onClick={() => patchCell({ align: undefined, verticalAlign: undefined, fontSize: undefined, fontFamily: undefined, bold: undefined, italic: undefined, color: undefined, fill: undefined, padding: undefined })}>Clear cell style</button>
-          </div>
-        </div>
-      )}
-      {!sel && <p class="hint">Click a cell on the canvas to select it, then style just that cell here. Double-click a cell to edit its text in place.</p>}
-
+      <h3 style="margin-top:12px">Cells</h3>
+      <div class="cell-select-row">
+        <span class="hint">{sel ? <>Selected: <b>row {sel.r + 1}, column {sel.c + 1}</b>{o.cellStyles?.[`${sel.r},${sel.c}`] ? ' · custom format' : ''}</> : 'Click a cell on the canvas (or below) to select it; double-click a canvas cell to type in it.'}</span>
+        <button class="btn small" disabled={!sel} onClick={() => useStore.getState().set({ cellFormatOpen: true })}>Format cell…</button>
+      </div>
       <div class="cells" style={{ gridTemplateColumns: `repeat(${o.columns}, minmax(0, 1fr))` }}>
         {Array.from({ length: o.rows }, (_, r) => Array.from({ length: o.columns }, (_, c) => (
           <input

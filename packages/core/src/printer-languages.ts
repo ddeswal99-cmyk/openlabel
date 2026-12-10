@@ -22,7 +22,7 @@ import { getSymbol } from './shapes.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { columnSpans, resolveTableCell, rowSpans, type ResolvedTableCell } from './table.js';
 import { printerFontFor } from './printer-fonts.js';
-import { bitmapToEplGW, bitmapToTsplBitmap, bitmapToZplGF } from './encoders.js';
+import { bitmapToEplGW, bitmapToTsplBitmap, bitmapToZplGF, rotateBitmap1 } from './encoders.js';
 
 /** Objects no printer language can draw natively; rasterised to bitmaps by the caller. */
 export function needsBitmap(o: LabelObject): boolean {
@@ -576,7 +576,39 @@ function fitMag2d(fit: BarcodeFit | undefined, w: number, h: number, q = 0): num
   return Math.max(1, Math.floor(Math.min(Math.max(0, w - 2 * q) / fit.modules, Math.max(0, h - 2 * q) / my)));
 }
 
-/** Symbol module counts (columns × rows) from a barcode fit, for EPL Data Matrix c/r. */
+/**
+ * Native 2D magnification is capped by each command (TSPL QRCODE / ZPL ^BQ cell 1–10, …):
+ * a symbol whose fitted module size exceeds the cap would print far smaller than the canvas
+ * draws it (a 50 mm QR at 203 dpi came out ~55%). Such a symbol is sent instead as a bitmap
+ * of the whole object box with the canvas's own module grid at the fitted whole-dot module
+ * size, centred like the native path, rotated like other bitmap objects.
+ */
+function oversized2dBitmap(o: BarcodeObject, fit: BarcodeFit | undefined, w: number, h: number, q: number, cap: number): Bitmap1 | undefined {
+  const mag = fitMag2d(fit, w, h, q);
+  const m = fit?.matrix;
+  if (mag === undefined || mag <= cap || !m || m.cols <= 0 || m.rows <= 0) return undefined;
+  const bw = Math.max(1, w), bh = Math.max(1, h);
+  const rowBytes = Math.ceil(bw / 8);
+  const bytes = new Uint8Array(rowBytes * bh);
+  const ox = q + Math.max(0, Math.floor((bw - 2 * q - m.cols * mag) / 2));
+  const oy = q + Math.max(0, Math.floor((bh - 2 * q - m.rows * mag) / 2));
+  for (let r = 0; r < m.rows; r++) {
+    for (let c = 0; c < m.cols; c++) {
+      if (!m.cells[r * m.cols + c]) continue;
+      for (let dy = 0; dy < mag; dy++) {
+        const py = oy + r * mag + dy;
+        if (py >= bh) break;
+        for (let dx = 0; dx < mag; dx++) {
+          const px = ox + c * mag + dx;
+          if (px >= bw) break;
+          bytes[py * rowBytes + (px >> 3)]! |= 0x80 >> (px & 7);
+        }
+      }
+    }
+  }
+  return rotateBitmap1({ width: bw, height: bh, bytes }, o.rotation ?? 0);
+}
+
 /** Centred origin for a magnification-sized 2D symbol (canvas "meet" fit), like ZPL's origin2d. */
 function origin2dCentered(fit: BarcodeFit | undefined, x: number, y: number, w: number, h: number, q: number, mag: number): [number, number] {
   const d = fitDims2d(fit);
@@ -751,6 +783,13 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
           // 2D symbologies place themselves (quiet-zone inset + centring inside zplBarcode);
           // linear ones use linearPlacement's fitted origin.
           const is2d = resolveSymbology(o.symbology).family === '2d';
+          if (is2d) {
+            const bwip2 = resolveSymbology(o.symbology).bwip;
+            // ^BQ / ^B0 magnification 1–10; ^BX module height has no small cap.
+            const cap = bwip2 === 'qrcode' || bwip2 === 'azteccode' ? 10 : Infinity;
+            const big = oversized2dBitmap(o, options.barcodeFits?.[o.id], w, h, qDots(o, dpi), cap);
+            if (big) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, big, true); out.push(`^FO${bx},${by}${reverse}${bitmapToZplGF(big)}^FS`); break; }
+          }
           out.push(`^BY${module},3,${p?.barH ?? h}`, ...zplBarcode(o, is2d ? x : (p?.x ?? x), is2d ? y : (p?.y ?? y), w, h, data, module, p?.barH, options.barcodeFits?.[o.id], qDots(o, dpi)).map((l) => l.replace('^FD', `${reverse}^FD`)));
           break;
         }
@@ -880,6 +919,9 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         const s = resolveSymbology(o.symbology);
         const q = qDots(o, dpi);
         const fit2d = options.barcodeFits?.[o.id];
+        const eplCap = s.bwip === 'qrcode' ? 10 : s.bwip === 'datamatrix' ? 40 : s.bwip === 'azteccode' ? 55 : 0;
+        const big = eplCap ? oversized2dBitmap(o, fit2d, w, h, q, eplCap) : undefined;
+        if (big) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, big); out.push(bitmapToEplGW(big, bx, by, pageInvert !== !!o.invert)); continue; }
         if (s.bwip === 'qrcode') { const mag = Math.min(10, fitMag2d(fit2d, w, h, q) ?? Math.max(1, Math.round(h / 60))); const [ox, oy] = origin2dCentered(fit2d, x, y, w, h, q, mag); out.push(`b${ox},${oy},Q,m2,s${mag},${eplQuote(data)}`); continue; }
         if (s.bwip === 'datamatrix') {
           // EPL2 manual: c/r are the symbol's column/row counts and h the minimum module
@@ -1053,6 +1095,8 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
           const ec = /^[LMQH]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : 'M';
           const q = qDots(o, dpi);
           const fit = options.barcodeFits?.[o.id];
+          const big = oversized2dBitmap(o, fit, w, h, q, 10);
+          if (big) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, big); out.push(bitmapToTsplBitmap(big, bx, by)); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
           const mag = Math.min(10, fitMag2d(fit, w, h, q) ?? Math.max(1, Math.round(h / 30)));
           const [ox, oy] = origin2dCentered(fit, x, y, w, h, q, mag);
           out.push(`QRCODE ${ox},${oy},${ec},${mag},A,${rot},${tsplQuote(data)}`);
@@ -1061,16 +1105,26 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
         }
         if (s.bwip === 'datamatrix' || s.bwip === 'datamatrixrectangular' || s.bwip === 'gs1datamatrix') {
           // DMATRIX options: a1 = rectangular, r# = rotation; GS1 data uses ~1 as the FNC1 separator.
+          // Option order per the TSC manual: x# (module size), r# (rotation), a# (shape).
           const opts: string[] = [];
-          if (s.bwip === 'datamatrixrectangular') opts.push('a1');
           if (rot !== 0) opts.push(`r${rot}`);
+          if (s.bwip === 'datamatrixrectangular') opts.push('a1');
           const payload = s.bwip === 'gs1datamatrix' ? `~1${gs1Parts(data).join('~1')}` : data;
           const q = qDots(o, dpi);
-          out.push(`DMATRIX ${x + q},${y + q},${Math.max(1, w - 2 * q)},${Math.max(1, h - 2 * q)}${opts.length ? `,${opts.join(',')}` : ''},${tsplQuote(payload)}`);
+          const fit = options.barcodeFits?.[o.id];
+          // Without x# the printer picks its own default module size and ignores the box
+          // (TSC manual: width/height are only the "expected area"), so the symbol printed far
+          // smaller than designed. Pin the fitted module size; beyond x9 send a bitmap.
+          const big = oversized2dBitmap(o, fit, w, h, q, 9);
+          if (big) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, big); out.push(bitmapToTsplBitmap(big, bx, by)); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
+          const xm = fitMag2d(fit, w, h, q);
+          if (xm !== undefined) opts.unshift(`x${Math.min(9, xm)}`);
+          const [dx0, dy0] = xm !== undefined ? origin2dCentered(fit, x, y, w, h, q, Math.min(9, xm)) : [x + q, y + q];
+          out.push(`DMATRIX ${dx0},${dy0},${Math.max(1, w - 2 * q - (dx0 - x - q))},${Math.max(1, h - 2 * q - (dy0 - y - q))}${opts.length ? `,${opts.join(',')}` : ''},${tsplQuote(payload)}`);
           if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
           continue;
         }
-        if (s.bwip === 'azteccode') { const q = qDots(o, dpi); const fit = options.barcodeFits?.[o.id]; const mag = Math.min(20, fitMag2d(fit, w, h, q) ?? Math.max(1, Math.round(h / 24))); const [ox, oy] = origin2dCentered(fit, x, y, w, h, q, mag); out.push(`AZTEC ${ox},${oy},${rot},${mag},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
+        if (s.bwip === 'azteccode') { const q = qDots(o, dpi); const fit = options.barcodeFits?.[o.id]; const big = oversized2dBitmap(o, fit, w, h, q, 20); if (big) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, big); out.push(bitmapToTsplBitmap(big, bx, by)); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; } const mag = Math.min(20, fitMag2d(fit, w, h, q) ?? Math.max(1, Math.round(h / 24))); const [ox, oy] = origin2dCentered(fit, x, y, w, h, q, mag); out.push(`AZTEC ${ox},${oy},${rot},${mag},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'maxicode') { out.push(`MAXICODE ${x},${y},4,${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'pdf417') { const q = qDots(o, dpi); out.push(`PDF417 ${x + q},${y + q},${Math.max(1, w - 2 * q)},${Math.max(1, h - 2 * q)},${rot},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'codablockf' && tspl2) {

@@ -63,6 +63,8 @@ interface State {
   editorFor: string | null;
   /** Cell selected on the canvas (for the table inspector's per-cell styling), if any. */
   tableCell: { id: string; r: number; c: number } | null;
+  /** Whether the floating "Cell format" window is open (it follows `tableCell`). */
+  cellFormatOpen: boolean;
   /** Snapshot taken when a drag/resize starts; committed as one undo step. */
   txn: LabelDocument | null;
 
@@ -83,7 +85,7 @@ interface State {
   select: (ids: string[] | string | null, additive?: boolean) => void;
   undo: () => void;
   redo: () => void;
-  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'tableCell' | 'pluginTheme' | 'plugins' | 'authVersion' | 'account' | 'authState'>>) => void;
+  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'tableCell' | 'cellFormatOpen' | 'pluginTheme' | 'plugins' | 'authVersion' | 'account' | 'authState'>>) => void;
   cancelTxn: () => void;
   setRecords: (records: Record<string, unknown>[]) => void;
   setActiveRecord: (i: number) => void;
@@ -237,6 +239,7 @@ export const useStore = create<State>((set, get) => {
     clipboard: [],
     editorFor: null,
     tableCell: null,
+    cellFormatOpen: false,
     txn: null,
 
     setDoc: (doc, key) => apply(doc, key),
@@ -420,7 +423,7 @@ export const useStore = create<State>((set, get) => {
       if (savedSnapshot) writeLocal(SAVED_SNAPSHOT_KEY, savedSnapshot); else removeLocal(SAVED_SNAPSHOT_KEY);
       removeLocal(REMOTE_KEY);
       const inline = inlineRecords(doc) ?? [{ ...(doc.defaults ?? {}) }];
-      set({ doc, history: [], future: [], txn: null, editorFor: null, tableCell: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
+      set({ doc, history: [], future: [], txn: null, editorFor: null, tableCell: null, cellFormatOpen: false, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
       if (label) get().toast(label, 'success');
     },
     markSaved: () => {

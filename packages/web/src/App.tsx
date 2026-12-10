@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
 import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
 import { api, getCsrfToken, isReloading, loadPluginContributions, printSubmit, readLocal, storedToken, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
@@ -8,7 +9,7 @@ import { ensureFontFaces } from './fonts';
 import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
 import { AccountDialog, LoginGate, UsersDialog, initAuth } from './components/Auth';
-import { Inspector, ObjectPanel } from './components/Inspector';
+import { CellFormatPanel, Inspector, ObjectPanel } from './components/Inspector';
 import { pluginToolId, tools, type ToolId } from './components/tools';
 
 type DialogsModule = typeof import('./components/Dialogs');
@@ -245,6 +246,7 @@ function Designer() {
       <StatusBar />
       <Toasts />
       <ObjectWindow />
+      <CellFormatWindow />
       {dialog === 'print' && (dialogs ? <dialogs.PrintDialog /> : <DialogLoading title="Print" />)}
       {dialog === 'library' && (dialogs ? <dialogs.LibraryDialog /> : <DialogLoading title="Label library" />)}
       {dialog === 'wizard' && (dialogs ? <dialogs.WizardDialog /> : <DialogLoading title="New label" />)}
@@ -261,19 +263,11 @@ function DialogLoading({ title }: { title: string }) {
   return <Modal title={title} onClose={close}><p class="hint">Loading…</p></Modal>;
 }
 
-/** Floating, draggable properties window for one object (double-click / context menu). */
-function ObjectWindow() {
-  const editorFor = useStore((s) => s.editorFor);
-  const obj = useStore((s) => (s.editorFor ? s.doc.objects.find((o) => o.id === s.editorFor) : undefined));
-  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
-  useEffect(() => {
-    if (editorFor && !obj) useStore.getState().set({ editorFor: null });
-  }, [editorFor, obj]);
-  useEffect(() => {
-    if (editorFor) setPos({ x: Math.max(8, (innerWidth - 380) / 2), y: 84 });
-  }, [editorFor]);
-  if (!editorFor || !obj || !pos) return null;
-  const close = () => useStore.getState().set({ editorFor: null });
+/** A floating, draggable tool window (object properties, cell format). */
+function FloatingWindow({ title, label, onClose, x, y, className, children }: {
+  title: string; label: string; onClose: () => void; x: number; y: number; className?: string; children: ComponentChildren;
+}) {
+  const [pos, setPos] = useState({ x, y });
   const startDrag = (e: PointerEvent) => {
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
@@ -295,15 +289,50 @@ function ObjectWindow() {
     addEventListener('pointercancel', up);
   };
   return (
-    <div class="object-window" role="dialog" aria-label={`Properties: ${obj.name ?? obj.type}`} style={{ left: `${pos.x}px`, top: `${pos.y}px` }}>
+    <div class={`object-window${className ? ` ${className}` : ''}`} role="dialog" aria-label={label} style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
+      onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } }}>
       <div class="object-window-head" onPointerDown={startDrag as never}>
-        <span>{obj.name ?? obj.type} · Properties</span>
-        <IconButton icon="x" label="Close properties" onClick={close} />
+        <span>{title}</span>
+        <IconButton icon="x" label={`Close ${label}`} onClick={onClose} />
       </div>
-      <div class="object-window-body">
-        <ObjectPanel o={obj} />
-      </div>
+      <div class="object-window-body">{children}</div>
     </div>
+  );
+}
+
+/** Floating, draggable properties window for one object (double-click / context menu). */
+function ObjectWindow() {
+  const editorFor = useStore((s) => s.editorFor);
+  const obj = useStore((s) => (s.editorFor ? s.doc.objects.find((o) => o.id === s.editorFor) : undefined));
+  useEffect(() => {
+    if (editorFor && !obj) useStore.getState().set({ editorFor: null });
+  }, [editorFor, obj]);
+  if (!editorFor || !obj) return null;
+  return (
+    <FloatingWindow key={editorFor} title={`${obj.name ?? obj.type} · Properties`} label={`Properties: ${obj.name ?? obj.type}`}
+      x={Math.max(8, (innerWidth - 380) / 2)} y={84} onClose={() => useStore.getState().set({ editorFor: null })}>
+      <ObjectPanel o={obj} />
+    </FloatingWindow>
+  );
+}
+
+/** Floating "Cell format" window: formatting for the selected table cell, kept apart from
+ *  the table's own properties. It follows the cell selection and closes with it. */
+function CellFormatWindow() {
+  const open = useStore((s) => s.cellFormatOpen);
+  const cell = useStore((s) => s.tableCell);
+  const table = useStore((s) => (s.tableCell ? s.doc.objects.find((o) => o.id === s.tableCell!.id) : undefined));
+  const valid = !!cell && table?.type === 'table' && cell.r < table.rows && cell.c < table.columns;
+  useEffect(() => {
+    if (open && !valid) useStore.getState().set({ cellFormatOpen: false });
+  }, [open, valid]);
+  if (!open || !valid || table?.type !== 'table') return null;
+  return (
+    <FloatingWindow title={`Cell format · row ${cell!.r + 1}, column ${cell!.c + 1}`} label="Cell format" className="cell-format-window"
+      x={Math.max(8, innerWidth - 340 - 360 - 24)} y={96} onClose={() => useStore.getState().set({ cellFormatOpen: false })}>
+      <p class="hint cell-format-of">{table.name ?? 'Table'} — click another cell on the canvas to format it instead.</p>
+      <CellFormatPanel o={table} r={cell!.r} c={cell!.c} />
+    </FloatingWindow>
   );
 }
 

@@ -694,6 +694,19 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     };
   }, []);
 
+  // `autoFocus` maps to the HTML autofocus attribute, which browsers honour only once per
+  // page: a popup opened later would not take the keyboard. Focus (and select) explicitly.
+  useEffect(() => {
+    if (!quickEdit) return;
+    const el = document.querySelector<HTMLInputElement | HTMLTextAreaElement>('.quick-edit:not(.cell-edit) textarea, .quick-edit:not(.cell-edit) input');
+    el?.focus(); el?.select();
+  }, [quickEdit?.id]);
+  useEffect(() => {
+    if (!cellEdit) return;
+    const el = document.querySelector<HTMLTextAreaElement>('.cell-edit textarea');
+    el?.focus(); el?.select();
+  }, [cellEdit?.id, cellEdit?.r, cellEdit?.c]);
+
   const openQuick = (o: LabelObject) => {
     if (o.type !== 'text' && o.type !== 'barcode') return;
     quickCancelRef.current = false;
@@ -731,6 +744,26 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   };
   const cancelCellEdit = () => { cellCancelRef.current = true; setCellEdit(null); };
 
+  /** The table cell under a screen point: the cell overlay there, else the table's own
+   *  geometry (un-rotated about the box centre) when the overlay is not rendered. */
+  const cellAtPoint = (o: TableObject, hitEl: HTMLElement, clientX: number, clientY: number): { r: number; c: number } | null => {
+    for (const el of document.elementsFromPoint(clientX, clientY)) {
+      const cellEl = (el as HTMLElement).closest?.('[data-cell]') as HTMLElement | null;
+      if (cellEl && cellEl.closest('.hit') === hitEl) return { r: Number(cellEl.dataset.r), c: Number(cellEl.dataset.c) };
+    }
+    const box = hitEl.getBoundingClientRect();
+    const w = mmOf(o.width, o.unit) * k, h = mmOf(o.height, o.unit) * k;
+    if (!(w > 0) || !(h > 0)) return null;
+    const th = (-(o.rotation ?? 0) * Math.PI) / 180;
+    const dx = clientX - (box.left + box.width / 2), dy = clientY - (box.top + box.height / 2);
+    const fx = (dx * Math.cos(th) - dy * Math.sin(th)) / w + 0.5;
+    const fy = (dx * Math.sin(th) + dy * Math.cos(th)) / h + 0.5;
+    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return null;
+    const c = columnSpans(o).findIndex(([a, b]) => fx >= a && fx <= b);
+    const r = rowSpans(o).findIndex(([a, b]) => fy >= a && fy <= b);
+    return r >= 0 && c >= 0 ? { r, c } : null;
+  };
+
   type CtxEv = { clientX: number; clientY: number; preventDefault: () => void; stopPropagation: () => void; target: EventTarget | null };
   const openObjectMenu = (e: CtxEv, o: LabelObject) => {
     e.preventDefault();
@@ -744,6 +777,16 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const items: CtxMenuItem[] = [];
     if ((o.type === 'text' || o.type === 'barcode') && !o.locked) {
       items.push({ label: o.type === 'text' ? 'Edit text…' : 'Edit barcode data…', icon: o.type, onClick: () => openQuick(o) });
+    }
+    if (o.type === 'table' && !o.locked) {
+      const hitEl = (e.target as HTMLElement | null)?.closest?.('.hit') as HTMLElement | null;
+      const cell = hitEl ? cellAtPoint(o, hitEl, e.clientX, e.clientY) : null;
+      if (cell) {
+        items.push(
+          { label: `Edit cell text (row ${cell.r + 1}, column ${cell.c + 1})…`, icon: 'text', onClick: () => openCellEdit(o, cell.r, cell.c) },
+          { label: 'Format cell…', onClick: () => s.set({ tableCell: { id: o.id, r: cell.r, c: cell.c }, cellFormatOpen: true }) },
+        );
+      }
     }
     items.push(
       { label: 'Edit properties…', icon: 'design', onClick: () => s.set({ editorFor: o.id }) },
@@ -930,8 +973,13 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                     onContextMenu={(e) => openObjectMenu(e as never, o)}
                     onDblClick={(e) => {
                       e.stopPropagation();
-                      const cellEl = (e.target as HTMLElement | null)?.closest?.('[data-cell]') as HTMLElement | null;
-                      if (o.type === 'table' && cellEl && !o.locked) { openCellEdit(o, Number(cellEl.dataset.r), Number(cellEl.dataset.c)); return; }
+                      if (o.type === 'table' && !o.locked) {
+                        // The press captured the pointer on this hit box (for a possible drag),
+                        // so the browser retargets the dblclick to it, never to the cell overlay
+                        // under the cursor: find the cell from the pointer position instead.
+                        const cell = cellAtPoint(o, e.currentTarget as HTMLElement, e.clientX, e.clientY);
+                        if (cell) { openCellEdit(o, cell.r, cell.c); return; }
+                      }
                       if ((o.type === 'text' || o.type === 'barcode') && !o.locked) openQuick(o);
                       else st().set({ editorFor: o.id });
                     }}
@@ -1038,10 +1086,10 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                     }}
                     onBlur={commitCellEdit}
                   />
-                  <span class="quick-edit-hint">Ctrl+Enter commits · Esc cancels · style it in the inspector</span>
+                  <span class="quick-edit-hint">Ctrl+Enter commits · Esc cancels</span>
                   <div class="quick-edit-actions">
                     <button type="button" class="btn small" onMouseDown={(e) => e.preventDefault()} onClick={cancelCellEdit}>Cancel</button>
-                    <button type="button" class="btn small" onMouseDown={(e) => e.preventDefault()} onClick={() => { const id = cellObj.id; commitCellEdit(); st().set({ editorFor: id }); }}>Properties…</button>
+                    <button type="button" class="btn small" onMouseDown={(e) => e.preventDefault()} onClick={() => { commitCellEdit(); st().set({ cellFormatOpen: true }); }}>Format cell…</button>
                     <button type="button" class="btn small primary" onMouseDown={(e) => e.preventDefault()} onClick={commitCellEdit}>Done</button>
                   </div>
                 </div>

@@ -151,6 +151,24 @@ function encodeBarcode(opts: Record<string, unknown>): CachedBarcode {
 
 export function clearBarcodeCache(): void { BARCODE_CACHE.clear(); }
 
+/**
+ * The module grid of a 2D symbol exactly as the canvas encodes it (same bwip options),
+ * row-major, 1 = dark — for printing a symbol as a whole-dot bitmap when the printer's
+ * native magnification cannot reach the designed size. Undefined for linear symbols or
+ * unencodable data.
+ */
+export function barcodeMatrix(o: BarcodeObject, data: string): { cols: number; rows: number; cells: Uint8Array } | undefined {
+  if (resolveSymbology(o.symbology).family !== '2d') return undefined;
+  try {
+    const raw = (bwipjs as unknown as { raw(opts: Record<string, unknown>): Array<{ pixs?: number[]; pixx?: number; pixy?: number }> }).raw(barcodeOptions(o, data));
+    const r = raw?.[0];
+    if (!r?.pixs || !r.pixx || !r.pixy || r.pixs.length !== r.pixx * r.pixy) return undefined;
+    return { cols: r.pixx, rows: r.pixy, cells: Uint8Array.from(r.pixs, (v) => (v ? 1 : 0)) };
+  } catch {
+    return undefined;
+  }
+}
+
 function barcodeOptions(o: BarcodeObject, data: string): Record<string, unknown> {
   const sym = resolveSymbology(o.symbology);
   const opts: Record<string, unknown> = {
@@ -219,7 +237,10 @@ export function barcodeFits(doc: LabelDocument, options: RenderOptions = {}): Re
         // magnification (printed QR/DM/Aztec at half the canvas size).
         const sym = resolveSymbology(o.symbology);
         const pitchFactor = sym.family === '2d' && BWIP_PITCH2.has(sym.bwip) ? 2 : 1;
-        out[o.id] = { modules: Math.round(barsWidth / (scale * pitchFactor)), viewWidth, viewHeight, barsWidth, barsHeight };
+        const matrix = sym.family === '2d' ? barcodeMatrix(o, data) : undefined;
+        // The encoded grid is ground truth for the module count (covers GS1/HIBC variants too).
+        const modules = matrix ? matrix.cols : Math.round(barsWidth / (scale * pitchFactor));
+        out[o.id] = { modules, viewWidth, viewHeight, barsWidth, barsHeight, ...(matrix ? { matrix } : {}) };
       }
     } catch { /* unencodable: barcodeErrors refuses the job */ }
   }
