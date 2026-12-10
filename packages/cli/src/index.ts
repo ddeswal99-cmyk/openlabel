@@ -371,18 +371,20 @@ program.command('serve')
   .option('-p, --port <port>', 'port', process.env.PORT ?? '3000')
   .option('-H, --host <host>', 'bind address (use 0.0.0.0 with OPENLABEL_TOKENS for remote access)', process.env.HOST ?? '127.0.0.1')
   .option('--data-dir <dir>', 'documents, counters and print-to-file output (default ~/.openlabel)')
+  .option('--safe-mode', 'start without loading any plugins (or set OPENLABEL_PLUGINS=off)')
   .action(async (opts) => {
     const { startServer } = await import('@openlabel/server');
-    const { url } = await startServer({ port: Number(opts.port), host: opts.host, dataDir: opts.dataDir });
+    const { url } = await startServer({ port: Number(opts.port), host: opts.host, dataDir: opts.dataDir, safeMode: !!opts.safeMode });
     console.log(`OpenLabel listening on ${url}`);
   });
 
 program.command('desktop')
   .description('Start the designer locally and open it in an app window (system Chrome/Edge/Chromium, or the default browser)')
   .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .option('--safe-mode', 'start without loading any plugins')
   .action(async (opts) => {
     const { startServer } = await import('@openlabel/server');
-    const { url } = await startServer({ port: 0, host: '127.0.0.1', dataDir: opts.dataDir });
+    const { url } = await startServer({ port: 0, host: '127.0.0.1', dataDir: opts.dataDir, safeMode: !!opts.safeMode });
     const { openAppWindow } = await import('./desktop.js');
     console.log(`OpenLabel running at ${url} — close this terminal or press Ctrl+C to quit`);
     const child = openAppWindow(url);

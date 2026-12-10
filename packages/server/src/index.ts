@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPrivateKey, createSign, timingSafeEqual, type KeyObject } from 'node:crypto';
+import { createPrivateKey, createSign, randomBytes, timingSafeEqual, type KeyObject } from 'node:crypto';
 import type { Server as NetServer } from 'node:net';
 import {
   AUTOMATION_ACTIONS, STOCK_PRESETS, SYMBOLOGIES, TEMPLATE_LIBRARY, assertDocument, encodeGS1, interpolate, lintDocument, parseGS1, parseTMX,
@@ -22,6 +22,11 @@ import { Connections } from './db.js';
 import { Mailer, mailConfigFromEnv, type MailConfig } from './mail.js';
 import { Monitors, type MonitorConfig } from './monitors.js';
 import { syncDocuments } from './sync.js';
+import { PluginError, PluginManager } from './plugins/manager.js';
+import { PLUGIN_API_VERSION } from '@openlabel/plugin-api';
+
+/** OpenLabel version reported by /health and checked against plugins' engines.openlabel. */
+export const OPENLABEL_VERSION = '0.3.0';
 
 export interface ServerOptions {
   host?: string;
@@ -51,6 +56,10 @@ export interface ServerOptions {
   qzCertificate?: string;
   qzCertificatePath?: string;
   logger?: boolean;
+  /** Load plugins from <dataDir>/plugins (default: on unless OPENLABEL_PLUGINS=off). Off = safe mode. */
+  plugins?: boolean;
+  /** Provided by startServer: restarts the server in-process (reloads plugins). */
+  restart?: () => void;
 }
 
 const MIME: Record<RenderFormat, string> = {
@@ -107,7 +116,8 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 export function buildServer(options: ServerOptions = {}) {
-  const app = Fastify({ logger: options.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
+  // forceCloseConnections: an in-process restart must not wait for open SSE streams.
+  const app = Fastify({ logger: options.logger ?? false, bodyLimit: 32 * 1024 * 1024, forceCloseConnections: true });
   const dataDir = resolve(options.dataDir ?? process.env.OPENLABEL_DATA_DIR ?? join(homedir(), '.openlabel'));
   const outputDir = join(dataDir, 'output');
   mkdirSync(outputDir, { recursive: true });
@@ -135,6 +145,9 @@ export function buildServer(options: ServerOptions = {}) {
     try { qzKey = createPrivateKey(qzKeyPem); }
     catch (e) { console.warn(`OpenLabel: invalid QZ private key (${e instanceof Error ? e.message : String(e)}); QZ signing disabled`); }
   }
+  const plugins = new PluginManager(dataDir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, options.plugins ?? process.env.OPENLABEL_PLUGINS !== 'off');
+  /** Changes on every (re)start: lets a browser tell that an in-process restart finished. */
+  const bootId = randomBytes(6).toString('hex');
   const watchers = new Map<string, FSWatcher>();
   let socketServer: NetServer | undefined;
 
@@ -313,7 +326,7 @@ export function buildServer(options: ServerOptions = {}) {
   };
 
   // --- discovery ------------------------------------------------------------------
-  app.get('/health', async () => ({ ok: true, name: 'openlabel', version: '0.3.0' }));
+  app.get('/health', async () => ({ ok: true, name: 'openlabel', version: OPENLABEL_VERSION, boot: bootId }));
   app.get('/api/symbologies', async () => SYMBOLOGIES);
   /** Built-in templates plus any `*.json` label documents in <data>/templates. */
   const allTemplates = (): TemplateEntry[] => {
@@ -326,7 +339,7 @@ export function buildServer(options: ServerOptions = {}) {
         } catch { /* ignore invalid template files */ }
       }
     }
-    return [...TEMPLATE_LIBRARY, ...custom];
+    return [...TEMPLATE_LIBRARY, ...plugins.getTemplates(), ...custom];
   };
   app.get('/api/templates', async () => allTemplates().map(({ id, name, description }) => ({ id, name, description })));
   app.get('/api/templates/:id', async (req) => {
@@ -346,7 +359,50 @@ export function buildServer(options: ServerOptions = {}) {
     store.auditLog().record({ user: req.user, action: 'template-saved', detail: id });
     return { id: `user:${id}` };
   });
-  app.get('/api/stock', async () => STOCK_PRESETS);
+  app.get('/api/stock', async () => [...STOCK_PRESETS, ...plugins.getContributions().stockPresets]);
+
+  // --- plugins (Phase 1: declarative) -----------------------------------------------------------
+  // Changes are written immediately and take effect after a restart (POST /api/server/restart).
+  app.get('/api/plugins', async () => ({
+    safeMode: plugins.safeMode, restartRequired: plugins.restartRequired, canRestart: !!options.restart, plugins: plugins.list(),
+  }));
+  app.get('/api/plugins/contributions', async () => plugins.getContributions());
+  app.post('/api/plugins/install', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { name?: unknown; content?: unknown; replace?: unknown };
+    if (typeof body.name !== 'string' || typeof body.content !== 'string' || !body.content) throw new HttpError(400, 'name and content (base64) are required');
+    const info = plugins.install(body.name, Buffer.from(body.content, 'base64'), body.replace === true);
+    store.auditLog().record({ user: req.user, action: 'plugin-installed', detail: `${info.id} ${info.version}${body.replace === true ? ' (replaced)' : ''}` });
+    return info;
+  });
+  app.post('/api/plugins/enable', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { id?: unknown; enabled?: unknown };
+    if (typeof body.id !== 'string' || typeof body.enabled !== 'boolean') throw new HttpError(400, 'id and enabled (boolean) are required');
+    const info = plugins.setEnabled(body.id, body.enabled);
+    store.auditLog().record({ user: req.user, action: body.enabled ? 'plugin-enabled' : 'plugin-disabled', detail: body.id });
+    return info;
+  });
+  app.post('/api/plugins/uninstall', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { id?: unknown };
+    if (typeof body.id !== 'string') throw new HttpError(400, 'id is required');
+    plugins.uninstall(body.id);
+    store.auditLog().record({ user: req.user, action: 'plugin-uninstalled', detail: body.id });
+    return { uninstalled: body.id };
+  });
+  let restarting = false;
+  app.post('/api/server/restart', async (req) => {
+    need(req, 'admin');
+    if (!options.restart) throw new HttpError(501, 'This server cannot restart itself; restart the process to apply plugin changes', 'NO_RESTART');
+    if (restarting) return { restarting: true };
+    restarting = true;
+    store.auditLog().record({ user: req.user, action: 'server-restart', detail: 'requested from the API' });
+    // Answer first; the restart closes every connection, including this one.
+    const restart = options.restart;
+    setTimeout(restart, 150);
+    return { restarting: true };
+  });
   app.get('/api/actions', async () => AUTOMATION_ACTIONS);
   app.get('/api/connections', async (req) => { need(req, 'operator'); return connections.list(); });
   app.get('/api/printers', async () => {
@@ -790,6 +846,7 @@ export function buildServer(options: ServerOptions = {}) {
       error: status >= 500 && !(error.statusCode) ? `Internal error: ${error.message}` : error.message,
       ...(error instanceof HttpError && error.code ? { code: error.code } : {}),
       ...(error instanceof ConflictError ? { code: 'CONFLICT', currentRev: error.current } : {}),
+      ...(error instanceof PluginError ? { ...(error.data ?? {}), ...(error.code ? { code: error.code } : {}) } : {}),
       ...(error instanceof TransitionError ? { code: 'TRANSITION' } : {}),
     });
   });
@@ -805,21 +862,61 @@ export function buildServer(options: ServerOptions = {}) {
 }
 
 /** Start with environment configuration; refuses insecure network exposure. */
-export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string } = {}) {
+export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string; safeMode?: boolean } = {}) {
   const host = opts.host ?? process.env.HOST ?? '127.0.0.1';
   const tokens = parseTokens(process.env.OPENLABEL_TOKENS ?? (process.env.OPENLABEL_TOKEN ? `${process.env.OPENLABEL_TOKEN}:admin` : ''));
   if (!['127.0.0.1', 'localhost', '::1'].includes(host) && !Object.keys(tokens).length) {
     console.warn(`Listening on ${host} without OPENLABEL_TOKENS: the API only answers loopback clients.`);
   }
-  const app = buildServer({
+  let restarting: Promise<void> | undefined;
+  const make = () => buildServer({
     dataDir: opts.dataDir, webDir: opts.webDir, tokens,
     requireApproval: process.env.OPENLABEL_REQUIRE_APPROVAL === '1',
     fourEyes: process.env.OPENLABEL_FOUR_EYES === '1',
     allowHosts: (process.env.OPENLABEL_REST_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+    plugins: opts.safeMode ? false : undefined,
+    restart: () => { void restart(); },
   });
-  const port = opts.port ?? Number(process.env.PORT ?? 3000);
-  await app.listen({ port, host });
-  return { app, url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${(app.server.address() as { port: number }).port}` };
+  let app = make();
+  await app.listen({ port: opts.port ?? Number(process.env.PORT ?? 3000), host });
+  // Restarts reuse the port actually bound (port 0 = random in desktop mode).
+  const port = (app.server.address() as { port: number }).port;
+
+  /**
+   * In-process restart: close the running app (watchers, monitors, sockets, DB pools, open
+   * connections) and build a fresh one on the same address, so plugin changes take effect
+   * without a process manager. Works the same under node, the Bun binary and desktop mode.
+   */
+  const restart = (): Promise<void> => (restarting ??= (async () => {
+    try {
+      await app.close();
+      for (let attempt = 1; ; attempt++) {
+        const next = make();
+        try {
+          await next.listen({ port, host });
+          app = next;
+          console.log(`OpenLabel restarted on ${host}:${port}`);
+          return;
+        } catch (e) {
+          await next.close().catch(() => undefined);
+          if (attempt >= 20) throw e;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    } catch (e) {
+      // Never leave a process that serves nothing: exit so a supervisor (systemd, Docker) restarts it.
+      console.error(`OpenLabel restart failed: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    } finally {
+      restarting = undefined;
+    }
+  })());
+
+  return {
+    get app() { return app; },
+    restart,
+    url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`,
+  };
 }
 
 export { DocumentStore } from './store.js';

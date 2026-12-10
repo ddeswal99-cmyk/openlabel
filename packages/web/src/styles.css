@@ -541,3 +541,27 @@ input[type='color'] { width: 44px; height: 32px; padding: 2px; border: 1px solid
   .wizard, .form-page-body { grid-template-columns: 1fr; }
   .preview { position: static; }
 }
+
+/* Plugins dialog */
+.callout.info-box { padding: 12px; margin-bottom: 12px; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-soft); }
+.callout .btn-row { margin-top: 8px; }
+.plugin-list { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 8px; }
+.plugin-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); display: grid; gap: 6px; }
+.plugin-card.error { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+.plugin-card.disabled { opacity: .78; }
+.plugin-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plugin-title { flex: 1; min-width: 0; }
+.plugin-meta { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.plugin-meta code { font-size: 11px; }
+.plugin-desc { margin: 0; font-size: 12.5px; color: var(--text-2); }
+.plugin-errors, .plugin-warnings { margin: 0; padding-left: 18px; font-size: 12px; }
+.plugin-errors { color: var(--danger); }
+.plugin-warnings { color: var(--warn); }
+.badge.plugin-active { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); }
+.badge.plugin-disabled { background: var(--surface-3); color: var(--muted); }
+.badge.plugin-error { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.badge.pending { text-transform: none; background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.plugin-empty { padding: 18px; border: 1px dashed var(--border-strong); border-radius: var(--radius); text-align: center; }
+.plugin-empty p { margin: 0 0 4px; }
+.plugin-themes { margin-top: 6px; }
+.theme-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 99px; margin-right: 4px; vertical-align: -1px; border: 1px solid var(--border-strong); }

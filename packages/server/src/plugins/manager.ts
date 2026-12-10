@@ -1,0 +1,343 @@
+/**
+ * Plugin manager (Phase 1: declarative plugins).
+ *
+ * Plugins live in `<dataDir>/plugins/<id>/` with a `plugin.json`. The set that is *loaded* is
+ * fixed when the server starts (a snapshot): installing, updating, enabling, disabling or
+ * removing a plugin changes the files and `state.json` immediately but takes effect on the next
+ * (in-process) restart, which the UI offers. This keeps a running server's catalog consistent
+ * — no half-applied plugin set — and is the same model the later code runtimes need.
+ *
+ * Plugin *code* entries (`main`) are not executed in this phase: such plugins still load their
+ * declarative content and report that their code needs a newer OpenLabel.
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, lstatSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { unzipSync } from 'fflate';
+import {
+  collectDeclarative, compatibilityErrors, contributionSummary, declarativeErrors, emptyContributions, isPluginId,
+  resolveLoadOrder, validateManifest, type DeclarativeContributions, type HostInfo, type PluginManifest, type PluginTemplate,
+} from '@openlabel/plugin-api';
+import { assertDocument, type LabelDocument } from '@openlabel/core';
+
+export const MAX_PLUGIN_UPLOAD = 20 * 1024 * 1024;
+const MAX_UNPACKED = 50 * 1024 * 1024;
+const MAX_FILES = 1000;
+const MAX_TEMPLATE_BYTES = 8 * 1024 * 1024;
+
+export type PluginStatus = 'active' | 'disabled' | 'error';
+
+export interface PluginInfo {
+  id: string;
+  version: string;
+  displayName: string;
+  description?: string;
+  publisher?: string;
+  status: PluginStatus;
+  errors: string[];
+  warnings: string[];
+  contributes: string[];
+  permissions: string[];
+  /** Install, update, enable, disable or removal waiting for a restart. */
+  pending?: 'install' | 'update' | 'enable' | 'disable' | 'remove';
+  /** The version the running server loaded, when it differs (after an update). */
+  loadedVersion?: string;
+  sha256?: string;
+}
+
+export class PluginError extends Error {
+  constructor(public statusCode: number, message: string, public code?: string, public data?: Record<string, unknown>) { super(message); }
+}
+
+interface Loaded {
+  manifest: PluginManifest;
+  dir: string;
+  sha256: string;
+  templates: Map<string, LabelDocument>;
+}
+
+interface Scanned { dir: string; manifest?: PluginManifest; errors: string[]; warnings: string[]; sha256?: string }
+
+const stateFile = (root: string) => join(root, 'state.json');
+
+/** Content fingerprint of a plugin folder (sorted relative paths + bytes). */
+function hashDir(dir: string): string {
+  const h = createHash('sha256');
+  const walk = (d: string, rel: string) => {
+    for (const name of readdirSync(d).sort()) {
+      const full = join(d, name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) walk(full, `${rel}${name}/`);
+      else { h.update(`${rel}${name}\0`); h.update(readFileSync(full)); h.update('\0'); }
+    }
+  };
+  walk(dir, '');
+  return h.digest('hex');
+}
+
+/** Resolve a manifest-relative path inside the plugin folder, refusing escapes and symlinks. */
+function insidePlugin(dir: string, rel: string): string {
+  const full = resolve(dir, rel);
+  if (!full.startsWith(resolve(dir) + sep)) throw new Error(`path escapes the plugin folder: ${rel}`);
+  let p = full;
+  while (p !== resolve(dir)) {
+    if (existsSync(p) && lstatSync(p).isSymbolicLink()) throw new Error(`symbolic links are not allowed: ${rel}`);
+    p = dirname(p);
+  }
+  return full;
+}
+
+export class PluginManager {
+  readonly root: string;
+  private loaded = new Map<string, Loaded>();
+  private bootInfo = new Map<string, PluginInfo>();
+  private contributions: DeclarativeContributions = emptyContributions();
+
+  constructor(dataDir: string, private host: HostInfo, private enabled = true) {
+    this.root = join(dataDir, 'plugins');
+    mkdirSync(this.root, { recursive: true });
+    // Leftovers of an install/uninstall interrupted by a crash.
+    for (const d of readdirSync(this.root)) if (/^\.(staging|trash)-/.test(d)) rmSync(join(this.root, d), { recursive: true, force: true });
+    if (enabled) this.load();
+  }
+
+  /** Safe mode / OPENLABEL_PLUGINS=off: nothing is loaded, but plugins can still be managed. */
+  get safeMode(): boolean { return !this.enabled; }
+
+  private readState(): { disabled: string[] } {
+    try {
+      const s = JSON.parse(readFileSync(stateFile(this.root), 'utf8')) as { disabled?: unknown };
+      return { disabled: Array.isArray(s.disabled) ? s.disabled.filter(isPluginId) : [] };
+    } catch { return { disabled: [] }; }
+  }
+
+  private writeState(state: { disabled: string[] }): void {
+    const tmp = `${stateFile(this.root)}.${randomBytes(4).toString('hex')}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ disabled: [...new Set(state.disabled)].sort() }, null, 2));
+    renameSync(tmp, stateFile(this.root));
+  }
+
+  /** Read and validate one plugin folder (manifest, declarative shapes, templates, compatibility). */
+  private scanDir(dir: string): Scanned {
+    const out: Scanned = { dir, errors: [], warnings: [] };
+    const file = join(dir, 'plugin.json');
+    if (!existsSync(file)) { out.errors.push('plugin.json is missing'); return out; }
+    let json: unknown;
+    try { json = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { out.errors.push(`plugin.json is not valid JSON (${(e as Error).message})`); return out; }
+    const r = validateManifest(json);
+    out.warnings.push(...r.warnings);
+    if (!r.manifest) { out.errors.push(...r.errors); return out; }
+    out.manifest = r.manifest;
+    out.errors.push(...declarativeErrors(r.manifest), ...compatibilityErrors(r.manifest, this.host));
+    if (r.manifest.main && Object.keys(r.manifest.main).length) {
+      out.warnings.push(`contains ${Object.keys(r.manifest.main).join('/')} code, which this OpenLabel version does not run yet; only its data contributions are used`);
+    }
+    for (const t of (r.manifest.contributes?.templates ?? []) as unknown as PluginTemplate[]) {
+      try { this.readTemplate(dir, t); } catch (e) { out.errors.push(`template "${t.id}": ${(e as Error).message}`); }
+    }
+    try { out.sha256 = hashDir(dir); } catch { /* unreadable folder: reported via errors above */ }
+    return out;
+  }
+
+  private readTemplate(dir: string, t: PluginTemplate): LabelDocument {
+    let raw: unknown = t.document;
+    if (t.file) {
+      const full = insidePlugin(dir, t.file);
+      if (!existsSync(full)) throw new Error(`file not found: ${t.file}`);
+      if (statSync(full).size > MAX_TEMPLATE_BYTES) throw new Error(`${t.file} is larger than 8 MB`);
+      raw = JSON.parse(readFileSync(full, 'utf8'));
+    }
+    try { return assertDocument(raw); } catch (e) { throw new Error(`not a valid label document (${(e as Error).message})`); }
+  }
+
+  private folders(): string[] {
+    return readdirSync(this.root, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+      .map((d) => d.name)
+      .sort();
+  }
+
+  /** Boot-time snapshot: validate everything, resolve dependencies, load declarative content. */
+  private load(): void {
+    const { disabled } = this.readState();
+    const scanned = this.folders().map((name) => ({ name, s: this.scanDir(join(this.root, name)) }));
+    const candidates: PluginManifest[] = [];
+    for (const { name, s } of scanned) {
+      const m = s.manifest;
+      if (m && m.id !== name) s.errors.push(`folder name "${name}" must equal the plugin id "${m.id}"`);
+      if (m && !s.errors.length && !disabled.includes(m.id)) candidates.push(m);
+    }
+    const res = resolveLoadOrder(candidates, this.host);
+    const why = new Map(res.disabled.map((d) => [d.id, d.reasons]));
+    for (const { name, s } of scanned) {
+      const m = s.manifest;
+      const id = m?.id ?? name;
+      const errors = [...s.errors, ...(why.get(id) ?? [])];
+      const status: PluginStatus = errors.length ? 'error' : m && disabled.includes(m.id) ? 'disabled' : 'active';
+      this.bootInfo.set(id, this.info(m, id, status, errors, s.warnings, s.sha256));
+    }
+    for (const id of res.order) {
+      const s = scanned.find((x) => x.s.manifest?.id === id)!.s;
+      const templates = new Map<string, LabelDocument>();
+      for (const t of (s.manifest!.contributes?.templates ?? []) as unknown as PluginTemplate[]) {
+        templates.set(`plugin:${id}:${t.id}`, this.readTemplate(s.dir, t));
+      }
+      this.loaded.set(id, { manifest: s.manifest!, dir: s.dir, sha256: s.sha256 ?? '', templates });
+      collectDeclarative(s.manifest!, this.contributions);
+    }
+  }
+
+  private info(m: PluginManifest | undefined, id: string, status: PluginStatus, errors: string[], warnings: string[], sha256?: string): PluginInfo {
+    return {
+      id, version: m?.version ?? '?', displayName: m?.displayName ?? id, description: m?.description, publisher: m?.publisher ?? m?.id.split('.')[0],
+      status, errors, warnings, contributes: m ? contributionSummary(m) : [], permissions: m?.permissions ?? [], sha256,
+    };
+  }
+
+  /** Installed plugins as they are on disk now, with what is waiting for a restart. */
+  list(): PluginInfo[] {
+    const { disabled } = this.readState();
+    const out: PluginInfo[] = [];
+    const seen = new Set<string>();
+    for (const name of this.folders()) {
+      const s = this.scanDir(join(this.root, name));
+      const id = s.manifest?.id ?? name;
+      seen.add(id);
+      const boot = this.bootInfo.get(id);
+      const isDisabled = !!s.manifest && disabled.includes(id);
+      const errors = s.errors.length ? s.errors : boot?.status === 'error' && boot.sha256 === s.sha256 ? boot.errors : [];
+      const info = this.info(s.manifest, id, errors.length ? 'error' : isDisabled ? 'disabled' : 'active', errors, s.warnings, s.sha256);
+      if (this.enabled) {
+        const wasLoaded = this.loaded.get(id);
+        if (!boot) info.pending = 'install';
+        else if (boot.sha256 !== s.sha256) { info.pending = 'update'; if (boot.version !== info.version) info.loadedVersion = boot.version; }
+        else if (isDisabled && wasLoaded) info.pending = 'disable';
+        else if (!isDisabled && !wasLoaded && boot.status === 'disabled') info.pending = 'enable';
+      }
+      out.push(info);
+    }
+    for (const [id, boot] of this.bootInfo) if (!seen.has(id) && this.loaded.has(id)) out.push({ ...boot, pending: 'remove' });
+    return out.sort((a, b) => a.displayName.localeCompare(b.displayName));
+  }
+
+  get restartRequired(): boolean { return this.list().some((p) => p.pending); }
+
+  /** Declarative content of the plugins loaded at boot. */
+  getContributions(): DeclarativeContributions { return this.contributions; }
+
+  getTemplates(): { id: string; name: string; description: string; build: () => LabelDocument }[] {
+    const out: { id: string; name: string; description: string; build: () => LabelDocument }[] = [];
+    for (const t of this.contributions.templates) {
+      const doc = this.loaded.get(t.pluginId)?.templates.get(t.id);
+      if (doc) out.push({ id: t.id, name: t.name, description: t.description, build: () => structuredClone(doc) });
+    }
+    return out;
+  }
+
+  /** `{id, version, sha256}` of loaded plugins (recorded with approvals/print jobs in later phases). */
+  fingerprints(): { id: string; version: string; sha256: string }[] {
+    return [...this.loaded.values()].map((l) => ({ id: l.manifest.id, version: l.manifest.version, sha256: l.sha256 }));
+  }
+
+  /**
+   * Install or update from a `.zip`/`.olplugin` archive or a bare `plugin.json`. Validates in a
+   * staging folder, then swaps it in atomically. Refuses to overwrite an installed plugin unless
+   * `replace` is set (the UI asks first).
+   */
+  install(fileName: string, bytes: Uint8Array, replace = false): PluginInfo {
+    if (bytes.length > MAX_PLUGIN_UPLOAD) throw new PluginError(413, 'Plugin file is larger than 20 MB');
+    const files = this.unpack(fileName, bytes);
+    const staging = join(this.root, `.staging-${randomBytes(6).toString('hex')}`);
+    try {
+      for (const [rel, data] of files) {
+        const full = insidePlugin(staging, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, data);
+      }
+      const s = this.scanDir(staging);
+      if (!s.manifest || s.errors.length) throw new PluginError(422, `Invalid plugin: ${[...s.errors].join('; ')}`, 'INVALID_PLUGIN', { errors: s.errors });
+      const target = join(this.root, s.manifest.id);
+      if (existsSync(target)) {
+        let installed = '?';
+        try { installed = (JSON.parse(readFileSync(join(target, 'plugin.json'), 'utf8')) as { version?: string }).version ?? '?'; } catch { /* unreadable */ }
+        if (!replace) {
+          throw new PluginError(409, `${s.manifest.displayName} ${installed} is already installed`, 'PLUGIN_EXISTS', { id: s.manifest.id, installed, incoming: s.manifest.version });
+        }
+        const trash = join(this.root, `.trash-${randomBytes(6).toString('hex')}`);
+        renameSync(target, trash);
+        renameSync(staging, target);
+        rmSync(trash, { recursive: true, force: true });
+      } else {
+        renameSync(staging, target);
+      }
+      return this.list().find((p) => p.id === s.manifest!.id)!;
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+  }
+
+  /** Archive or manifest bytes → `relative path → bytes`, with traversal and size limits. */
+  private unpack(fileName: string, bytes: Uint8Array): Map<string, Uint8Array> {
+    const out = new Map<string, Uint8Array>();
+    const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+    if (!isZip) {
+      if (!/\.json$/i.test(fileName)) throw new PluginError(400, 'Upload a plugin .zip/.olplugin archive or a plugin.json file');
+      out.set('plugin.json', bytes);
+      return out;
+    }
+    let total = 0, count = 0;
+    let entries: Record<string, Uint8Array>;
+    try {
+      entries = unzipSync(bytes, {
+        filter: (f) => {
+          count++;
+          total += f.originalSize;
+          if (count > MAX_FILES) throw new PluginError(413, `Archive has more than ${MAX_FILES} files`);
+          if (total > MAX_UNPACKED) throw new PluginError(413, 'Archive unpacks to more than 50 MB');
+          return !f.name.endsWith('/');
+        },
+      });
+    } catch (e) {
+      if (e instanceof PluginError) throw e;
+      throw new PluginError(400, `Not a readable zip archive (${(e as Error).message})`);
+    }
+    const names = Object.keys(entries).filter((n) => !/(^|\/)(__MACOSX|\.DS_Store)(\/|$)/.test(n));
+    // Accept archives that wrap everything in one top-level folder (common with "compress folder").
+    const top = new Set(names.map((n) => n.split('/')[0]));
+    const prefix = !names.includes('plugin.json') && top.size === 1 && names.some((n) => n.split('/').length === 2 && n.endsWith('/plugin.json')) ? `${[...top][0]}/` : '';
+    let sum = 0;
+    for (const n of names) {
+      const rel = n.slice(prefix.length);
+      if (!rel || rel.includes('\\') || rel.includes('\0') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel) || rel.split('/').some((seg) => seg === '..' || seg === '.')) {
+        throw new PluginError(400, `Unsafe path in archive: ${n}`);
+      }
+      sum += entries[n]!.length;
+      if (sum > MAX_UNPACKED) throw new PluginError(413, 'Archive unpacks to more than 50 MB');
+      out.set(rel, entries[n]!);
+    }
+    if (!out.has('plugin.json')) throw new PluginError(422, 'The archive has no plugin.json at its root', 'INVALID_PLUGIN');
+    return out;
+  }
+
+  private requireInstalled(id: string): void {
+    if (!isPluginId(id) || !existsSync(join(this.root, id))) throw new PluginError(404, `Plugin not installed: ${id}`);
+  }
+
+  setEnabled(id: string, enabled: boolean): PluginInfo {
+    this.requireInstalled(id);
+    const state = this.readState();
+    state.disabled = enabled ? state.disabled.filter((d) => d !== id) : [...state.disabled, id];
+    this.writeState(state);
+    return this.list().find((p) => p.id === id)!;
+  }
+
+  uninstall(id: string): void {
+    this.requireInstalled(id);
+    const trash = join(this.root, `.trash-${randomBytes(6).toString('hex')}`);
+    renameSync(join(this.root, id), trash);
+    rmSync(trash, { recursive: true, force: true });
+    const state = this.readState();
+    if (state.disabled.includes(id)) this.writeState({ disabled: state.disabled.filter((d) => d !== id) });
+  }
+}

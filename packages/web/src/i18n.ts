@@ -45,12 +45,38 @@ const DICT: Record<string, Dict> = Object.fromEntries(
   }),
 );
 
-export const translate = (lang: string, text: string): string => DICT[lang]?.[text] ?? text;
+/** Plugin translations (loaded at startup) layered over the built-in ones. */
+type PluginPhrases = ReturnType<typeof useStore.getState>['plugins']['phrases'];
+const pluginDicts = new WeakMap<PluginPhrases, Record<string, Dict>>();
+function pluginDict(phrases: PluginPhrases): Record<string, Dict> {
+  let d = pluginDicts.get(phrases);
+  if (!d) {
+    d = {};
+    // Later plugins win for the same string (plugins arrive in load order).
+    for (const p of phrases) d[p.lang] = { ...(d[p.lang] ?? {}), ...p.strings };
+    pluginDicts.set(phrases, d);
+  }
+  return d;
+}
 
-/** Hook returning `t(englishText)` for the active language; re-renders when the language changes. */
+export const translate = (lang: string, text: string, phrases: PluginPhrases = useStore.getState().plugins.phrases): string =>
+  pluginDict(phrases)[lang]?.[text] || DICT[lang]?.[text] || text;
+
+/** Hook returning `t(englishText)` for the active language; re-renders when the language or plugin phrases change. */
 export function useT(): (text: string) => string {
   const lang = useStore((s) => s.lang);
-  return useMemo(() => (text: string) => translate(lang, text), [lang]);
+  const phrases = useStore((s) => s.plugins.phrases);
+  return useMemo(() => (text: string) => translate(lang, text, phrases), [lang, phrases]);
+}
+
+/** Built-in languages plus languages added by plugins (a plugin phrase set with a new code and a label). */
+export function useLanguages(): [code: string, label: string][] {
+  const phrases = useStore((s) => s.plugins.phrases);
+  return useMemo(() => {
+    const out = [...LANGUAGES];
+    for (const p of phrases) if (!out.some(([c]) => c === p.lang)) out.push([p.lang, p.label ?? p.lang]);
+    return out;
+  }, [phrases]);
 }
 
 export const translatedKeys = KEYS;

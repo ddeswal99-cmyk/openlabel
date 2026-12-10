@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
-import { readLocal, useStore, writeLocal } from './store';
+import { isReloading, loadPluginContributions, readLocal, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
-import { LANGUAGES, useT } from './i18n';
+import { useLanguages, useT } from './i18n';
 import { ensureFontFaces } from './fonts';
 import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
@@ -26,7 +26,18 @@ function useHashRoute(): string {
 export default function App() {
   const hash = useHashRoute();
   const theme = useStore((s) => s.theme);
-  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+  const pluginTheme = useStore((s) => s.pluginTheme);
+  const themes = useStore((s) => s.plugins.themes);
+  useEffect(() => { void loadPluginContributions(); }, []);
+  // A plugin theme sets its base (light/dark) plus validated colour tokens as inline CSS variables.
+  useEffect(() => {
+    const root = document.documentElement;
+    const pt = pluginTheme ? themes.find((x) => x.id === pluginTheme) : undefined;
+    root.dataset.theme = pt ? pt.base : theme;
+    const applied = Object.entries(pt?.colors ?? {});
+    for (const [k, v] of applied) root.style.setProperty(k, v);
+    return () => { for (const [k] of applied) root.style.removeProperty(k); };
+  }, [theme, pluginTheme, themes]);
   const [FormPage, setFormPage] = useState<FormPageComponent | null>(null);
   const form = /^#\/form\/(.+)$/.exec(hash);
 
@@ -159,7 +170,7 @@ function Designer() {
         if (t) setTool(t.id);
       }
     };
-    const onUnload = (e: BeforeUnloadEvent) => { if (s().dirty) e.preventDefault(); };
+    const onUnload = (e: BeforeUnloadEvent) => { if (s().dirty && !isReloading()) e.preventDefault(); };
     const onDrop = async (e: DragEvent) => {
       const file = e.dataTransfer?.files[0];
       if (!file) return;
@@ -203,6 +214,7 @@ function Designer() {
       {dialog === 'print' && (dialogs ? <dialogs.PrintDialog /> : <DialogLoading title="Print" />)}
       {dialog === 'library' && (dialogs ? <dialogs.LibraryDialog /> : <DialogLoading title="Label library" />)}
       {dialog === 'wizard' && (dialogs ? <dialogs.WizardDialog /> : <DialogLoading title="New label" />)}
+      {dialog === 'plugins' && (dialogs ? <dialogs.PluginsDialog /> : <DialogLoading title="Plugins" />)}
       {dialog === 'help' && <HelpDialog />}
     </div>
   );
@@ -303,8 +315,9 @@ function TopBar() {
   const theme = useStore((s) => s.theme);
   const dirty = useStore((s) => s.dirty);
   const lang = useStore((s) => s.lang);
+  const languages = useLanguages();
   // A browser language or old stored code we do not translate must not leave the select blank.
-  const uiLang = LANGUAGES.some(([code]) => code === lang) ? lang : 'en';
+  const uiLang = languages.some(([code]) => code === lang) ? lang : 'en';
   const t = useT();
   const s = useStore.getState;
   const fileRef = useRef<HTMLInputElement>(null);
@@ -346,6 +359,7 @@ function TopBar() {
             <button role="menuitem" onClick={() => { setMenu(null); fileRef.current?.click(); }}><Icon name="upload" size={15} /> {t('Open / import…')} <kbd>.json .btw .xml</kbd></button>
             <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'library' }); }}><Icon name="save" size={15} /> {t('Library…')} <kbd>Ctrl S</kbd></button>
             <button role="menuitem" onClick={() => { setMenu(null); saveJson(s().doc); s().markSaved(); }}><Icon name="download" size={15} /> {t('Download .label.json')}</button>
+            <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'plugins' }); }}><Icon name="layers" size={15} /> {t('Plugins…')}</button>
             <hr />
             <span class="menu-label">{t('Templates')}</span>
             {TEMPLATE_LIBRARY.map((tp) => (
@@ -379,9 +393,9 @@ function TopBar() {
       <div class="spacer" />
       <IconButton icon="help" label="Keyboard shortcuts (?)" onClick={() => s().set({ dialog: 'help' })} />
       <select class="mini lang" value={uiLang} aria-label={t('Language')} title={t('Language')} onChange={(e) => s().set({ lang: (e.target as HTMLSelectElement).value })}>
-        {LANGUAGES.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+        {languages.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
       </select>
-      <IconButton icon={theme === 'dark' ? 'sun' : 'moon'} label="Toggle dark mode" onClick={() => s().set({ theme: theme === 'dark' ? 'light' : 'dark' })} />
+      <IconButton icon={theme === 'dark' ? 'sun' : 'moon'} label="Toggle dark mode" onClick={() => s().set({ theme: theme === 'dark' ? 'light' : 'dark', pluginTheme: null })} />
       <div class="menu-wrap">
         <button class="btn" onClick={() => setMenu(menu === 'export' ? null : 'export')} aria-expanded={menu === 'export'} aria-haspopup="menu"><Icon name="download" size={15} /> {t('Export')}</button>
         {menu === 'export' && (

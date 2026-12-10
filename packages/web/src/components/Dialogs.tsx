@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, sheetGrid, type LabelDocument, type StockPreset } from '@openlabel/core';
-import { ApiError, api, readLocal, removeLocal, useStore, writeLocal } from '../store';
+import { ApiError, api, readLocal, reloadApp, removeLocal, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
 import { disconnectQz, getQzPrinterStatus, launchQzTray, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
@@ -34,12 +34,15 @@ export function WizardDialog() {
   const customPreset = (): StockPreset => ({ id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h, margin: { ...customMargin } });
   const close = () => s().set({ dialog: null });
   const q = query.trim().toLowerCase();
-  const stock = useMemo(() => STOCK_PRESETS.filter((p) => !q || p.label.toLowerCase().includes(q)), [q]);
+  // Built-in presets plus those contributed by plugins (ids qualified as <plugin>:<id>).
+  const pluginStock = useStore((st) => st.plugins.stockPresets);
+  const allStock = useMemo<StockPreset[]>(() => [...STOCK_PRESETS, ...pluginStock], [pluginStock]);
+  const stock = useMemo(() => allStock.filter((p) => !q || p.label.toLowerCase().includes(q)), [q, allStock]);
   const groups = ['Thermal roll', 'Sheet', 'Tag'] as const;
   const [userTemplates, setUserTemplates] = useState<{ id: string; name: string; description: string }[]>([]);
   useEffect(() => {
     let live = true;
-    api<{ id: string; name: string; description: string }[]>('/api/templates').then((l) => { if (live) setUserTemplates(l.filter((x) => x.id.startsWith('user:'))); }).catch(() => undefined);
+    api<{ id: string; name: string; description: string }[]>('/api/templates').then((l) => { if (live) setUserTemplates(l.filter((x) => x.id.startsWith('user:') || x.id.startsWith('plugin:'))); }).catch(() => undefined);
     return () => { live = false; };
   }, []);
 
@@ -49,23 +52,23 @@ export function WizardDialog() {
     const entry = TEMPLATE_LIBRARY.find((x) => x.id === templateId);
     let preset: StockPreset | undefined;
     if (stockId === 'custom') preset = customPreset();
-    else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
+    else if (stockId !== 'keep') preset = allStock.find((p) => p.id === stockId);
     const basePage = entry ? entry.build().page : emptyDocument('preview').page;
     if (!entry && !preset) return null;
     const page = preset ? applyStock(basePage, preset) : basePage;
     return { g: sheetGrid(page), preset };
-  }, [stockId, templateId, custom.w, custom.h, customMargin]);
+  }, [stockId, templateId, custom.w, custom.h, customMargin, allStock]);
   const fmtMm = (n: number) => `${+n.toFixed(1)} mm`;
 
   const create = async () => {
     try {
       let doc: LabelDocument;
       const entry = TEMPLATE_LIBRARY.find((x) => x.id === templateId);
-      if (templateId.startsWith('user:')) doc = await api<LabelDocument>(`/api/templates/${encodeURIComponent(templateId)}`);
+      if (templateId.startsWith('user:') || templateId.startsWith('plugin:')) doc = await api<LabelDocument>(`/api/templates/${encodeURIComponent(templateId)}`);
       else doc = entry ? entry.build() : emptyDocument('Untitled label');
       let preset: StockPreset | undefined;
       if (stockId === 'custom') preset = customPreset();
-      else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
+      else if (stockId !== 'keep') preset = allStock.find((p) => p.id === stockId);
       if (preset) doc = { ...doc, page: applyStock(doc.page, preset) };
       // newId() has a fallback outside secure contexts (crypto.randomUUID is missing on plain LAN HTTP).
       s().openDocument({ ...doc, id: newId(), name: templateId === 'blank' && preset ? preset.label.split(' — ')[0]! : doc.name }, 'New label created');
@@ -599,4 +602,189 @@ function TokenField() {
     setToken(v);
     if (v) writeLocal('openlabel:token', v); else removeLocal('openlabel:token');
   }} />;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugins: install (.zip/.olplugin/plugin.json), enable/disable, uninstall, restart the server
+// ---------------------------------------------------------------------------------------------
+interface PluginRow {
+  id: string; version: string; displayName: string; description?: string; publisher?: string;
+  status: 'active' | 'disabled' | 'error'; errors: string[]; warnings: string[]; contributes: string[]; permissions: string[];
+  pending?: 'install' | 'update' | 'enable' | 'disable' | 'remove'; loadedVersion?: string;
+}
+interface PluginsState { safeMode: boolean; restartRequired: boolean; canRestart: boolean; plugins: PluginRow[] }
+
+const PENDING_TEXT: Record<NonNullable<PluginRow['pending']>, string> = {
+  install: 'Installed — restart to load', update: 'Updated — restart to load', enable: 'Enabled — restart to load',
+  disable: 'Disabled — restart to unload', remove: 'Removed — restart to unload',
+};
+
+const readAsBase64 = (file: File) => new Promise<string>((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
+  r.onerror = () => reject(r.error ?? new Error('Could not read the file'));
+  r.readAsDataURL(file);
+});
+
+/** Wait until /health answers with a different boot id (the restarted instance), then reload. */
+async function waitForRestart(previousBoot: string | undefined, timeoutMs = 60_000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      const h = await fetch('/health', { cache: 'no-store' }).then((r) => (r.ok ? r.json() as Promise<{ boot?: string }> : null));
+      if (h && (previousBoot === undefined || h.boot !== previousBoot)) return;
+    } catch { /* down while restarting */ }
+  }
+  throw new Error('The server did not come back within a minute — check that it is running');
+}
+
+export function PluginsDialog() {
+  const s = useStore.getState;
+  const t = useT();
+  const themes = useStore((st) => st.plugins.themes);
+  const pluginTheme = useStore((st) => st.pluginTheme);
+  const [state, setState] = useState<PluginsState | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [replace, setReplace] = useState<{ name: string; content: string; label: string } | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const close = () => { if (!restarting) s().set({ dialog: null }); };
+  const load = () => api<PluginsState>('/api/plugins').then((r) => { setState(r); setError(''); }).catch((e) => setError((e as Error).message));
+  useEffect(() => { void load(); }, []);
+
+  const install = async (name: string, content: string, replaceExisting = false) => {
+    setBusy('install');
+    try {
+      const info = await api<PluginRow>('/api/plugins/install', { name, content, replace: replaceExisting });
+      s().toast(`${info.displayName} ${info.version} ${replaceExisting ? 'updated' : 'installed'} — restart the server to load it`, 'success');
+      setReplace(null);
+      await load();
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'PLUGIN_EXISTS') {
+        setReplace({ name, content, label: `${e.message}. Replace it with version ${String(e.data?.incoming ?? '?')}?` });
+      } else s().toast(`Install failed: ${(e as Error).message}`, 'error');
+    } finally { setBusy(null); }
+  };
+  const onFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) { s().toast('Plugin file is larger than 20 MB', 'error'); return; }
+    try { await install(file.name, await readAsBase64(file)); } catch (e) { s().toast((e as Error).message, 'error'); }
+  };
+  const act = async (id: string, path: string, body: unknown, done: string) => {
+    setBusy(id);
+    try { await api(path, body); s().toast(done, 'success'); setConfirmRemove(null); await load(); }
+    catch (e) { s().toast((e as Error).message, 'error'); }
+    finally { setBusy(null); }
+  };
+  const restart = async () => {
+    setRestarting(true);
+    try {
+      const before = await fetch('/health', { cache: 'no-store' }).then((r) => r.json() as Promise<{ boot?: string }>).catch(() => ({ boot: undefined }));
+      await api('/api/server/restart', {});
+      await waitForRestart(before.boot);
+      reloadApp();
+    } catch (e) {
+      setRestarting(false);
+      s().toast(`Restart failed: ${(e as Error).message}`, 'error');
+    }
+  };
+
+  const plugins = state?.plugins ?? [];
+  return (
+    <Modal title={t('Plugins')} onClose={close} wide footer={<>
+      <button class="btn" onClick={close} disabled={restarting}>{t('Close')}</button>
+      {state?.canRestart && (
+        <button class={`btn${state.restartRequired ? ' primary' : ''}`} disabled={restarting} onClick={() => void restart()}>
+          <Icon name="undo" size={15} /> {restarting ? 'Restarting…' : 'Restart server'}
+        </button>
+      )}
+      <button class="btn primary" disabled={!!busy || restarting} onClick={() => fileRef.current?.click()}>
+        <Icon name="upload" size={15} /> {busy === 'install' ? 'Installing…' : 'Install plugin…'}
+      </button>
+    </>}>
+      <input ref={fileRef} type="file" accept=".zip,.olplugin,.json,application/zip,application/json" hidden onChange={(e) => {
+        const input = e.target as HTMLInputElement;
+        const f = input.files?.[0];
+        input.value = '';
+        void onFile(f);
+      }} />
+      {restarting && (
+        <div class="callout info-box" role="status"><b>Restarting the server…</b> The designer reloads when it is back. Your label is autosaved.</div>
+      )}
+      {state?.safeMode && <div class="callout warn-box" role="status"><b>Safe mode:</b> the server was started without loading plugins (<code>--safe-mode</code> or <code>OPENLABEL_PLUGINS=off</code>). You can still manage them here.</div>}
+      {state?.restartRequired && !restarting && (
+        <div class="callout warn-box" role="status">
+          <b>Restart required.</b> Plugin changes take effect when the server restarts.
+          {state.canRestart
+            ? <div class="btn-row"><button class="btn small primary" onClick={() => void restart()}>Restart now</button></div>
+            : <> This server was not started by <code>openlabel serve</code>, so restart its process manually.</>}
+        </div>
+      )}
+      {replace && (
+        <div class="callout warn-box" role="alert">
+          {replace.label}
+          <div class="btn-row">
+            <button class="btn small primary" disabled={!!busy} onClick={() => void install(replace.name, replace.content, true)}>Replace</button>
+            <button class="btn small" onClick={() => setReplace(null)}>{t('Cancel')}</button>
+          </div>
+        </div>
+      )}
+      {error && <p class="warn">Plugins unavailable: {error}</p>}
+      {state && !plugins.length && (
+        <div class="plugin-empty">
+          <p><b>No plugins installed.</b></p>
+          <p class="hint">Plugins add label stock presets, templates, translations and themes. Install a <code>.zip</code>/<code>.olplugin</code> archive or a <code>plugin.json</code>; see <code>docs/PLUGINS.md</code> for the format.</p>
+        </div>
+      )}
+      {plugins.length > 0 && (
+        <ul class="plugin-list">
+          {plugins.map((p) => (
+            <li key={p.id} class={`plugin-card ${p.status}`}>
+              <div class="plugin-head">
+                <span class="plugin-title"><b>{p.displayName}</b> <span class="muted">{p.version}{p.loadedVersion ? ` (running ${p.loadedVersion})` : ''}</span></span>
+                <span class={`badge plugin-${p.status}`}>{p.status === 'active' ? 'Active' : p.status === 'disabled' ? 'Disabled' : 'Error'}</span>
+                {p.pending && <span class="badge pending">{PENDING_TEXT[p.pending]}</span>}
+              </div>
+              <div class="plugin-meta"><code>{p.id}</code>{p.publisher ? ` · by ${p.publisher}` : ''}{p.contributes.length ? ` · adds ${p.contributes.join(', ')}` : ''}</div>
+              {p.description && <p class="plugin-desc">{p.description}</p>}
+              {p.permissions.length > 0 && <div class="plugin-meta">Permissions: {p.permissions.map((x) => <code key={x}>{x}</code>)}</div>}
+              {p.errors.length > 0 && <ul class="plugin-errors">{p.errors.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+              {p.warnings.length > 0 && <ul class="plugin-warnings">{p.warnings.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+              {p.pending !== 'remove' && (
+                <div class="btn-row">
+                  {p.status !== 'error' && (
+                    <button class="btn small" disabled={busy === p.id || restarting} onClick={() => void act(p.id, '/api/plugins/enable', { id: p.id, enabled: p.status === 'disabled' }, `${p.displayName} ${p.status === 'disabled' ? 'enabled' : 'disabled'} — restart to apply`)}>
+                      {p.status === 'disabled' ? 'Enable' : 'Disable'}
+                    </button>
+                  )}
+                  {confirmRemove === p.id ? (
+                    <>
+                      <button class="btn small danger" disabled={busy === p.id || restarting} onClick={() => void act(p.id, '/api/plugins/uninstall', { id: p.id }, `${p.displayName} removed — restart to unload`)}>Confirm uninstall</button>
+                      <button class="btn small" onClick={() => setConfirmRemove(null)}>{t('Cancel')}</button>
+                    </>
+                  ) : <button class="btn small" disabled={restarting} onClick={() => setConfirmRemove(p.id)}><Icon name="trash" size={14} /> Uninstall</button>}
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {themes.length > 0 && (
+        <div class="plugin-themes">
+          <div class="menu-label">Themes</div>
+          <div class="btn-row">
+            <button class={`chip${pluginTheme ? '' : ' active'}`} onClick={() => s().set({ pluginTheme: null })}>Built-in</button>
+            {themes.map((th) => (
+              <button key={th.id} class={`chip${pluginTheme === th.id ? ' active' : ''}`} title={`${th.base} theme from ${th.pluginId}`} onClick={() => s().set({ pluginTheme: th.id })}>
+                <span class="theme-swatch" style={{ background: th.colors['--accent'] ?? 'var(--accent)' }} /> {th.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
 }

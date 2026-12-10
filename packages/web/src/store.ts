@@ -3,6 +3,7 @@ import {
   assertDocument, newId, sampleLabel, TEMPLATE_LIBRARY,
   toMm, type LabelDocument, type LabelObject, type Side,
 } from '@openlabel/core';
+import type { DeclarativeContributions } from '@openlabel/plugin-api';
 
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
 export type Tab = 'design' | 'data' | 'layers';
@@ -25,7 +26,11 @@ interface State {
   future: HistoryEntry[];
   dirty: boolean;
   toasts: Toast[];
-  dialog: null | 'print' | 'library' | 'export' | 'wizard' | 'help';
+  dialog: null | 'print' | 'library' | 'export' | 'wizard' | 'help' | 'plugins';
+  /** Declarative plugin content loaded by the server at its last start (stock, templates, phrases, themes). */
+  plugins: DeclarativeContributions;
+  /** Qualified id of the plugin theme in use, or null for the built-in light/dark theme. */
+  pluginTheme: string | null;
   lang: string;
   /** Server revision the open document was loaded from / last saved as (for conflict detection). */
   remote: { id: string; rev: number } | null;
@@ -54,7 +59,7 @@ interface State {
   select: (ids: string[] | string | null, additive?: boolean) => void;
   undo: () => void;
   redo: () => void;
-  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor'>>) => void;
+  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'pluginTheme' | 'plugins'>>) => void;
   setRecords: (records: Record<string, unknown>[]) => void;
   setActiveRecord: (i: number) => void;
   patchRecord: (values: Record<string, unknown>) => void;
@@ -139,6 +144,8 @@ export const useStore = create<State>((set, get) => {
     dirty: false,
     toasts: restored.warning ? [{ id: ++toastSeq, kind: 'error', text: restored.warning }] : [],
     dialog: null,
+    plugins: { stockPresets: [], templates: [], phrases: [], themes: [] },
+    pluginTheme: readLocal('openlabel:plugin-theme'),
     lang: readLocal('openlabel:lang') ?? (navigator.language || 'en').slice(0, 2),
     remote: null,
     staleRev: null,
@@ -260,6 +267,7 @@ export const useStore = create<State>((set, get) => {
     set: (patch) => {
       if (patch.theme) writeLocal('openlabel:theme', patch.theme);
       if (patch.lang) writeLocal('openlabel:lang', patch.lang);
+      if (patch.pluginTheme !== undefined) (patch.pluginTheme ? writeLocal('openlabel:plugin-theme', patch.pluginTheme) : removeLocal('openlabel:plugin-theme'));
       set(patch);
     },
     setRecords: (records) => {
@@ -317,6 +325,25 @@ useStore.subscribe((s, prev) => {
     }
   }, 600);
 });
+
+/** Load the server's plugin contributions; a server without plugins (or older) leaves them empty. */
+export async function loadPluginContributions(): Promise<void> {
+  try {
+    const c = await api<DeclarativeContributions>('/api/plugins/contributions');
+    if (c && Array.isArray(c.stockPresets)) useStore.getState().set({ plugins: c });
+  } catch { /* offline, older server or no access: built-ins only */ }
+}
+
+let reloading = false;
+/** True while the app reloads itself on purpose (no "unsaved changes" prompt: the label is autosaved). */
+export const isReloading = () => reloading;
+/** Reload the page after flushing the autosave, e.g. once the server restarted with new plugins. */
+export function reloadApp(): void {
+  clearTimeout(autosaveTimer);
+  writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc));
+  reloading = true;
+  location.reload();
+}
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly data?: Record<string, unknown>) { super(message); }
