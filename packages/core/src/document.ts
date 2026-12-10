@@ -1,4 +1,6 @@
 import type { LabelDocument, LabelObject, RenderOptions, Side, Unit } from './types.js';
+import { isValidRange } from '@openlabel/plugin-api';
+import { isBuiltinObjectType, pluginIdOf, pluginObjectErrors } from './registry.js';
 import { emptyDocument } from './types.js';
 import { interpolateDeep } from './interpolate.js';
 import { sheetGrid, toMm } from './units.js';
@@ -74,6 +76,9 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
         push(`Object ${id}: cells must be an array of rows of strings`);
       }
     }
+    // A plugin object is checked against its plugin's property schema (when the plugin is loaded;
+    // otherwise it is kept as-is and refused at print).
+    if (typeof o.type === 'string' && !isBuiltinObjectType(o.type)) for (const m of pluginObjectErrors(o)) push(`Object ${id}: ${m}`);
     if (o.rules !== undefined) {
       if (!Array.isArray(o.rules) || !o.rules.every(isObj)) push(`Object ${id}: rules must be an array of objects`);
       else if (depth < 2) {
@@ -144,6 +149,16 @@ export function validateDocument(doc: LabelDocument): string[] {
       const sheet = sheetGrid(doc.page);
       if (Math.max(sheet.cellW, sheet.cellH) > MAX_DIMENSION_MM) errors.push(`Page is larger than the ${MAX_DIMENSION_MM} mm limit`);
       else if (Math.max(sheet.width, sheet.height) > MAX_DIMENSION_MM) errors.push(`Sheet (all columns, rows, gaps and margins) is larger than the ${MAX_DIMENSION_MM} mm limit`);
+    }
+  }
+  if (doc.requires !== undefined) {
+    if (!isObj(doc.requires) || !Object.entries(doc.requires).every(([k, v]) => !!pluginIdOf(`${k}:x`) && typeof v === 'string' && (v === '*' || isValidRange(v)))) {
+      errors.push('requires must map plugin ids (publisher.name) to version ranges');
+    }
+  }
+  if (doc.extensions !== undefined) {
+    if (!isObj(doc.extensions) || !Object.entries(doc.extensions).every(([k, v]) => !!pluginIdOf(`${k}:x`) && isObj(v) && Number.isInteger(v.schemaVersion) && (v.schemaVersion as number) >= 1)) {
+      errors.push('extensions must map plugin ids to objects with a whole-number schemaVersion');
     }
   }
   if (!Array.isArray(doc.objects)) return [...errors, 'objects must be an array'];

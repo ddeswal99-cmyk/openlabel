@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import {
-  MAX_DIMENSION_MM, MAX_GRID, SHAPE_KINDS, SYMBOLOGIES, SYMBOL_LIBRARY, mediaSensing, toMm, validateBarcodeData, type BarcodeObject, type ImageObject, type LabelObject,
+  MAX_DIMENSION_MM, MAX_GRID, SHAPE_KINDS, SYMBOLOGIES, getObjectType, getSymbol, isBuiltinObjectType, listSymbols, mediaSensing, pluginIdOf, toMm, validateBarcodeData, validateDocument,
+  type BarcodeObject, type ImageObject, type LabelDocument, type LabelObject, type PropertySchema,
   type MediaType, type ObjectRule, type ShapeKind, type ShapeObject, type SymbolObject, type TableObject, type TextObject, type Unit,
 } from '@openlabel/core';
 import { api, useStore, type Tab } from '../store';
 import { COMMON_FONTS, fetchServerFonts, uploadFont, type ServerFont } from '../fonts';
 import { useT } from '../i18n';
+import { useRegistryVersion } from '../pluginHooks';
 import { ColorField, CommitTextField, ContextMenu, Field, Icon, IconButton, NumberField, Select, TextField, Toggle, type CtxMenuItem } from '../ui';
 
 const FAMILIES: Record<string, string> = { linear: 'Linear', stacked: 'Stacked', '2d': '2D', postal: 'Postal' };
@@ -229,11 +231,13 @@ export function ObjectPanel({ o }: { o: LabelObject }) {
   const doc = useStore((s) => s.doc);
   const s = useStore.getState;
   const up = (patch: Partial<LabelObject>) => s().updateObject(o.id, patch);
+  // Plugin types show their declared label, not the qualified id.
+  const typeLabel = useStore((st) => (isBuiltinObjectType(o.type) ? o.type : st.plugins.objectTypes.find((x) => x.type === o.type)?.label ?? 'Plugin object'));
   return (
     <>
       <section>
         <div class="section-head">
-          <h3>{o.type}</h3>
+          <h3 title={o.type}>{typeLabel}</h3>
           <div class="btn-row tight">
             <IconButton icon={o.locked ? 'lock' : 'unlock'} label={o.locked ? 'Unlock' : 'Lock'} active={o.locked} onClick={() => up({ locked: !o.locked })} />
             <IconButton icon="copy" label="Duplicate (Ctrl+D)" onClick={() => s().duplicateSelected()} />
@@ -266,6 +270,7 @@ export function ObjectPanel({ o }: { o: LabelObject }) {
         {o.type === 'image' && <ImageProps o={o} />}
         {o.type === 'table' && <TableProps o={o} />}
         {o.type === 'symbol' && <SymbolProps o={o} />}
+        {!isBuiltinObjectType(o.type) && <PluginProps o={o} />}
       </section>
       <section>
         <h3>Behaviour</h3>
@@ -506,12 +511,17 @@ function LayersTab() {
 
 function SymbolProps({ o }: { o: SymbolObject }) {
   const up = (p: Partial<SymbolObject>) => useStore.getState().updateObject(o.id, p);
+  // Built-in symbols plus those from loaded plugins (qualified ids, title says which plugin).
+  const reg = useRegistryVersion();
+  const symbols = useMemo(() => listSymbols(), [reg]);
+  const missing = !getSymbol(o.symbol) ? pluginIdOf(o.symbol) : undefined;
   return (
     <>
       <h3>Symbol</h3>
+      {missing && <p class="warn">Symbol {o.symbol} needs plugin {missing}, which is not installed or enabled. It is not printed without it.</p>}
       <div class="symbols" role="listbox" aria-label="Symbols">
-        {SYMBOL_LIBRARY.map((sym) => (
-          <button key={sym.id} type="button" role="option" aria-selected={o.symbol === sym.id} class={o.symbol === sym.id ? 'active' : ''} title={sym.label} onClick={() => up({ symbol: sym.id })}>
+        {symbols.map((sym) => (
+          <button key={sym.id} type="button" role="option" aria-selected={o.symbol === sym.id} class={o.symbol === sym.id ? 'active' : ''} title={sym.pluginId ? `${sym.label} (${sym.pluginId})` : sym.label} onClick={() => up({ symbol: sym.id })}>
             <svg viewBox="0 0 24 24" width="22" height="22" fill={sym.solid ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d={sym.d} /></svg>
           </button>
         ))}
@@ -603,3 +613,51 @@ function RulesEditor({ o }: { o: LabelObject }) {
     </>
   );
 }
+
+/**
+ * Inspector fields for a plugin object, generated from the property schema its plugin declares
+ * in plugin.json (so they work before the plugin's code loads). No plugin code runs here.
+ */
+function PluginProps({ o }: { o: LabelObject }) {
+  const desc = useStore((s) => s.plugins.objectTypes.find((x) => x.type === o.type));
+  const reg = useRegistryVersion();
+  const values = o as unknown as Record<string, unknown>;
+  const up = (patch: Record<string, unknown>) => useStore.getState().updateObject(o.id, patch as Partial<LabelObject>);
+  const problems = useMemo(() => (getObjectType(o.type) ? validateDocument({ ...EMPTY_DOC, objects: [o] }).map((m) => m.replace(/^Object [^:]+: /, '')) : []), [o, reg]);
+  const plugin = pluginIdOf(o.type);
+  if (!desc) {
+    return (
+      <>
+        <h3>{o.type}</h3>
+        <p class="warn">This object needs plugin {plugin ?? '(unknown)'}, which is not installed or enabled on this server. It is kept in the label but is not drawn or printed.</p>
+      </>
+    );
+  }
+  const loaded = !!getObjectType(o.type)?.renderer;
+  return (
+    <>
+      <h3>{desc.label} <span class="muted plugin-from">· {desc.pluginName}</span></h3>
+      {!loaded && <p class="hint">Loading the plugin's renderer…</p>}
+      <div class="grid2">
+        {Object.entries(desc.properties as Record<string, PropertySchema>).map(([key, p]) => {
+          const label = p.label ?? key;
+          const v = values[key] ?? p.default;
+          if (p.type === 'boolean') return <Toggle key={key} label={label} checked={!!v} onChange={(x) => up({ [key]: x })} />;
+          if (p.enum) {
+            return <Select key={key} label={label} value={String(v ?? '')} options={p.enum.map((e) => [String(e), String(e)] as [string, string])}
+              onChange={(x) => up({ [key]: p.type === 'string' ? x : Number(x) })} />;
+          }
+          if (p.type === 'number' || p.type === 'integer') {
+            return <NumberField key={key} label={label} value={typeof v === 'number' ? v : 0} step={p.type === 'integer' ? 1 : 0.5} min={p.minimum} max={p.maximum}
+              onChange={(x) => up({ [key]: p.type === 'integer' ? Math.round(x) : x })} />;
+          }
+          if (p.format === 'color') return <ColorField key={key} label={label} value={String(v ?? '#000000')} onChange={(x) => up({ [key]: x })} />;
+          return <TextField key={key} label={label} value={String(v ?? '')} multiline={p.format === 'multiline'} wide onChange={(x) => up({ [key]: x })} />;
+        })}
+      </div>
+      {problems.map((m) => <p key={m} class="warn">{m}</p>)}
+    </>
+  );
+}
+
+const EMPTY_DOC = { schema: 'openlabel/1', id: 'x', name: 'x', page: { width: 2000, height: 2000, unit: 'mm' }, objects: [] } as unknown as LabelDocument;

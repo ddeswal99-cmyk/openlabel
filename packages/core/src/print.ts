@@ -9,6 +9,7 @@ import { barcodeErrors } from './render.js';
 import { printWindows } from './windows.js';
 import { normalizeCopies } from './units.js';
 import { printerLanguageGaps, unknownObjectTypes } from './printer-languages.js';
+import { ensurePluginsFor } from './registry.js';
 import { printerBytes } from './encoders.js';
 
 export type PrintFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
@@ -142,6 +143,8 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   const copies = normalizeCopies(options.copies);
   const now = options.now ?? new Date();
   const renderOpts = { ...options, copies, now };
+  // Load the plugins the label needs (where the runtime loads them on demand) before checking it.
+  await ensurePluginsFor(doc);
   // Unknown object types draw nothing in every format: refuse rather than print an incomplete label.
   for (const [i, record] of records.entries()) {
     const unknown = unknownObjectTypes(doc, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });

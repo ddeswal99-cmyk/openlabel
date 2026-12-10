@@ -1,9 +1,10 @@
 # Plugins
 
-Status: **Phase 1 — declarative plugins.** A plugin can add label stock presets, label
-templates, UI translations and themes. Plugins with code (custom objects, data sources,
-printer languages, UI panels) are designed (ADR-010/011) and arrive in later phases; a plugin
-that ships code today installs, but only its data contributions are used.
+Status: **Phase 2 — core plugins.** A plugin can add label stock presets, templates, UI
+translations and themes (data only), plus **symbols**, **GS1 application identifiers** and
+**custom object types** drawn by its own code (`main.core`). Server plugins, UI panels, data
+sources and printer languages are designed (ADR-010/011) and arrive in later phases; `main.web`
+and `main.server` entries are not run yet.
 
 ## Installing, removing, restarting
 
@@ -22,7 +23,13 @@ change is written to the audit log. Plugins live in `<data-dir>/plugins/<plugin 
 (default `~/.openlabel/plugins`), with enabled/disabled state in `plugins/state.json`.
 
 **Safe mode:** `openlabel serve --safe-mode` (or `OPENLABEL_PLUGINS=off`) starts without
-loading any plugin; the Plugins dialog still lists and manages them.
+loading any plugin; the Plugins dialog still lists and manages them. In the designer, `?safe=1`
+in the address skips all plugin code in that browser.
+
+**Plugin code has full access.** A `main.core` entry runs inside the server process and in
+every designer page that needs it, with the same rights as OpenLabel itself; the Plugins dialog
+marks such plugins **Full access**. Install only plugins you trust. (Isolation arrives in a
+later phase; until then declared `permissions` are informational.)
 
 Errors never stop the server: an invalid, incompatible or broken plugin, or one whose
 dependency is missing, is listed with the reason and skipped while the others load.
@@ -73,16 +80,70 @@ Rules enforced at install (by `@openlabel/plugin-api`'s `validateManifest` and
 includes this OpenLabel; archives are limited to 20 MB upload, 50 MB unpacked and 1000 files.
 Contribution ids are local — OpenLabel qualifies them as `<plugin id>:<id>`.
 
-Symbols and GS1 application identifiers will be added together with the Phase 2 registries:
-unlike the contributions above they change how saved labels render and print, so documents
-must record the plugins they need.
+### Symbols, GS1 AIs and custom objects
+
+These change how saved labels render and print, so a label that uses them records the plugin
+in `requires` (e.g. `"requires": { "acme.seal": "^1.2.0" }`), kept up to date automatically.
+On an install without the plugin the label still opens: plugin objects show as a dashed
+placeholder (*Needs plugin acme.seal*), and printing or exporting is **refused** with the plugin
+and version named — nothing is silently left off a label.
+
+| Contribution | Fields | Notes |
+|---|---|---|
+| `symbols` | `label`, `d` (SVG path data on a 24×24 grid), optional `solid` | Added to the Symbol picker as `<plugin id>:<id>`. Path data only (no markup). |
+| `gs1Ais` | `ai` (2–4 digits), `name`, `length` (fixed) or `max` (variable), optional `numeric` | For AIs the built-in table lacks; used when encoding/parsing GS1 data (FNC1 placement). A built-in AI or one another plugin defines is refused. |
+| `objectTypes` | `label`, `width`/`height` (default size, mm), optional `icon` (24×24 path), `properties`, `print` | Needs `main.core`. Appears in the tool rail; the inspector is generated from `properties`. |
+
+`properties` maps a name to `{ type: "string" | "number" | "integer" | "boolean", label?,
+default?, enum?, minimum?, maximum?, maxLength?, format?: "color" | "multiline" }` — used for the
+inspector and to validate saved labels. Built-in names (`x`, `width`, `rotation`, …) are reserved.
+
+`print` says how the object prints per printer language: `bitmap` (rasterised from your
+drawing) or `refuse` — the default for any language not listed. PDF, PNG and the other image
+formats always work. (`native` printer commands for plugin objects are not supported yet.)
+
+### The core entry
+
+`main.core` is one plain ES module (`.mjs` recommended) with no imports — it reaches OpenLabel
+only through `ctx`, and must be synchronous, deterministic and browser-safe: the same file
+renders in the server, the CLI path and the designer.
+
+```js
+export function activate(ctx) {
+  ctx.objectTypes.register('seal', {
+    // SVG markup for the object, drawn in env.box (output pixels); the host applies rotation.
+    render(o, env) {
+      const { x, y, w, h } = env.box;
+      return `<circle cx="${env.num(x + w / 2)}" cy="${env.num(y + h / 2)}" r="${env.num(Math.min(w, h) / 2)}" fill="${env.ink(o.color)}"/>`
+        + `<text x="${env.num(x + w / 2)}" y="${env.num(y + h / 2)}" text-anchor="middle">${env.esc(env.text(o.caption))}</text>`;
+    },
+    validate: (o) => (o.caption ? [] : ['Caption is required']),
+  });
+}
+export function deactivate() {}
+```
+
+`env`: `box {x, y, w, h}`, `dpi`, `mm(v)`/`pt(v)` (→ pixels), `text(v)` (resolves `{field}`
+placeholders for the current record), `ink(color)` (applies white-on-black invert), `esc(v)`,
+`num(n)`. `ctx` also has `pluginId`, `version`, `host`, `logger` and `subscriptions`; everything
+registered through `ctx` is removed when the plugin is disabled or the server restarts.
+
+The server runs `activate` when it starts (5 s limit); a plugin that throws is shown as an error
+and rolled back while the rest keep working. The designer downloads the entry from
+`/plugin-assets/<id>/<file>` only when it is needed — a label that uses the plugin, or its tool.
+Only `.js`, `.mjs`, `.css`, `.svg`, `.png` and `.woff2` files are served from a plugin folder
+(templates and other data are not).
+
+See `fixtures/plugins/openlabel.inspection-seal/` for a complete example (a seal object, two
+symbols and AI 7003).
 
 ## HTTP API
 
 | Method | Path | Role | |
 |---|---|---|---|
 | GET | `/api/plugins` | any | Installed plugins, pending changes, `restartRequired`, `safeMode`, `canRestart` |
-| GET | `/api/plugins/contributions` | any | Stock presets, templates, phrases and themes loaded at the last start |
+| GET | `/api/plugins/contributions` | any | Everything loaded at the last start: stock, templates, phrases, themes, symbols, GS1 AIs, object types, `coreModules` (code URLs) |
+| GET | `/plugin-assets/<id>/<file>` | public | A loaded plugin's code/assets for the designer |
 | POST | `/api/plugins/install` | admin | `{ name, content: base64, replace? }` — 409 `PLUGIN_EXISTS` unless `replace` |
 | POST | `/api/plugins/enable` | admin | `{ id, enabled }` |
 | POST | `/api/plugins/uninstall` | admin | `{ id }` |

@@ -1,9 +1,9 @@
 import { create } from 'zustand';
 import {
-  assertDocument, newId, sampleLabel, TEMPLATE_LIBRARY,
+  assertDocument, newId, sampleLabel, syncRequires, TEMPLATE_LIBRARY,
   toMm, type LabelDocument, type LabelObject, type Side,
 } from '@openlabel/core';
-import type { DeclarativeContributions } from '@openlabel/plugin-api';
+import { emptyContributions, type DeclarativeContributions } from '@openlabel/plugin-api';
 
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
 export type Tab = 'design' | 'data' | 'layers';
@@ -105,7 +105,9 @@ let toastSeq = 0;
 
 export const useStore = create<State>((set, get) => {
   /** Apply a new document; consecutive edits with the same key inside MERGE_MS form one undo step. */
-  const apply = (doc: LabelDocument, key?: string) => set((s) => {
+  // Every edit keeps doc.requires in step with the plugins the label uses (same object when unchanged).
+  const apply = (next: LabelDocument, key?: string) => set((s) => {
+    const doc = syncRequires(next);
     if (s.txn) return { doc, dirty: true };
     const last = s.history[s.history.length - 1];
     const now = Date.now();
@@ -144,7 +146,7 @@ export const useStore = create<State>((set, get) => {
     dirty: false,
     toasts: restored.warning ? [{ id: ++toastSeq, kind: 'error', text: restored.warning }] : [],
     dialog: null,
-    plugins: { stockPresets: [], templates: [], phrases: [], themes: [] },
+    plugins: emptyContributions(),
     pluginTheme: readLocal('openlabel:plugin-theme'),
     lang: readLocal('openlabel:lang') ?? (navigator.language || 'en').slice(0, 2),
     remote: null,
@@ -330,7 +332,8 @@ useStore.subscribe((s, prev) => {
 export async function loadPluginContributions(): Promise<void> {
   try {
     const c = await api<DeclarativeContributions>('/api/plugins/contributions');
-    if (c && Array.isArray(c.stockPresets)) useStore.getState().set({ plugins: c });
+    // An older server sends fewer kinds: fill in the rest.
+    if (c && Array.isArray(c.stockPresets)) useStore.getState().set({ plugins: { ...emptyContributions(), ...c } });
   } catch { /* offline, older server or no access: built-ins only */ }
 }
 

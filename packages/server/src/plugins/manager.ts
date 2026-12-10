@@ -1,5 +1,5 @@
 /**
- * Plugin manager (Phase 1: declarative plugins).
+ * Plugin manager.
  *
  * Plugins live in `<dataDir>/plugins/<id>/` with a `plugin.json`. The set that is *loaded* is
  * fixed when the server starts (a snapshot): installing, updating, enabling, disabling or
@@ -7,18 +7,20 @@
  * (in-process) restart, which the UI offers. This keeps a running server's catalog consistent
  * — no half-applied plugin set — and is the same model the later code runtimes need.
  *
- * Plugin *code* entries (`main`) are not executed in this phase: such plugins still load their
- * declarative content and report that their code needs a newer OpenLabel.
+ * Phase 2 runs `main.core` entries (object type renderers) when the server becomes ready,
+ * through the shared core plugin host; `main.web`/`main.server` entries are not run yet.
+ * The browser loads the same core entries on demand from `/plugin-assets/<id>/…`.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, lstatSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, extname, join, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
 import { unzipSync } from 'fflate';
 import {
   collectDeclarative, compatibilityErrors, contributionSummary, declarativeErrors, emptyContributions, isPluginId,
   resolveLoadOrder, validateManifest, type DeclarativeContributions, type HostInfo, type PluginManifest, type PluginTemplate,
 } from '@openlabel/plugin-api';
-import { assertDocument, type LabelDocument } from '@openlabel/core';
+import { CorePluginHost, assertDocument, corePluginData, type LabelDocument } from '@openlabel/core';
 
 export const MAX_PLUGIN_UPLOAD = 20 * 1024 * 1024;
 const MAX_UNPACKED = 50 * 1024 * 1024;
@@ -38,6 +40,8 @@ export interface PluginInfo {
   warnings: string[];
   contributes: string[];
   permissions: string[];
+  /** Runtimes whose code the plugin ships (core code runs in the server and in every designer page). */
+  code: string[];
   /** Install, update, enable, disable or removal waiting for a restart. */
   pending?: 'install' | 'update' | 'enable' | 'disable' | 'remove';
   /** The version the running server loaded, when it differs (after an update). */
@@ -55,6 +59,12 @@ interface Loaded {
   sha256: string;
   templates: Map<string, LabelDocument>;
 }
+
+/** Files a browser may fetch from a plugin folder (code and its static assets, never data/templates). */
+const ASSET_TYPES: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2',
+};
 
 interface Scanned { dir: string; manifest?: PluginManifest; errors: string[]; warnings: string[]; sha256?: string }
 
@@ -93,8 +103,16 @@ export class PluginManager {
   private loaded = new Map<string, Loaded>();
   private bootInfo = new Map<string, PluginInfo>();
   private contributions: DeclarativeContributions = emptyContributions();
+  /** Errors from running plugin code (activation), by plugin id. */
+  private codeErrors = new Map<string, string>();
+  private core: CorePluginHost;
 
-  constructor(dataDir: string, private host: HostInfo, private enabled = true) {
+  constructor(dataDir: string, private host: HostInfo, private enabled = true, private log: (msg: string) => void = (m) => console.warn(m)) {
+    this.core = new CorePluginHost({ version: host.version, apiVersion: host.apiVersion, runtime: 'server' }, (id) => ({
+      info: (m) => this.log(`[plugin ${id}] ${m}`),
+      warn: (m) => this.log(`[plugin ${id}] warning: ${m}`),
+      error: (m) => this.log(`[plugin ${id}] error: ${m instanceof Error ? m.stack ?? m.message : m}`),
+    }));
     this.root = join(dataDir, 'plugins');
     mkdirSync(this.root, { recursive: true });
     // Leftovers of an install/uninstall interrupted by a crash.
@@ -130,8 +148,11 @@ export class PluginManager {
     if (!r.manifest) { out.errors.push(...r.errors); return out; }
     out.manifest = r.manifest;
     out.errors.push(...declarativeErrors(r.manifest), ...compatibilityErrors(r.manifest, this.host));
-    if (r.manifest.main && Object.keys(r.manifest.main).length) {
-      out.warnings.push(`contains ${Object.keys(r.manifest.main).join('/')} code, which this OpenLabel version does not run yet; only its data contributions are used`);
+    const notYet = Object.keys(r.manifest.main ?? {}).filter((k) => k !== 'core');
+    if (notYet.length) out.warnings.push(`contains ${notYet.join('/')} code, which this OpenLabel version does not run yet`);
+    if (r.manifest.main?.core) {
+      try { if (!existsSync(insidePlugin(dir, r.manifest.main.core))) out.errors.push(`main.core file not found: ${r.manifest.main.core}`); }
+      catch (e) { out.errors.push(`main.core: ${(e as Error).message}`); }
     }
     for (const t of (r.manifest.contributes?.templates ?? []) as unknown as PluginTemplate[]) {
       try { this.readTemplate(dir, t); } catch (e) { out.errors.push(`template "${t.id}": ${(e as Error).message}`); }
@@ -192,6 +213,7 @@ export class PluginManager {
     return {
       id, version: m?.version ?? '?', displayName: m?.displayName ?? id, description: m?.description, publisher: m?.publisher ?? m?.id.split('.')[0],
       status, errors, warnings, contributes: m ? contributionSummary(m) : [], permissions: m?.permissions ?? [], sha256,
+      code: Object.keys(m?.main ?? {}),
     };
   }
 
@@ -207,6 +229,7 @@ export class PluginManager {
       const boot = this.bootInfo.get(id);
       const isDisabled = !!s.manifest && disabled.includes(id);
       const errors = s.errors.length ? s.errors : boot?.status === 'error' && boot.sha256 === s.sha256 ? boot.errors : [];
+      // A code failure of a still-loaded plugin stays visible (it was loaded, then rolled back).
       const info = this.info(s.manifest, id, errors.length ? 'error' : isDisabled ? 'disabled' : 'active', errors, s.warnings, s.sha256);
       if (this.enabled) {
         const wasLoaded = this.loaded.get(id);
@@ -223,8 +246,58 @@ export class PluginManager {
 
   get restartRequired(): boolean { return this.list().some((p) => p.pending); }
 
-  /** Declarative content of the plugins loaded at boot. */
-  getContributions(): DeclarativeContributions { return this.contributions; }
+  /**
+   * Run the `main.core` entries of the loaded plugins and register their core data (object
+   * types, symbols, GS1 AIs) — called once when the server becomes ready. A plugin that fails
+   * is reported as an error and rolled back; the others keep loading.
+   */
+  async activate(): Promise<void> {
+    const names = Object.fromEntries([...this.loaded].map(([id, l]) => [id, { version: l.manifest.version, name: l.manifest.displayName, hasCode: !!l.manifest.main?.core }]));
+    for (const data of corePluginData(this.contributions, this.loaded.keys(), names)) {
+      const l = this.loaded.get(data.id)!;
+      const entry = l.manifest.main?.core;
+      try {
+        // ?v= busts the ESM cache when the plugin was updated before an in-process restart.
+        await this.core.load(data, entry ? () => import(`${pathToFileURL(insidePlugin(l.dir, entry)).href}?v=${l.sha256.slice(0, 16)}`) : undefined);
+      } catch (e) {
+        const msg = `could not load: ${e instanceof Error ? e.message : String(e)}`;
+        this.codeErrors.set(data.id, msg);
+        this.log(`[plugin ${data.id}] ${msg}`);
+        const info = this.bootInfo.get(data.id);
+        if (info) this.bootInfo.set(data.id, { ...info, status: 'error', errors: [...info.errors, msg] });
+      }
+    }
+  }
+
+  /** Unload all plugin code and registrations (server close / restart). */
+  async dispose(): Promise<void> { await this.core.unload(); }
+
+  /** Contributions of the plugins loaded at boot (core ones only from plugins whose code activated). */
+  getContributions(): DeclarativeContributions {
+    const ok = (p: { pluginId: string }) => this.core.isActive(p.pluginId);
+    const c = this.contributions;
+    return {
+      ...c,
+      objectTypes: c.objectTypes.filter(ok), symbols: c.symbols.filter(ok), gs1Ais: c.gs1Ais.filter(ok),
+      coreModules: [...this.loaded.values()]
+        .filter((l) => l.manifest.main?.core && this.core.isActive(l.manifest.id))
+        .map((l) => ({
+          pluginId: l.manifest.id, version: l.manifest.version, name: l.manifest.displayName,
+          url: `/plugin-assets/${l.manifest.id}/${l.manifest.main!.core!.replace(/^\.\//, '')}?v=${l.sha256.slice(0, 16)}`,
+        })),
+    };
+  }
+
+  /** A browser-loadable file of a loaded plugin (code, styles, images), or undefined. */
+  asset(id: string, rel: string): { path: string; type: string } | undefined {
+    const l = this.loaded.get(id);
+    const type = ASSET_TYPES[extname(rel).toLowerCase()];
+    if (!l || !type) return undefined;
+    try {
+      const full = insidePlugin(l.dir, rel);
+      return existsSync(full) && statSync(full).isFile() ? { path: full, type } : undefined;
+    } catch { return undefined; }
+  }
 
   getTemplates(): { id: string; name: string; description: string; build: () => LabelDocument }[] {
     const out: { id: string; name: string; description: string; build: () => LabelDocument }[] = [];

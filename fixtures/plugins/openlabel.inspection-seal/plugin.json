@@ -1,0 +1,40 @@
+{
+  "$schema": "../../../packages/plugin-api/plugin.schema.json",
+  "id": "openlabel.inspection-seal",
+  "version": "1.0.0",
+  "displayName": "Inspection seal",
+  "description": "Example code plugin: a round QC/inspection seal object (prints as a bitmap on ZPL and TSPL), two handling symbols and GS1 AI (7003) expiry date and time.",
+  "publisher": "openlabel",
+  "license": "MIT",
+  "engines": { "openlabel": ">=0.3.0 <1.0.0" },
+  "apiVersion": 1,
+  "main": { "core": "core.mjs" },
+  "activationEvents": ["onObjectType:seal"],
+  "contributes": {
+    "objectTypes": [
+      {
+        "id": "seal",
+        "label": "Seal",
+        "icon": "M12 3a9 9 0 100 18 9 9 0 000-18zM12 6a6 6 0 100 12 6 6 0 000-12zM9.5 12l1.8 1.8 3.2-3.6",
+        "width": 22,
+        "height": 22,
+        "properties": {
+          "caption": { "type": "string", "label": "Caption", "default": "QC PASSED", "maxLength": 24, "description": "Supports {field} placeholders" },
+          "subcaption": { "type": "string", "label": "Second line", "default": "{$date[YYYY-MM-DD]}", "maxLength": 24 },
+          "rings": { "type": "integer", "label": "Rings", "default": 2, "minimum": 1, "maximum": 4 },
+          "check": { "type": "boolean", "label": "Check mark", "default": true },
+          "style": { "type": "string", "label": "Style", "enum": ["outline", "solid"], "default": "outline" },
+          "color": { "type": "string", "label": "Colour", "format": "color", "default": "#000000" }
+        },
+        "print": { "zpl": "bitmap", "tspl": "bitmap", "tspl2": "bitmap", "epl": "refuse" }
+      }
+    ],
+    "symbols": [
+      { "id": "inspected", "label": "Inspected (QC)", "d": "M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6zM8.5 12l2.5 2.5 4.5-5" },
+      { "id": "do-not-stack", "label": "Do not stack", "d": "M7 13h10v8H7zM7 3h10v6H7zM4 4l16 16" }
+    ],
+    "gs1Ais": [
+      { "id": "expiry-time", "ai": "7003", "name": "Expiration date and time", "length": 10, "numeric": true }
+    ]
+  }
+}

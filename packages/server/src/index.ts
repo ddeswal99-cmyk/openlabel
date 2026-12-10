@@ -8,7 +8,7 @@ import { createPrivateKey, createSign, randomBytes, timingSafeEqual, type KeyObj
 import type { Server as NetServer } from 'node:net';
 import {
   AUTOMATION_ACTIONS, STOCK_PRESETS, SYMBOLOGIES, TEMPLATE_LIBRARY, assertDocument, encodeGS1, interpolate, lintDocument, parseGS1, parseTMX,
-  pendingActions, recordFromForm, runBeforePrint, sampleLabel, toTMX, userTemplate, validateDocument, validateForm,
+  pendingActions, recordFromForm, runBeforePrint, sampleLabel, syncRequires, ensurePluginsFor, missingPluginObjects, toTMX, userTemplate, validateDocument, validateForm,
   DocumentError, type AutomationAction, type LabelDocument, type RenderFormat, type TemplateEntry,
 } from '@openlabel/core';
 import {
@@ -367,6 +367,15 @@ export function buildServer(options: ServerOptions = {}) {
     safeMode: plugins.safeMode, restartRequired: plugins.restartRequired, canRestart: !!options.restart, plugins: plugins.list(),
   }));
   app.get('/api/plugins/contributions', async () => plugins.getContributions());
+  // Plugin code and assets for the browser (public like the web UI: plugins are installed by an admin
+  // and their code runs in every designer; data files such as templates are not served here).
+  app.get('/plugin-assets/:id/*', async (req, reply) => {
+    const { id, '*': rel } = req.params as { id: string; '*': string };
+    const a = plugins.asset(id, rel);
+    if (!a) return reply.code(404).send({ error: 'Not found' });
+    return reply.type(a.type).header('cache-control', 'no-cache').header('x-content-type-options', 'nosniff').send(readFileSync(a.path));
+  });
+  app.addHook('onReady', async () => { await plugins.activate(); });
   app.post('/api/plugins/install', async (req) => {
     need(req, 'admin');
     const body = req.body as { name?: unknown; content?: unknown; replace?: unknown };
@@ -439,6 +448,10 @@ export function buildServer(options: ServerOptions = {}) {
     const format = body.format ?? 'svg';
     if (!Object.prototype.hasOwnProperty.call(MIME, format)) throw new HttpError(400, `Unsupported format: ${format}`);
     const records = await recordsFor(doc, body);
+    // Never export a label with plugin content silently left out: name the missing plugin.
+    await ensurePluginsFor(doc);
+    const missing = [...new Set(records.flatMap((record) => missingPluginObjects(doc, { record, records })))];
+    if (missing.length) throw new HttpError(422, `Cannot render: ${missing.join('; ')}`, 'PLUGIN_MISSING');
     let out: string | Buffer;
     try {
       out = await renderBatch(doc, format, records, {
@@ -519,7 +532,8 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/documents', async (req) => {
     need(req, 'designer');
     const body = req.body as { document?: unknown; note?: string; baseRev?: number; force?: boolean };
-    const stored = store.put(asDoc(body.document), { by: req.user, note: body.note, baseRev: body.force ? undefined : body.baseRev });
+    // Record the plugins the label uses (doc.requires) so other installs know what it needs.
+    const stored = store.put(syncRequires(asDoc(body.document)), { by: req.user, note: body.note, baseRev: body.force ? undefined : body.baseRev });
     return { id: stored.id, rev: stored.rev, revisions: stored.revisions.length, status: stored.status };
   });
   app.delete('/api/documents/:id', async (req) => {
@@ -852,6 +866,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
 
   app.addHook('onClose', async () => {
+    await plugins.dispose();
     monitors.stopAll();
     for (const w of watchers.values()) w.close();
     socketServer?.close();

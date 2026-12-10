@@ -215,3 +215,129 @@ describe('in-process restart', () => {
     }
   }, 30_000);
 });
+
+describe('plugins with core code (Phase 2: custom object types, symbols, GS1 AIs)', () => {
+  const sealDir = new URL('../../../fixtures/plugins/openlabel.inspection-seal/', import.meta.url);
+  const sealZip = () => Buffer.from(zipSync(Object.fromEntries(['plugin.json', 'core.mjs'].map((f) => [f, new Uint8Array(readFileSync(new URL(f, sealDir)))]))));
+  const sealDoc = () => {
+    const d = { ...sampleLabel(), objects: [] as unknown[], id: 'seal-doc', name: 'Seal doc' };
+    d.objects = [
+      { id: 'seal', name: 'QC seal', type: 'openlabel.inspection-seal:seal', x: 2, y: 2, width: 22, height: 22, unit: 'mm', caption: 'LOT {lot}', subcaption: 'OK', rings: 2, check: true, style: 'outline', color: '#000000' },
+      { id: 'dry', type: 'symbol', symbol: 'openlabel.inspection-seal:inspected', x: 30, y: 2, width: 10, height: 10, unit: 'mm' },
+    ];
+    return d;
+  };
+  async function installed() {
+    const s = server();
+    expect((await s.install(sealZip(), 'seal.olplugin')).statusCode).toBe(200);
+    await s.app.close();
+    return server(s.dataDir);
+  }
+
+  it('activates the core entry: contributions, module URL and public code asset (data files stay private)', async () => {
+    const s = await installed();
+    const c = (await s.call('GET', '/api/plugins/contributions')).json();
+    expect(c.objectTypes.map((o: { type: string }) => o.type)).toEqual(['openlabel.inspection-seal:seal']);
+    expect(c.objectTypes[0]).toMatchObject({ pluginName: 'Inspection seal', print: { tspl: 'bitmap', epl: 'refuse' }, properties: { rings: { type: 'integer', default: 2 } } });
+    expect(c.symbols.map((x: { id: string }) => x.id)).toEqual(['openlabel.inspection-seal:inspected', 'openlabel.inspection-seal:do-not-stack']);
+    expect(c.gs1Ais).toMatchObject([{ ai: '7003', length: 10 }]);
+    expect(c.coreModules).toHaveLength(1);
+    const url: string = c.coreModules[0].url;
+    expect(url).toMatch(/^\/plugin-assets\/openlabel\.inspection-seal\/core\.mjs\?v=[0-9a-f]{16}$/);
+    // Fetched by a browser's import(): no token needed (like the web UI itself), served as JS.
+    const js = await s.app.inject({ method: 'GET', url, remoteAddress: '10.0.0.9' });
+    expect(js.statusCode).toBe(200);
+    expect(js.headers['content-type']).toMatch(/text\/javascript/);
+    expect(js.body).toContain('export function activate');
+    for (const bad of ['plugin.json', '..%2Fstate.json', '..%2F..%2Fstate.json', 'nope.js']) {
+      expect((await s.app.inject({ method: 'GET', url: `/plugin-assets/openlabel.inspection-seal/${bad}` })).statusCode, bad).toBe(404);
+    }
+    // A literal ../ is normalised away before routing: it never reaches the plugin folder.
+    const dotdot = await s.app.inject({ method: 'GET', url: '/plugin-assets/openlabel.inspection-seal/../state.json' });
+    expect(dotdot.body).not.toContain('"disabled"');
+    const list = (await s.call('GET', '/api/plugins')).json().plugins;
+    expect(list[0]).toMatchObject({ id: 'openlabel.inspection-seal', status: 'active', code: ['core'], errors: [] });
+    await s.app.close();
+  });
+
+  it('renders and prints the plugin object: SVG/PDF, TSPL as a bitmap, EPL refused naming the plugin; saving records requires', async () => {
+    const s = await installed();
+    const doc = sealDoc();
+    const svg = await s.call('POST', '/api/render', { document: doc, format: 'svg', record: { lot: 'A7' } });
+    expect(svg.statusCode, svg.body).toBe(200);
+    expect(svg.body).toContain('LOT A7');
+    expect(svg.body).toContain('M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z'); // plugin symbol
+    const pdf = await s.call('POST', '/api/render', { document: doc, format: 'pdf' });
+    expect(pdf.statusCode).toBe(200);
+    expect(pdf.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+    const tspl = await s.call('POST', '/api/render', { document: doc, format: 'tspl' });
+    expect(tspl.statusCode, tspl.body).toBe(200);
+    expect(tspl.rawPayload.toString('latin1')).toMatch(/BITMAP \d+,\d+,\d+,\d+,0,/);
+    const epl = await s.call('POST', '/api/print', { document: doc, format: 'epl', transport: 'file', path: 'x.epl' });
+    expect(epl.statusCode).toBe(502); // print refusals share the print-failure status
+    expect(epl.json().error).toMatch(/'QC seal' \(Seal from Inspection seal\) cannot be printed as EPL/);
+    const saved = await s.call('POST', '/api/documents', { document: doc });
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await s.call('GET', '/api/documents/seal-doc')).json().document.requires).toEqual({ 'openlabel.inspection-seal': '^1.0.0' });
+    await s.app.close();
+  });
+
+  it('with the plugin disabled (or in safe mode) the label is refused at print, naming the plugin and version', async () => {
+    const s = await installed();
+    await s.call('POST', '/api/documents', { document: sealDoc() });
+    await s.call('POST', '/api/plugins/enable', { id: 'openlabel.inspection-seal', enabled: false });
+    await s.app.close();
+    for (const s2 of [server(s.dataDir), server(s.dataDir, { plugins: false })]) {
+      expect((await s2.call('GET', '/api/plugins/contributions')).json().objectTypes).toEqual([]);
+      const r = await s2.call('POST', '/api/print', { documentId: 'seal-doc', format: 'pdf', transport: 'file', path: 'x.pdf' });
+      expect(r.statusCode).toBe(502);
+      expect(r.json().error).toContain("QC seal (object type 'openlabel.inspection-seal:seal') needs plugin openlabel.inspection-seal ^1.0.0, which is not installed or enabled");
+      expect(r.json().error).toContain("symbol 'openlabel.inspection-seal:inspected'");
+      const exp = await s2.call('POST', '/api/render', { documentId: 'seal-doc', format: 'pdf' });
+      expect(exp.statusCode).toBe(422);
+      expect(exp.json()).toMatchObject({ code: 'PLUGIN_MISSING' });
+      expect(exp.json().error).toMatch(/^Cannot render: QC seal .* needs plugin openlabel\.inspection-seal \^1\.0\.0/);
+      await s2.app.close();
+    }
+  });
+
+  it('a plugin whose code throws is reported and rolled back; the server and other plugins keep working', async () => {
+    const s = server();
+    const bad = zip({
+      'plugin.json': manifest({
+        id: 'acme.broken', displayName: 'Broken', main: { core: 'core.js' },
+        contributes: { objectTypes: [{ id: 'thing', label: 'Thing', width: 10, height: 10 }], symbols: [{ id: 's', label: 'S', d: 'M1 1h2' }] },
+      }),
+      'core.js': 'export function activate() { throw new Error("kaboom"); }',
+    });
+    expect((await s.install(bad, 'broken.zip')).statusCode).toBe(200);
+    expect((await s.install(sealZip(), 'seal.olplugin')).statusCode).toBe(200);
+    await s.app.close();
+    const s2 = server(s.dataDir);
+    const list = (await s2.call('GET', '/api/plugins')).json().plugins as { id: string; status: string; errors: string[] }[];
+    expect(list.find((p) => p.id === 'acme.broken')).toMatchObject({ status: 'error', errors: ['could not load: kaboom'] });
+    expect(list.find((p) => p.id === 'openlabel.inspection-seal')?.status).toBe('active');
+    const c = (await s2.call('GET', '/api/plugins/contributions')).json();
+    expect(c.symbols.some((x: { pluginId: string }) => x.pluginId === 'acme.broken')).toBe(false);
+    expect(c.objectTypes.map((o: { type: string }) => o.type)).toEqual(['openlabel.inspection-seal:seal']);
+    expect((await s2.call('GET', '/health')).statusCode).toBe(200);
+    await s2.app.close();
+  });
+
+  it('rejects object types without main.core and invalid property schemas at install', async () => {
+    const s = server();
+    const r1 = await s.install(zip({ 'plugin.json': manifest({ contributes: { objectTypes: [{ id: 'x', label: 'X', width: 5, height: 5 }] } }) }));
+    expect(r1.statusCode).toBe(422);
+    expect(r1.json().error).toMatch(/needs main\.core/);
+    const r2 = await s.install(zip({
+      'plugin.json': manifest({ main: { core: 'core.js' }, contributes: { objectTypes: [{ id: 'x', label: 'X', width: 5, height: 5, properties: { x: { type: 'number' }, size: { type: 'colour' } } }] } }),
+      'core.js': 'export function activate() {}',
+    }));
+    expect(r2.statusCode).toBe(422);
+    expect(r2.json().errors).toEqual(expect.arrayContaining([
+      'contributes.objectTypes[0].properties: "x" is a built-in object property',
+      'contributes.objectTypes[0].properties.size.type must be one of string, number, integer, boolean',
+    ]));
+    await s.app.close();
+  });
+});

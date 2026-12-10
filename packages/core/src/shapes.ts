@@ -1,5 +1,6 @@
 /** Preset polygon shapes (normalised 0..1 points) and a built-in symbol library. */
 import type { ShapeKind } from './types.js';
+import { onRegistryReset, registryChanged, type Disposable } from './registry.js';
 
 type Pt = [number, number];
 
@@ -91,4 +92,25 @@ export const SYMBOL_LIBRARY: SymbolDef[] = [
 ];
 
 const BY_ID = new Map(SYMBOL_LIBRARY.map((s) => [s.id, s]));
-export const getSymbol = (id: string): SymbolDef | undefined => BY_ID.get(id);
+const pluginSymbols = new Map<string, SymbolDef & { pluginId: string }>();
+onRegistryReset(() => pluginSymbols.clear());
+
+/** A built-in symbol, or a plugin symbol by its qualified id (`<pluginId>:<id>`). */
+export const getSymbol = (id: string): SymbolDef | undefined => BY_ID.get(id) ?? pluginSymbols.get(id);
+/** Built-in symbols followed by those contributed by loaded plugins. */
+export const listSymbols = (): (SymbolDef & { pluginId?: string })[] => [...SYMBOL_LIBRARY, ...pluginSymbols.values()];
+
+/** Register a plugin's symbols (ids are qualified here). Disposing removes them. */
+export function registerSymbols(pluginId: string, defs: SymbolDef[]): Disposable {
+  const added: string[] = [];
+  for (const d of defs) {
+    const id = `${pluginId}:${d.id}`;
+    const owner = pluginSymbols.get(id);
+    if (owner && owner.pluginId !== pluginId) throw new Error(`Symbol "${id}" is already registered by ${owner.pluginId}`);
+    pluginSymbols.set(id, { id, label: d.label, d: d.d, ...(d.solid ? { solid: true } : {}), pluginId });
+    added.push(id);
+  }
+  registryChanged();
+  let done = false;
+  return { dispose: () => { if (done) return; done = true; for (const id of added) if (pluginSymbols.get(id)?.pluginId === pluginId) pluginSymbols.delete(id); registryChanged(); } };
+}

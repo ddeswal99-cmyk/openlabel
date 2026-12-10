@@ -1,6 +1,9 @@
-import type { LabelObject } from '@openlabel/core';
+import { getObjectType, objectTypeDefaults, type LabelObject } from '@openlabel/core';
+import { useStore } from '../store';
 
-export type ToolId = 'select' | 'text' | 'barcode' | 'qr' | 'rect' | 'ellipse' | 'line' | 'symbol' | 'image' | 'table';
+export type BuiltinToolId = 'select' | 'text' | 'barcode' | 'qr' | 'rect' | 'ellipse' | 'line' | 'symbol' | 'image' | 'table';
+/** Built-in tools, or `plugin:<qualified object type>` for an object type contributed by a plugin. */
+export type ToolId = BuiltinToolId | `plugin:${string}`;
 
 export interface ToolDef {
   id: ToolId;
@@ -24,3 +27,25 @@ export const tools: ToolDef[] = [
   { id: 'image', label: 'Image', key: 'i', icon: 'image', create: (id) => ({ ...base(id, 25, 20), type: 'image', name: 'Image', src: '', fit: 'contain' }) },
   { id: 'table', label: 'Table', key: 'g', icon: 'table', create: (id) => ({ ...base(id, 60, 24), type: 'table', name: 'Table', columns: 3, rows: 3, header: true, headerFill: '#1f2937', cells: [['Item', 'Qty', 'Lot'], ['{item}', '{qty}', '{lot}'], ['', '', '']] }) },
 ];
+
+export const pluginToolId = (type: string): ToolId => `plugin:${type}`;
+
+/**
+ * The tool for an id: a built-in one, or a plugin object type's tool. A plugin object starts
+ * with its declared default size and property defaults (from plugin.json, so this works even
+ * before the plugin's code has loaded).
+ */
+export function findTool(id: ToolId): ToolDef | undefined {
+  if (!id.startsWith('plugin:')) return tools.find((t) => t.id === id);
+  const type = id.slice('plugin:'.length);
+  const pt = useStore.getState().plugins.objectTypes.find((o) => o.type === type);
+  if (!pt) return undefined;
+  return {
+    id, label: pt.label, key: '', icon: '',
+    create: (oid) => {
+      const props = getObjectType(type) ? objectTypeDefaults(type)
+        : Object.fromEntries(Object.entries(pt.properties).filter(([, p]) => p.default !== undefined).map(([k, p]) => [k, p.default]));
+      return { ...base(oid, pt.width, pt.height), type, name: pt.label, ...props } as unknown as LabelObject;
+    },
+  };
+}

@@ -3,6 +3,7 @@
  * strings with the FNC1 separator (ASCII 29) required between variable-length AIs,
  * and validates GTIN/SSCC check digits.
  */
+import { onRegistryReset, registryChanged, setGs1OwnerLookup, type Disposable } from './registry.js';
 
 export interface AiDef {
   ai: string;
@@ -67,10 +68,37 @@ export const GS1_AIS: AiDef[] = [
 const AI_MAP = new Map(GS1_AIS.map((a) => [a.ai, a]));
 export const FNC1 = '\x1d';
 
+const pluginAis = new Map<string, AiDef & { pluginId: string }>();
+onRegistryReset(() => pluginAis.clear());
+setGs1OwnerLookup((ai) => pluginAis.get(ai)?.pluginId);
+
+/** A GS1 Application Identifier from the built-in table or a loaded plugin. */
+export const getAi = (ai: string): AiDef | undefined => AI_MAP.get(ai) ?? pluginAis.get(ai);
+/** AIs contributed by loaded plugins. */
+export const listPluginAis = (): (AiDef & { pluginId: string })[] => [...pluginAis.values()].sort((a, b) => a.ai.localeCompare(b.ai));
+
+/**
+ * Register a plugin's Application Identifiers (e.g. ones newer than the built-in table). An AI
+ * the built-in table or another plugin already defines is refused: two definitions of one AI
+ * would parse the same data differently.
+ */
+export function registerGs1Ais(pluginId: string, defs: AiDef[]): Disposable {
+  for (const d of defs) {
+    if (!/^\d{2,4}$/.test(d.ai)) throw new Error(`"${d.ai}" is not a GS1 application identifier (2 to 4 digits)`);
+    if (AI_MAP.has(d.ai)) throw new Error(`AI (${d.ai}) is already built in`);
+    const owner = pluginAis.get(d.ai);
+    if (owner && owner.pluginId !== pluginId) throw new Error(`AI (${d.ai}) is already defined by ${owner.pluginId}`);
+  }
+  for (const d of defs) pluginAis.set(d.ai, { ai: d.ai, name: d.name, length: d.length, max: d.max, numeric: d.numeric, pluginId });
+  registryChanged();
+  let done = false;
+  return { dispose: () => { if (done) return; done = true; for (const d of defs) if (pluginAis.get(d.ai)?.pluginId === pluginId) pluginAis.delete(d.ai); registryChanged(); } };
+}
+
 function listToAi(s: string): AiDef[] {
   const out: AiDef[] = [];
   for (let len = Math.min(4, s.length); len >= 2; len--) {
-    const def = AI_MAP.get(s.slice(0, len));
+    const def = getAi(s.slice(0, len));
     if (def) out.push(def);
   }
   return out;
@@ -109,7 +137,7 @@ export function encodeGS1(values: Record<string, string>): string {
     return Number.isNaN(ai) || Number.isNaN(bi) ? a.localeCompare(b) : ai - bi;
   });
   return ais.map((ai, i) => {
-    const def = AI_MAP.get(ai);
+    const def = getAi(ai);
     const value = String(values[ai]);
     if (!/^\d{2,4}$/.test(ai)) throw new Error(`Invalid GS1 application identifier '${ai}'`);
     if (!value) throw new Error(`AI (${ai}) has no value`);

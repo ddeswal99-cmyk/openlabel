@@ -9,6 +9,7 @@ import { mmToPx, normalizeDpi, sheetGrid, toMm } from './units.js';
 import { resolveSymbology } from './symbologies.js';
 import { applyInvert, parseColor } from './colors.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
+import { getObjectType, loadedPluginVersion, pluginIdOf, type ObjectRenderEnv } from './registry.js';
 
 const esc = (s: string): string => String(s ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -364,6 +365,45 @@ function tableNode(o: TableObject, b: Box, s: Scale, ctx: InterpolateContext, pa
   return out.join('');
 }
 
+/** Dashed outline with a short caption (one or two lines): a plugin object this runtime cannot draw. */
+function placeholderNode(b: Box, s: Scale, caption: string | [string, string], error = false): string {
+  const lines = (Array.isArray(caption) ? caption : [caption]).filter(Boolean);
+  const longest = Math.max(8, ...lines.map((l) => l.length));
+  // Fit the longest line to the box (≈0.55 em per glyph), between 5 px and 9 pt.
+  const fs = Math.max(5, Math.min(s.pt(9), (b.h * 0.8) / (lines.length * 1.25), (b.w * 0.92) / (longest * 0.55)));
+  const color = error ? '#e5484d' : '#6f7180';
+  const top = b.y + b.h / 2 - ((lines.length - 1) * fs * 1.25) / 2 + fs * 0.35;
+  return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="${error ? 'rgb(229 72 77 / 6%)' : 'rgb(139 141 152 / 8%)'}" stroke="${color}" stroke-width="${num(Math.max(1, s.mm(0.2)))}" stroke-dasharray="4 3"/>`
+    + lines.map((l, i) => `<text x="${num(b.x + b.w / 2)}" y="${num(top + i * fs * 1.25)}" font-size="${num(fs)}" font-family="Arial" text-anchor="middle" fill="${color}"${i === 0 && lines.length > 1 ? ' font-weight="700"' : ''}>${esc(l)}</text>`).join('');
+}
+
+/** A plugin object: its registered renderer, or a placeholder when the plugin is missing or fails. */
+function pluginNode(o: LabelObject, b: Box, s: Scale, ctx: InterpolateContext, pageInvert: boolean, placeholders: boolean): string {
+  const t = getObjectType(o.type);
+  if (!t?.renderer) {
+    // Not drawable here: the designer shows what is missing; printing refuses it (unknownObjectTypes).
+    if (!placeholders) return '';
+    const plugin = pluginIdOf(o.type);
+    const caption: [string, string] = plugin
+      ? (loadedPluginVersion(plugin) ? [t?.label ?? o.type, 'plugin code not loaded'] : ['Needs plugin', plugin])
+      : ['Unknown object type', o.type];
+    return placeholderNode(b, s, caption);
+  }
+  const invert = pageInvert !== !!o.invert;
+  const env: ObjectRenderEnv = {
+    box: { ...b }, dpi: s.dpi, mm: s.mm, pt: s.pt, num, esc: (v) => esc(String(v ?? '')),
+    text: (v) => interpolate(typeof v === 'string' ? v : String(v ?? ''), ctx),
+    ink: (color, fallback) => applyInvert(color, invert, fallback),
+  };
+  try {
+    const out = t.renderer.render(o as LabelObject & Record<string, unknown>, env);
+    return typeof out === 'string' ? out : '';
+  } catch (e) {
+    // A failing plugin must not break the whole label; the error shows on the object.
+    return placeholderNode(b, s, [`${t.label}: render failed`, String((e as Error)?.message ?? '').slice(0, 60)], true);
+  }
+}
+
 function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInvert: boolean, defs: string[], placeholders = false): string {
   const b = box(o, s.dpi);
   let body: string;
@@ -374,7 +414,7 @@ function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInver
     case 'image': body = imageNode(o, b, ctx, defs); break;
     case 'table': body = tableNode(o, b, s, ctx, pageInvert); break;
     case 'symbol': body = symbolNode(o, b, s, pageInvert); break;
-    default: body = '';
+    default: body = pluginNode(o, b, s, ctx, pageInvert, placeholders);
   }
   return `<g id="${esc(o.id)}"${rotation(o, b)}>${body}</g>`;
 }

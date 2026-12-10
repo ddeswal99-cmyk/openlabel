@@ -609,7 +609,7 @@ function TokenField() {
 // ---------------------------------------------------------------------------------------------
 interface PluginRow {
   id: string; version: string; displayName: string; description?: string; publisher?: string;
-  status: 'active' | 'disabled' | 'error'; errors: string[]; warnings: string[]; contributes: string[]; permissions: string[];
+  status: 'active' | 'disabled' | 'error'; errors: string[]; warnings: string[]; contributes: string[]; permissions: string[]; code?: string[];
   pending?: 'install' | 'update' | 'enable' | 'disable' | 'remove'; loadedVersion?: string;
 }
 interface PluginsState { safeMode: boolean; restartRequired: boolean; canRestart: boolean; plugins: PluginRow[] }
@@ -747,6 +747,7 @@ export function PluginsDialog() {
                 <span class="plugin-title"><b>{p.displayName}</b> <span class="muted">{p.version}{p.loadedVersion ? ` (running ${p.loadedVersion})` : ''}</span></span>
                 <span class={`badge plugin-${p.status}`}>{p.status === 'active' ? 'Active' : p.status === 'disabled' ? 'Disabled' : 'Error'}</span>
                 {p.pending && <span class="badge pending">{PENDING_TEXT[p.pending]}</span>}
+                {!!p.code?.length && <span class="badge full-access" title={`Runs ${p.code.join('/')} code with full access to the server and to this page. Start with --safe-mode (server) or ?safe=1 (browser) to skip plugin code.`}>Full access</span>}
               </div>
               <div class="plugin-meta"><code>{p.id}</code>{p.publisher ? ` · by ${p.publisher}` : ''}{p.contributes.length ? ` · adds ${p.contributes.join(', ')}` : ''}</div>
               {p.description && <p class="plugin-desc">{p.description}</p>}

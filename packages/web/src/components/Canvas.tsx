@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
-  contextFor, effectiveObjects, isObjectVisible, newId, MAX_DIMENSION_MM, toMm,
+  contextFor, effectiveObjects, isBuiltinObjectType, isObjectVisible, newId, MAX_DIMENSION_MM, toMm,
   type InterpolateContext, type LabelDocument, type LabelObject, type Unit,
 } from '@openlabel/core';
 import { useStore } from '../store';
 import { ContextMenu, IconButton, type CtxMenuItem } from '../ui';
-import { tools, type ToolId } from './tools';
+import { findTool, type ToolId } from './tools';
+import { useRegistryVersion } from '../pluginHooks';
 
 const PX_PER_MM = 96 / 25.4;
 const mmOf = (v: number, unit: Unit) => toMm(v, unit);
@@ -47,6 +48,8 @@ function objectUsesContext(o: LabelObject): boolean {
     (o.type === 'barcode' && has(o.data)) ||
     (o.type === 'image' && has(o.src)) ||
     (o.type === 'table' && (o.cells?.some((row) => row?.some(has)) || o.repeat === 'records')) ||
+    // A plugin object may interpolate any of its string properties.
+    (!isBuiltinObjectType(o.type) && Object.values(o).some(has)) ||
     has(o.name) ||
     // Conditions/rules can reference record fields without braces ("qty > 100"), so any
     // rule or string condition makes the markup record-dependent.
@@ -141,13 +144,15 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   // Stable shim: renderObjectMarkup only reads doc.page.invert. Passing the whole doc made
   // every object re-render on every edit; this object only changes when the invert flips.
   const markupDoc = useMemo(() => ({ page: { invert: pageInvert } }) as LabelDocument, [pageInvert]);
+  // A plugin's code arriving (or going) changes how its objects draw: part of every cache key.
+  const regVersion = useRegistryVersion();
   const ctxSig = useMemo(() => {
     const uses = (o: LabelObject) => objectUsesContext(o);
-    const parts = [pageInvert ? 'inv' : 'fwd', doc.locale ?? '', side];
+    const parts = [pageInvert ? 'inv' : 'fwd', doc.locale ?? '', side, `r${regVersion}`];
     // Variables/phrases are small; stringify once per change of either reference.
     parts.push(JSON.stringify(doc.variables ?? null), JSON.stringify(doc.phrases ?? null));
     return { parts, uses };
-  }, [pageInvert, doc.locale, doc.variables, doc.phrases, side]);
+  }, [pageInvert, doc.locale, doc.variables, doc.phrases, side, regVersion]);
   const recordSig = useMemo(() => JSON.stringify(mergedRecord), [mergedRecord]);
   const recordsSig = useMemo(() => (hasRepeatTable ? JSON.stringify(recordsMerged) : ''), [hasRepeatTable, recordsMerged]);
   const sigPrefix = useMemo(() => ctxSig.parts.join('\0'), [ctxSig]);
@@ -426,13 +431,14 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       }
     }
     if (g.kind === 'create') {
-      const def = tools.find((t) => t.id === g.tool)!;
+      const def = findTool(g.tool);
+      if (!def?.create) { setGesture(null); setTool('select'); return; }
       const endRaw = toPage(e);
       // Clamp to the label: a drag ending outside the page (pointer capture delivers it)
       // must not create an object hanging off the edge.
       const end = { x: Math.min(pageW, Math.max(0, endRaw.x)), y: Math.min(pageH, Math.max(0, endRaw.y)) };
       const dragged = Math.abs(end.x - g.x0) > 2 && Math.abs(end.y - g.y0) > 2;
-      const obj = def.create!(newId());
+      const obj = def.create(newId());
       const x = snapV(Math.min(g.x0, end.x), mods), y = snapV(Math.min(g.y0, end.y), mods);
       // Snapping a short drag to a coarse grid must not give a zero-size (ungrabbable) object.
       const size = (d: number) => Math.min(MAX_DIMENSION_MM, Math.max(snap && !mods.altKey ? grid : 0.5, snapV(d, mods)));
@@ -531,7 +537,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   ];
 
   const addToolAt = (toolId: ToolId, p: Pt) => {
-    const def = tools.find((t) => t.id === toolId);
+    const def = findTool(toolId);
     if (!def?.create) return;
     const obj = def.create(newId());
     const mods: Mods = { altKey: false, shiftKey: false };

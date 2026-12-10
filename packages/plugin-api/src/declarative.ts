@@ -1,10 +1,13 @@
 /**
- * Declarative contributions (Phase 1): data-only plugin content that never executes code and
- * never changes how a saved label renders or prints — stock presets, label templates, UI
- * translations and themes. Validated here so server, CLI and tests share one definition.
+ * Data contributions: plugin content described in plugin.json, validated here so server, CLI,
+ * browser and tests share one definition.
  *
- * (Symbols and GS1 AIs are data too, but they change rendering/encoding of saved documents,
- * so they arrive with the Phase 2 registries, `doc.requires` and preload.)
+ *  - Stock presets, templates, UI translations and themes never change how a saved label
+ *    renders or prints.
+ *  - Symbols and GS1 AIs do (Phase 2): documents using them record the plugin in
+ *    `doc.requires`, and runtimes register them in the core registries.
+ *  - Object types are declared here (tool, size, inspector schema, per-language printing) and
+ *    get their renderer from the plugin's `main.core` code.
  */
 import { isSafeRelativePath, qualify, type PluginManifest } from './manifest.js';
 
@@ -103,7 +106,98 @@ function themeErrors(t: Record<string, unknown>, where: string): string[] {
   return e;
 }
 
-const CHECKS = { stockPresets: stockErrors, templates: templateErrors, phrases: phraseErrors, themes: themeErrors } as const;
+/** SVG path data only (commands, numbers, separators): no markup, no url(), nothing executable. */
+const PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9eE.,\s+-]+$/;
+const isPath = (v: unknown, max = 8000) => typeof v === 'string' && v.trim().length > 0 && v.length <= max && PATH_RE.test(v);
+
+/** A plugin symbol: SVG path data on a 24×24 grid, like the built-in library. Id becomes `<pluginId>:<id>`. */
+export interface PluginSymbol { id: string; label: string; d: string; solid?: boolean }
+
+/** A GS1 Application Identifier the built-in table does not have. */
+export interface PluginGs1Ai { id: string; ai: string; name: string; length?: number; max?: number; numeric?: boolean }
+
+export type PluginPropertyType = 'string' | 'number' | 'integer' | 'boolean';
+export interface PluginProperty {
+  type: PluginPropertyType; label?: string; description?: string; default?: string | number | boolean;
+  enum?: (string | number)[]; minimum?: number; maximum?: number; maxLength?: number; format?: 'color' | 'multiline';
+}
+/** Printer languages a plugin object can declare output for. */
+export const PRINT_LANGUAGES = ['zpl', 'epl', 'tspl', 'tspl2'] as const;
+/**
+ * A custom object type (needs `main.core`, which registers its renderer). Everything the
+ * designer shows before the code loads — tool, default size, inspector fields — is declared here.
+ */
+export interface PluginObjectType {
+  id: string; label: string; icon?: string; width: number; height: number;
+  properties?: Record<string, PluginProperty>;
+  print?: Partial<Record<(typeof PRINT_LANGUAGES)[number], 'native' | 'bitmap' | 'refuse'>>;
+}
+
+/** Properties every object has; a plugin property must not shadow them. */
+const RESERVED_PROPS = new Set(['id', 'type', 'name', 'x', 'y', 'width', 'height', 'unit', 'rotation', 'visible', 'locked', 'layer', 'side', 'hideIfEmpty', 'invert', 'conditions', 'rules']);
+const PROP_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,39}$/;
+
+function symbolErrors(s: Record<string, unknown>, where: string): string[] {
+  const e: string[] = [];
+  if (!str(s.label, 60)) e.push(`${where}.label is required`);
+  if (!isPath(s.d)) e.push(`${where}.d must be SVG path data (commands and numbers only, on a 24×24 grid)`);
+  if (s.solid !== undefined && typeof s.solid !== 'boolean') e.push(`${where}.solid must be true or false`);
+  return e;
+}
+
+function gs1AiErrors(a: Record<string, unknown>, where: string): string[] {
+  const e: string[] = [];
+  if (typeof a.ai !== 'string' || !/^\d{2,4}$/.test(a.ai)) e.push(`${where}.ai must be a GS1 application identifier of 2 to 4 digits`);
+  if (!str(a.name, 80)) e.push(`${where}.name is required`);
+  for (const k of ['length', 'max'] as const) if (a[k] !== undefined && !(Number.isInteger(a[k]) && num(a[k], 1, 90))) e.push(`${where}.${k} must be a whole number from 1 to 90`);
+  if (a.length !== undefined && a.max !== undefined) e.push(`${where} takes length (fixed) or max (variable), not both`);
+  if (a.numeric !== undefined && typeof a.numeric !== 'boolean') e.push(`${where}.numeric must be true or false`);
+  return e;
+}
+
+function propertyErrors(p: unknown, where: string): string[] {
+  if (!isObj(p)) return [`${where} must be an object`];
+  const e: string[] = [];
+  const types = ['string', 'number', 'integer', 'boolean'];
+  if (!types.includes(p.type as string)) { e.push(`${where}.type must be one of ${types.join(', ')}`); return e; }
+  const fits = (v: unknown) => p.type === 'boolean' ? typeof v === 'boolean' : p.type === 'string' ? typeof v === 'string' : typeof v === 'number' && Number.isFinite(v) && (p.type !== 'integer' || Number.isInteger(v));
+  if (p.label !== undefined && !str(p.label, 60)) e.push(`${where}.label must be a short string`);
+  if (p.description !== undefined && !str(p.description, 300)) e.push(`${where}.description must be a short string`);
+  if (p.default !== undefined && !fits(p.default)) e.push(`${where}.default must be a ${p.type}`);
+  if (p.enum !== undefined && !(Array.isArray(p.enum) && p.enum.length > 0 && p.enum.length <= 100 && p.enum.every(fits))) e.push(`${where}.enum must list ${p.type} values`);
+  for (const k of ['minimum', 'maximum'] as const) if (p[k] !== undefined && !(typeof p[k] === 'number' && Number.isFinite(p[k]))) e.push(`${where}.${k} must be a number`);
+  if (p.maxLength !== undefined && !(Number.isInteger(p.maxLength) && num(p.maxLength, 1, 100000))) e.push(`${where}.maxLength must be a positive whole number`);
+  if (p.format !== undefined && !(p.type === 'string' && (p.format === 'color' || p.format === 'multiline'))) e.push(`${where}.format must be color or multiline (string properties only)`);
+  return e;
+}
+
+function objectTypeErrors(o: Record<string, unknown>, where: string): string[] {
+  const e: string[] = [];
+  if (!str(o.label, 40)) e.push(`${where}.label is required (at most 40 characters)`);
+  if (o.icon !== undefined && !isPath(o.icon, 4000)) e.push(`${where}.icon must be SVG path data on a 24×24 grid`);
+  if (!num(o.width, 0.5, MAX_MM) || !num(o.height, 0.5, MAX_MM)) e.push(`${where}.width/height (default size, mm) must be between 0.5 and ${MAX_MM}`);
+  if (o.properties !== undefined) {
+    if (!isObj(o.properties)) e.push(`${where}.properties must map property names to schemas`);
+    else {
+      const entries = Object.entries(o.properties);
+      if (entries.length > 50) e.push(`${where}.properties has more than 50 entries`);
+      for (const [k, p] of entries) {
+        if (!PROP_RE.test(k)) e.push(`${where}.properties: "${k}" is not a valid property name`);
+        else if (RESERVED_PROPS.has(k)) e.push(`${where}.properties: "${k}" is a built-in object property`);
+        e.push(...propertyErrors(p, `${where}.properties.${k}`));
+      }
+    }
+  }
+  if (o.print !== undefined && isObj(o.print)) {
+    for (const k of Object.keys(o.print)) if (!(PRINT_LANGUAGES as readonly string[]).includes(k)) e.push(`${where}.print: "${k}" is not a printer language (${PRINT_LANGUAGES.join(', ')})`);
+  }
+  return e;
+}
+
+const CHECKS = {
+  stockPresets: stockErrors, templates: templateErrors, phrases: phraseErrors, themes: themeErrors,
+  symbols: symbolErrors, gs1Ais: gs1AiErrors, objectTypes: objectTypeErrors,
+} as const;
 export type DeclarativePoint = keyof typeof CHECKS;
 export const DECLARATIVE_POINTS = Object.keys(CHECKS) as DeclarativePoint[];
 
@@ -114,6 +208,9 @@ export function declarativeErrors(manifest: PluginManifest): string[] {
   for (const point of DECLARATIVE_POINTS) {
     for (const [i, item] of (c[point] ?? []).entries()) out.push(...CHECKS[point](item, `contributes.${point}[${i}]`));
   }
+  // One plugin must not define an AI twice (it would be ambiguous which length applies).
+  const ais = ((c.gs1Ais ?? []) as { ai?: unknown }[]).map((a) => a.ai);
+  for (const ai of new Set(ais.filter((a, i) => ais.indexOf(a) !== i))) out.push(`contributes.gs1Ais: AI (${String(ai)}) is defined more than once`);
   return out;
 }
 
@@ -123,9 +220,16 @@ export interface DeclarativeContributions {
   templates: { id: string; name: string; description: string; pluginId: string }[];
   phrases: (PluginPhrases & { pluginId: string })[];
   themes: (PluginTheme & { pluginId: string })[];
+  /** Symbols with qualified ids. */
+  symbols: (PluginSymbol & { pluginId: string; pluginVersion: string })[];
+  gs1Ais: (PluginGs1Ai & { pluginId: string; pluginVersion: string })[];
+  /** Object types with qualified `type` (`<pluginId>:<id>`); their renderers come from the plugin's core entry. */
+  objectTypes: (Omit<PluginObjectType, 'id'> & { type: string; pluginId: string; pluginVersion: string; pluginName: string; properties: Record<string, PluginProperty>; print: NonNullable<PluginObjectType['print']> })[];
+  /** Core code entries the browser loads on demand (filled in by the server with a URL). */
+  coreModules: { pluginId: string; version: string; name: string; url: string }[];
 }
 
-export const emptyContributions = (): DeclarativeContributions => ({ stockPresets: [], templates: [], phrases: [], themes: [] });
+export const emptyContributions = (): DeclarativeContributions => ({ stockPresets: [], templates: [], phrases: [], themes: [], symbols: [], gs1Ais: [], objectTypes: [], coreModules: [] });
 
 /** Collect (already validated) declarative contributions of one plugin, qualifying ids. */
 export function collectDeclarative(manifest: PluginManifest, into: DeclarativeContributions = emptyContributions()): DeclarativeContributions {
@@ -137,6 +241,15 @@ export function collectDeclarative(manifest: PluginManifest, into: DeclarativeCo
   }
   for (const p of (c.phrases ?? []) as unknown as PluginPhrases[]) into.phrases.push({ ...p, id: q(p.id), pluginId: manifest.id });
   for (const t of (c.themes ?? []) as unknown as PluginTheme[]) into.themes.push({ ...t, id: q(t.id), pluginId: manifest.id, colors: Object.fromEntries(Object.entries(t.colors).map(([k, v]) => [k, v.trim()])) });
+  const pv = { pluginId: manifest.id, pluginVersion: manifest.version };
+  for (const s of (c.symbols ?? []) as unknown as PluginSymbol[]) into.symbols.push({ id: q(s.id), label: s.label, d: s.d, ...(s.solid ? { solid: true } : {}), ...pv });
+  for (const a of (c.gs1Ais ?? []) as unknown as PluginGs1Ai[]) into.gs1Ais.push({ ...a, ...pv });
+  for (const o of (c.objectTypes ?? []) as unknown as PluginObjectType[]) {
+    into.objectTypes.push({
+      type: q(o.id), label: o.label, ...(o.icon ? { icon: o.icon } : {}), width: o.width, height: o.height,
+      properties: o.properties ?? {}, print: o.print ?? {}, ...pv, pluginName: manifest.displayName,
+    });
+  }
   return into;
 }
 
@@ -144,7 +257,7 @@ export function collectDeclarative(manifest: PluginManifest, into: DeclarativeCo
 export function contributionSummary(manifest: PluginManifest): string[] {
   const names: Record<string, [string, string]> = {
     stockPresets: ['stock preset', 'stock presets'], templates: ['template', 'templates'], phrases: ['translation', 'translations'],
-    themes: ['theme', 'themes'],
+    themes: ['theme', 'themes'], symbols: ['symbol', 'symbols'], gs1Ais: ['GS1 AI', 'GS1 AIs'], objectTypes: ['object type', 'object types'],
   };
   return Object.entries(manifest.contributes ?? {})
     .filter(([, l]) => Array.isArray(l) && l.length)

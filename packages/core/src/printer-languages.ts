@@ -16,7 +16,9 @@ import type { BarcodeObject, LabelDocument, LabelObject, RenderOptions } from '.
 import { interpolate, type InterpolateContext } from './interpolate.js';
 import { mediaSensing, normalizeCopies, normalizeDpi, sheetGrid, toMm } from './units.js';
 import { isKnownSymbology, resolveSymbology } from './symbologies.js';
-import { GS1_AIS } from './gs1.js';
+import { getAi } from './gs1.js';
+import { getObjectType, isBuiltinObjectType, isKnownObjectType, loadedPluginVersion, pluginIdOf, pluginName } from './registry.js';
+import { getSymbol } from './shapes.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { bitmapToEplGW, bitmapToTsplBitmap, bitmapToZplGF } from './encoders.js';
 
@@ -33,6 +35,8 @@ export function needsBitmap(o: LabelObject): boolean {
  */
 export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 'tspl2'): boolean {
   if (needsBitmap(o)) return true;
+  // Plugin objects print as bitmaps only where the plugin says so; elsewhere they are refused.
+  if (!isBuiltinObjectType(o.type)) return getObjectType(o.type)?.print[format] === 'bitmap';
   // A rotated table cannot be drawn cell-by-cell rotated; rasterise it like other rotated graphics.
   if (o.type === 'table' && ((o.rotation ?? 0) % 360 + 360) % 360 !== 0) return true;
   // TSPL/TSPL2 has no native command that encodes bracketed GS1 AI data with the required
@@ -65,7 +69,10 @@ export function bitmapCacheKey(o: LabelObject, dpi: number, format: 'zpl' | 'epl
   const s = JSON.stringify(o);
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = (((h << 5) + h) + s.charCodeAt(i)) >>> 0;
-  return `${o.id}@${dpi}:${format}#${s.length}.${h.toString(36)}`;
+  // Plugin output depends on the plugin's code as well as the object: include its version.
+  const plugin = pluginIdOf(o.type);
+  const pv = plugin ? `|${plugin}@${loadedPluginVersion(plugin) ?? '?'}` : '';
+  return `${o.id}@${dpi}:${format}#${s.length}.${h.toString(36)}${pv}`;
 }
 
 /**
@@ -76,11 +83,43 @@ export function bitmapCacheKey(o: LabelObject, dpi: number, format: 'zpl' | 'epl
  */
 export const OBJECT_TYPES = ['text', 'barcode', 'shape', 'image', 'table', 'symbol'];
 
-/** Visible objects whose type this app does not draw at all (e.g. legacy or mistyped documents). */
-export function unknownObjectTypes(doc: LabelDocument, options: RenderOptions = {}): string[] {
+/**
+ * Why this runtime cannot draw object `o`, or undefined when it can. Plugin objects and plugin
+ * symbols whose plugin is not loaded name the plugin (and the version range the document
+ * recorded in `requires`).
+ */
+export function undrawableReason(o: LabelObject, doc?: LabelDocument): string | undefined {
+  const name = o.name ?? o.id;
+  const needs = (id: string, what: string) => {
+    const range = doc?.requires?.[id];
+    const v = loadedPluginVersion(id);
+    if (v) return `${name} (${what}) is not available: plugin ${pluginName(id)} ${v} is loaded but did not provide it`;
+    return `${name} (${what}) needs plugin ${id}${range && range !== '*' ? ` ${range}` : ''}, which is not installed or enabled`;
+  };
+  if (!isKnownObjectType(o.type)) {
+    const plugin = pluginIdOf(o.type);
+    return plugin ? needs(plugin, `object type '${o.type}'`) : `${name} (unknown object type '${o.type}')`;
+  }
+  if (o.type === 'symbol') {
+    const plugin = pluginIdOf(o.symbol);
+    if (plugin && !getSymbol(o.symbol)) return needs(plugin, `symbol '${o.symbol}'`);
+  }
+  return undefined;
+}
+
+/**
+ * Visible plugin objects/symbols this runtime cannot draw because their plugin is missing.
+ * Exports refuse these (a built-in unknown type keeps its old behaviour: drawn blank, lint warns).
+ */
+export function missingPluginObjects(doc: LabelDocument, options: RenderOptions = {}): string[] {
   return prepare(doc, options).objects
-    .filter((o) => !OBJECT_TYPES.includes(o.type))
-    .map((o) => `${o.name ?? o.id} (unknown object type '${o.type}')`);
+    .filter((o) => pluginIdOf(o.type) || (o.type === 'symbol' && pluginIdOf(o.symbol)))
+    .map((o) => undrawableReason(o, doc)).filter((r): r is string => !!r);
+}
+
+/** Visible objects this app cannot draw (unknown types, or plugin content whose plugin is missing). */
+export function unknownObjectTypes(doc: LabelDocument, options: RenderOptions = {}): string[] {
+  return prepare(doc, options).objects.map((o) => undrawableReason(o, doc)).filter((r): r is string => !!r);
 }
 
 /** BWIPP symbologies with no native command in each printer language (they must never fall back to Code 128). */
@@ -103,7 +142,13 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
   const gaps: string[] = [];
   for (const o of objects) {
     const name = `'${o.name ?? o.id}'`;
-    if (!OBJECT_TYPES.includes(o.type)) gaps.push(`${name} has unknown object type '${o.type}' and is not drawn`);
+    if (!isKnownObjectType(o.type)) gaps.push(`${name} has unknown object type '${o.type}' and is not drawn`);
+    else if (!isBuiltinObjectType(o.type)) {
+      const t = getObjectType(o.type)!;
+      const mode = t.print[format] ?? 'refuse';
+      if (mode === 'refuse') gaps.push(`${name} (${t.label} from ${t.pluginName}) cannot be printed as ${format.toUpperCase()}; the plugin does not support it`);
+      else if (mode === 'native') gaps.push(`${name} (${t.label}) asks for native ${format.toUpperCase()} output, which this OpenLabel does not support for plugin objects yet; the plugin can use bitmap`);
+    }
     if (o.type === 'barcode') {
       const s = resolveSymbology(o.symbology);
       const rot = ((o.rotation ?? 0) % 360 + 360) % 360;
@@ -225,12 +270,11 @@ function gs1Parts(data: string): string[] {
  * delimiter is inserted after each variable-length element string that is followed by
  * another element string (per GS1, and "Use ASCII 06 to delimit variable length fields").
  */
-const GS1_AI_LENGTH = new Map(GS1_AIS.map((a) => [a.ai, a.length]));
 function gs1EplPayload(data: string): string {
   const parts = [...data.matchAll(/\((\d{2,4})\)([^(]*)/g)];
   if (!parts.length) return data;
   return parts.map((m, i) => {
-    const def = GS1_AI_LENGTH.get(m[1]!);
+    const def = getAi(m[1]!)?.length;
     const variable = def === undefined; // unknown AIs are treated as variable (a spare separator is harmless)
     const last = i === parts.length - 1;
     return `${m[1]}${m[2]}${variable && !last ? '\x06' : ''}`;

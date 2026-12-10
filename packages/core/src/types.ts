@@ -296,6 +296,14 @@ export interface LabelDocument {
   form?: FormDef;
   automations?: Automation[];
   security?: DocumentSecurity;
+  /**
+   * Plugins this label needs, `{ pluginId: semverRange }`. Maintained automatically
+   * (`syncRequires`) when plugin objects, symbols or GS1 AIs are used, so another install can
+   * preload them or say exactly what is missing.
+   */
+  requires?: Record<string, string>;
+  /** Per-plugin document data, `{ pluginId: { schemaVersion, ... } }`. */
+  extensions?: Record<string, { schemaVersion: number; [key: string]: unknown }>;
   metadata?: {
     source?: string;
     importedFrom?: string;

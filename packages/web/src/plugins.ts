@@ -1,0 +1,72 @@
+/**
+ * Browser side of the core plugin runtime (Phase 2).
+ *
+ * The server lists what its plugins contribute (`/api/plugins/contributions`). Symbols and GS1
+ * AIs are pure data and register at once; a plugin with a `main.core` entry (object type
+ * renderers) is imported on demand — when a document that needs it is open, its tool is used,
+ * or something renders/exports — through `ensurePluginsFor`, so no plugin code loads before
+ * it is needed. `?safe=1` in the URL skips all plugin code (like the server's --safe-mode).
+ */
+import { CorePluginHost, corePluginData, ensurePluginsFor, missingPlugins, setPluginLoader, type CorePluginData } from '@openlabel/core';
+import type { DeclarativeContributions } from '@openlabel/plugin-api';
+import { useStore } from './store';
+
+const browserSafeMode = (): boolean => new URLSearchParams(location.search).get('safe') === '1';
+
+const host = new CorePluginHost({ version: 'web', apiVersion: 1, runtime: 'browser' }, (id) => ({
+  info: (m) => console.info(`[plugin ${id}]`, m),
+  warn: (m) => console.warn(`[plugin ${id}]`, m),
+  error: (m) => console.error(`[plugin ${id}]`, m),
+}));
+
+let byId = new Map<string, { data: CorePluginData; url?: string }>();
+const loading = new Map<string, Promise<void>>();
+/** Load errors by plugin id, shown in the Plugins dialog and the inspector. */
+export const pluginLoadErrors = new Map<string, string>();
+
+/** Load one plugin's core contributions (and code) into this page; resolves when done or failed. */
+export function loadPlugin(id: string): Promise<void> {
+  const entry = byId.get(id);
+  if (!entry || host.isActive(id)) return Promise.resolve();
+  let p = loading.get(id);
+  if (!p) {
+    p = host.load(entry.data, entry.url ? () => import(/* @vite-ignore */ new URL(entry.url!, location.href).href) : undefined)
+      .then(() => { pluginLoadErrors.delete(id); })
+      .catch((e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        pluginLoadErrors.set(id, msg);
+        loading.delete(id); // allow a retry (e.g. after a network hiccup)
+        useStore.getState().toast(`Plugin ${entry.data.name} could not load: ${msg}`, 'error');
+      });
+    loading.set(id, p);
+  }
+  return p;
+}
+
+/** Called once the contributions are known: registers data-only plugins, installs the loader. */
+export function initPluginRuntime(c: DeclarativeContributions): void {
+  if (browserSafeMode()) return;
+  const urls = new Map(c.coreModules.map((m) => [m.pluginId, m]));
+  const ids = new Set<string>([...c.objectTypes, ...c.symbols, ...c.gs1Ais].map((x) => x.pluginId));
+  for (const m of c.coreModules) ids.add(m.pluginId);
+  const names: Record<string, { version: string; name: string; hasCode: boolean }> = {};
+  for (const id of ids) {
+    const m = urls.get(id);
+    const any = [...c.objectTypes, ...c.symbols, ...c.gs1Ais].find((x) => x.pluginId === id) as { pluginVersion?: string; pluginName?: string } | undefined;
+    names[id] = { version: m?.version ?? any?.pluginVersion ?? '0.0.0', name: m?.name ?? any?.pluginName ?? id, hasCode: !!m };
+  }
+  byId = new Map(corePluginData(c, ids, names).map((d) => [d.id, { data: d, url: urls.get(d.id)?.url }]));
+  setPluginLoader(async (wanted) => { await Promise.all(wanted.map(loadPlugin)); });
+  // Data-only plugins (symbols, GS1 AIs) cost nothing: register them now.
+  for (const [id, e] of byId) if (!e.url) void loadPlugin(id);
+  // Whenever the open label needs a plugin that is not loaded yet, load it (opening a file,
+  // undo, a template, a pasted object…). missingPlugins is a cheap synchronous scan.
+  let last: unknown;
+  const check = (doc: Parameters<typeof missingPlugins>[0]) => {
+    if (doc === last) return;
+    last = doc;
+    if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id))) void ensurePluginsFor(doc);
+  };
+  check(useStore.getState().doc);
+  useStore.subscribe((s) => check(s.doc));
+}

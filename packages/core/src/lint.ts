@@ -10,11 +10,11 @@ import { validateDocument } from './document.js';
 import { conditionError } from './expr.js';
 import { isKnownSymbology, validateBarcodeData } from './symbologies.js';
 import { getSymbol } from './shapes.js';
+import { isKnownObjectType, pluginIdOf } from './registry.js';
 
 export interface LintIssue { level: 'error' | 'warning'; objectId?: string; where: string; message: string }
 export interface LintResult { errors: LintIssue[]; warnings: LintIssue[]; valid: boolean }
 
-const KNOWN_OBJECT_TYPES = ['text', 'barcode', 'shape', 'image', 'table', 'symbol'];
 const EVENTS = ['beforePrint', 'afterPrint', 'onError'];
 const ACTIONS = AUTOMATION_ACTIONS.map((d) => d.type);
 const ACTION_FIELDS: Record<string, string[]> = {
@@ -44,7 +44,10 @@ export function lintDocument(doc: LabelDocument): LintResult {
   for (const o of objects) {
     const id = o.id;
     const where = String(o.name ?? id);
-    if (!KNOWN_OBJECT_TYPES.includes(o.type)) issues.push({ level: 'warning', objectId: id, where, message: `Unknown object type '${o.type}' is not drawn` });
+    if (!isKnownObjectType(o.type)) {
+      const plugin = pluginIdOf(o.type);
+      issues.push({ level: 'warning', objectId: id, where, message: plugin ? `Needs plugin ${plugin} (object type '${o.type}'); it is not drawn or printed without it` : `Unknown object type '${o.type}' is not drawn` });
+    }
     if (typeof o.visible === 'string') condition(o.visible, `${where}.visible`, id);
     for (const [i, rule] of list<{ when?: unknown }>(o.rules).entries()) condition(rule.when, `${where}.rules[${i}].when`, id);
     if (o.type === 'barcode' && !isKnownSymbology(o.symbology)) issues.push({ level: 'warning', objectId: id, where, message: `Unknown symbology '${o.symbology}'` });
@@ -52,7 +55,10 @@ export function lintDocument(doc: LabelDocument): LintResult {
       const err = validateBarcodeData(o.symbology, o.data);
       if (err) issues.push({ level: 'warning', objectId: id, where, message: err });
     }
-    if (o.type === 'symbol' && !getSymbol(o.symbol)) issues.push({ level: 'warning', objectId: id, where, message: `Unknown symbol '${o.symbol}'` });
+    if (o.type === 'symbol' && !getSymbol(o.symbol)) {
+      const plugin = pluginIdOf(o.symbol);
+      issues.push({ level: 'warning', objectId: id, where, message: plugin ? `Needs plugin ${plugin} (symbol '${o.symbol}'); it is not printed without it` : `Unknown symbol '${o.symbol}'` });
+    }
     if (o.type === 'table' && (!Array.isArray(o.cells) || !o.cells.length)) issues.push({ level: 'warning', objectId: id, where, message: 'Table has no cells' });
   }
 

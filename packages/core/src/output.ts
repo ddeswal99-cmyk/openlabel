@@ -5,6 +5,7 @@ import { toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
 import { bitmapCacheKey, needsBitmapFor } from './printer-languages.js';
+import { ensurePluginsFor } from './registry.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { normalizeCopies, normalizeDpi, sheetGrid } from './units.js';
 
@@ -148,6 +149,7 @@ function printerOut(format: PrinterFormat, text: string): string | Buffer {
 }
 
 export async function render(doc: LabelDocument, format: RenderFormat, options: RenderOptions = {}): Promise<string | Buffer> {
+  await ensurePluginsFor(doc);
   if (format === 'png') return renderPNG(doc, options);
   if (format === 'pdf') return renderPDF(doc, options);
   const bin = await renderBinary(doc, format, options);
@@ -177,6 +179,7 @@ export async function renderBatch(
   records: Record<string, unknown>[],
   options: RenderOptions = {},
 ): Promise<string | Buffer> {
+  await ensurePluginsFor(doc);
   const list = records.length ? records : [{}];
   const at = batchOptions(options, list);
   if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
@@ -210,6 +213,7 @@ export async function renderBatch(
 
 /** One PNG per record (an image holds one label, so a batch is several images). */
 export async function renderEachPNG(doc: LabelDocument, records: Record<string, unknown>[], options: RenderOptions = {}): Promise<Buffer[]> {
+  await ensurePluginsFor(doc);
   const list = records.length ? records : [{}];
   const at = batchOptions(options, list);
   const out: Buffer[] = [];

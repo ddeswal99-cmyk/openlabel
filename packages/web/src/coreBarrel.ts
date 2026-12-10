@@ -11,17 +11,23 @@ export { assertDocument, parseDocument, sampleLabel, validateDocument, recordFro
 export { TEMPLATE_LIBRARY, contextFor, effectiveObjects, isObjectVisible } from '../../core/dist/templates.js';
 export { newId } from '../../core/dist/id.js';
 export { toMm, sheetGrid, mediaSensing } from '../../core/dist/units.js';
-export { SHAPE_KINDS, SYMBOL_LIBRARY } from '../../core/dist/shapes.js';
+export { SHAPE_KINDS, SYMBOL_LIBRARY, getSymbol, listSymbols } from '../../core/dist/shapes.js';
 export { SYMBOLOGIES, validateBarcodeData } from '../../core/dist/symbologies.js';
 export { STOCK_PRESETS, applyStock } from '../../core/dist/stock.js';
 export { emptyDocument } from '../../core/dist/types.js';
 export { defaultValues, validateForm } from '../../core/dist/forms.js';
 export { lastStableReading } from '../../core/dist/scale.js';
 export { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1 } from '../../core/dist/encoders.js';
-export { bitmapCacheKey, needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL } from '../../core/dist/printer-languages.js';
+export { bitmapCacheKey, needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL, undrawableReason, unknownObjectTypes } from '../../core/dist/printer-languages.js';
+// Plugin registries: the same module instances the lazily loaded renderer reads.
+export {
+  ensurePluginsFor, getObjectType, isBuiltinObjectType, isKnownObjectType, listObjectTypes, loadedPluginVersion, missingPlugins,
+  objectTypeDefaults, onRegistryChange, pluginIdOf, registryVersion, setPluginLoader, syncRequires,
+} from '../../core/dist/registry.js';
+export { CorePluginHost, corePluginData } from '../../core/dist/plugin-host.js';
 
 export type {
   BarcodeObject, Bitmap1, DataSource, FormDef, FormField, FormValues, ImageObject, InterpolateContext,
   LabelDocument, LabelObject, MediaType, ObjectRule, RenderFormat, RenderOptions, ShapeKind, ShapeObject, Side,
-  StockPreset, SymbolObject, TableObject, TextObject, Unit,
+  StockPreset, SymbolObject, TableObject, TextObject, Unit, PropertySchema, RegisteredObjectType, CorePluginData,
 } from '../../core/dist/index.js';

@@ -565,3 +565,6 @@ input[type='color'] { width: 44px; height: 32px; padding: 2px; border: 1px solid
 .plugin-empty p { margin: 0 0 4px; }
 .plugin-themes { margin-top: 6px; }
 .theme-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 99px; margin-right: 4px; vertical-align: -1px; border: 1px solid var(--border-strong); }
+.badge.full-access { text-transform: none; background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.toolrail-sep { width: 60%; margin: 4px auto; border: 0; border-top: 1px solid var(--border); }
+.plugin-from { font-weight: 400; font-size: 11.5px; }

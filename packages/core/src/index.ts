@@ -20,3 +20,5 @@ export * from './scale.js';
 export * from './encoders.js';
 export * from './render.js';
 export * from './printer-languages.js';
+export * from './registry.js';
+export * from './plugin-host.js';

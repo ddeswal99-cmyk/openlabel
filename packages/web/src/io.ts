@@ -1,4 +1,6 @@
-import { assertDocument, bitmapCacheKey, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
+import { assertDocument, bitmapCacheKey, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, ensurePluginsFor, unknownObjectTypes, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
+
+import { withSvgSize } from './svgSize';
 
 type RenderSvgFn = (doc: LabelDocument, options?: RenderOptions) => string;
 type RendererModule = typeof import('../../core/dist/index.js');
@@ -7,6 +9,16 @@ let rendererPromise: Promise<RendererModule> | undefined;
 const loadRenderer = (): Promise<RendererModule> =>
   (rendererPromise ??= import('../../core/dist/index.js').catch((err: unknown) => { rendererPromise = undefined; throw err; }));
 const loadRenderSVG = (): Promise<RenderSvgFn> => loadRenderer().then((m) => m.renderSVG);
+
+/**
+ * Before any output: load the plugins the label needs (on demand) and refuse objects that still
+ * cannot be drawn — the same rule as server printing, naming the missing plugin.
+ */
+async function assertDrawable(doc: LabelDocument, record: Record<string, unknown>, records?: Record<string, unknown>[]): Promise<void> {
+  await ensurePluginsFor(doc);
+  const unknown = unknownObjectTypes(doc, { record, records });
+  if (unknown.length) throw new Error(unknown.join('; '));
+}
 
 export function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -33,7 +45,7 @@ async function toCanvas(svg: string, dpi: number): Promise<HTMLCanvasElement> {
   // decoded at its intrinsic (96 dpi) size and then stretched onto a 300 dpi canvas is a
   // blurry upscale in every browser, whereas declaring the target size makes the browser
   // rasterise the vectors (and text/barcodes) directly at full resolution.
-  const sized = svg.replace(/<svg ([^>]*?)width="[^"]*"([^>]*?)height="[^"]*"/, `<svg width="${width}" height="${height}"$1$2`);
+  const sized = withSvgSize(svg, width, height);
   const url = URL.createObjectURL(new Blob([sized], { type: 'image/svg+xml' }));
   try {
     const img = new Image();
@@ -99,6 +111,7 @@ export async function buildPrinterBytes(
   doc: LabelDocument, format: PrinterLanguageFormat, record: Record<string, unknown>,
   records?: Record<string, unknown>[], dpi = 203, copies = 1, bitmapCache?: Map<string, Bitmap1>,
 ): Promise<Uint8Array> {
+  await assertDrawable(doc, record, records);
   const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : format === 'tspl2' ? toTSPL2 : toTSPL;
   const gaps = printerLanguageGaps(doc, format, { record, records, dpi });
   if (gaps.length) throw new Error(`${gaps.join('; ')}. Use PDF or PNG.`);
@@ -114,6 +127,7 @@ export async function buildPrinterBytes(
 export async function buildPdfBytes(
   doc: LabelDocument, record: Record<string, unknown>, records?: Record<string, unknown>[], dpi = 300,
 ): Promise<Uint8Array> {
+  await assertDrawable(doc, record, records);
   const renderSVG = await loadRenderSVG();
   const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
   const { PDFDocument } = await import('pdf-lib');
@@ -129,6 +143,7 @@ export async function buildPdfBytes(
 export async function buildPngBytes(
   doc: LabelDocument, record: Record<string, unknown>, records?: Record<string, unknown>[], dpi = 300,
 ): Promise<Uint8Array> {
+  await assertDrawable(doc, record, records);
   const renderSVG = await loadRenderSVG();
   const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
   return new Uint8Array(await (await toBlob(canvas, 'image/png')).arrayBuffer());
@@ -136,6 +151,7 @@ export async function buildPngBytes(
 
 export async function exportDocument(doc: LabelDocument, format: RenderFormat, record: Record<string, unknown>, dpi = 300, records?: Record<string, unknown>[]): Promise<void> {
   const base = slug(doc.name);
+  if (format === 'svg') await assertDrawable(doc, record, records);
   if (format === 'svg') return download(new Blob([ (await loadRenderSVG())(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
   if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
     // Tables are emitted natively; bitmap objects are rasterised here on canvas.

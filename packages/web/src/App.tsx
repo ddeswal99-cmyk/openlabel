@@ -3,11 +3,12 @@ import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
 import { isReloading, loadPluginContributions, readLocal, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
 import { useLanguages, useT } from './i18n';
+import { loadPlugin, startPluginRuntime } from './pluginHooks';
 import { ensureFontFaces } from './fonts';
 import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
 import { Inspector, ObjectPanel } from './components/Inspector';
-import { tools, type ToolId } from './components/tools';
+import { pluginToolId, tools, type ToolId } from './components/tools';
 
 type DialogsModule = typeof import('./components/Dialogs');
 type FormPageComponent = import('preact').FunctionComponent<{ id: string }>;
@@ -28,7 +29,7 @@ export default function App() {
   const theme = useStore((s) => s.theme);
   const pluginTheme = useStore((s) => s.pluginTheme);
   const themes = useStore((s) => s.plugins.themes);
-  useEffect(() => { void loadPluginContributions(); }, []);
+  useEffect(() => { void loadPluginContributions().then(() => startPluginRuntime(useStore.getState().plugins)); }, []);
   // A plugin theme sets its base (light/dark) plus validated colour tokens as inline CSS variables.
   useEffect(() => {
     const root = document.documentElement;
@@ -413,6 +414,7 @@ function TopBar() {
 
 function ToolRail({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) => void }) {
   const tr = useT();
+  const pluginTypes = useStore((s) => s.plugins.objectTypes);
   return (
     <nav class="toolrail" aria-label="Tools">
       {tools.map((t) => (
@@ -421,6 +423,19 @@ function ToolRail({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) => voi
           <span>{tr(t.label)}</span>
         </button>
       ))}
+      {pluginTypes.length > 0 && <hr class="toolrail-sep" />}
+      {pluginTypes.map((pt) => {
+        const id = pluginToolId(pt.type);
+        return (
+          <button key={id} class={`plugin-tool${tool === id ? ' active' : ''}`} title={`${tr(pt.label)} — from ${pt.pluginName}`} aria-label={tr(pt.label)} aria-pressed={tool === id}
+            onClick={() => { loadPlugin(pt.pluginId); setTool(id); }}>
+            <svg class="icon" width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={pt.icon ?? 'M4 4h16v16H4z'} />
+            </svg>
+            <span>{tr(pt.label)}</span>
+          </button>
+        );
+      })}
     </nav>
   );
 }
