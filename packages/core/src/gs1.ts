@@ -175,7 +175,7 @@ export function parseGS1(data: string): Record<string, string> {
   let i = 0;
   while (i < data.length) {
     const candidates = listToAi(data.slice(i));
-    if (!candidates.length) { i++; continue; }
+    if (!candidates.length) throw new Error(`GS1 data does not start a known application identifier at position ${i}: "${data.slice(i, i + 12)}"`);
     const def = candidates[0]!;
     const at = i + def.ai.length;
     let end: number;

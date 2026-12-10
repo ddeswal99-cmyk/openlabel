@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { LabelDocument, RenderOptions } from './types.js';
 import { renderBatch, renderEachPNG } from './output.js';
-import { barcodeErrors } from './render.js';
+import { barcodeErrors, barcodeFits } from './render.js';
 import { printWindows } from './windows.js';
 import { normalizeCopies } from './units.js';
 import { printerLanguageGaps, unknownObjectTypes } from './printer-languages.js';
@@ -35,6 +35,12 @@ export interface PrintOptions extends RenderOptions {
   failover?: PrinterTarget[];
   /** Reject file targets outside this directory (server sandbox). */
   fileRoot?: string;
+  /**
+   * Reserve the starting serial index, invoked only AFTER preflight passes — so a
+   * refused job never burns serials. Used instead of `index` (which stays for reprints
+   * that must reproduce the original serials).
+   */
+  allocateIndex?: () => number;
 }
 
 export interface PrintJobRecord {
@@ -107,6 +113,7 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
   const imageCopies = format === 'png' ? copies : 1;
   if (target.transport === 'tcp') {
     if (!target.host) throw refused('TCP transport requires a host');
+    if (target.port !== undefined && (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535)) throw refused('TCP port must be an integer from 1 to 65535');
     for (const bytes of parts) for (let c = 0; c < imageCopies; c++) await printRawTCP(bytes, target.host, target.port ?? 9100);
     return;
   }
@@ -188,13 +195,17 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
     // Tables print natively and bitmap objects are rasterised by renderBatch; what remains
     // (non-90° rotation) is refused rather than silently dropped.
     for (const [i, record] of records.entries()) {
-      const gaps = printerLanguageGaps(doc, format, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
+      const recOpts = { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length };
+      const gaps = printerLanguageGaps(doc, format, { ...recOpts, barcodeFits: barcodeFits(doc, recOpts) });
       if (gaps.length) throw refused(`Cannot print as ${format.toUpperCase()}: ${gaps.join('; ')}. Use PDF or PNG instead.`);
     }
   }
+  // Preflight passed: only now reserve serials, so refused jobs never burn them.
+  const startIndex = options.index ?? options.allocateIndex?.() ?? 0;
+  const jobRenderOpts = { ...renderOpts, index: startIndex };
   const parts = format === 'png'
-    ? await renderEachPNG(doc, records, renderOpts)
-    : [((d) => (Buffer.isBuffer(d) ? d : format === 'epl' || format === 'tspl' || format === 'tspl2' ? Buffer.from(printerBytes(d)) : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, renderOpts))];
+    ? await renderEachPNG(doc, records, jobRenderOpts)
+    : [((d) => (Buffer.isBuffer(d) ? d : format === 'epl' || format === 'tspl' || format === 'tspl2' ? Buffer.from(printerBytes(d)) : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, jobRenderOpts))];
 
   const errors: string[] = [];
   let refusals = 0;
@@ -216,7 +227,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
         records,
         document: doc,
         targetSpec: target,
-        index: options.index ?? 0,
+        index: startIndex,
         renderedAt: now.toISOString(),
       };
     } catch (e) {

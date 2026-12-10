@@ -23,19 +23,23 @@ function delimitedRows(text: string, delimiter: string): string[][] {
   let row: string[] = [];
   let cur = '';
   let quoted = false;
-  const endRow = () => { row.push(cur); cur = ''; if (row.length > 1 || row[0]!.trim()) rows.push(row); row = []; };
+  // A quote opens a quoted field ONLY at field start; a stray quote mid-field
+  // (e.g. 5" pipe) is literal text, not the start of a quoted section that would
+  // swallow the rest of the file.
+  let fieldStart = true;
+  const endRow = () => { row.push(cur); cur = ''; fieldStart = true; if (row.length > 1 || row[0]!.trim()) rows.push(row); row = []; };
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!;
     if (quoted) {
       if (c === '"') {
         if (text[i + 1] === '"') { cur += '"'; i++; } else quoted = false;
       } else cur += c;
-    } else if (c === '"') quoted = true;
-    else if (c === delimiter) { row.push(cur); cur = ''; }
+    } else if (c === '"' && fieldStart && cur === '') { quoted = true; fieldStart = false; }
+    else if (c === delimiter) { row.push(cur); cur = ''; fieldStart = true; }
     else if (c === '\n' || c === '\r') {
       if (c === '\r' && text[i + 1] === '\n') i++;
       endRow();
-    } else cur += c;
+    } else { cur += c; fieldStart = false; }
   }
   if (cur || row.length) endRow();
   return rows;
@@ -124,6 +128,16 @@ export function stripSqlNoise(sql: string): string {
     // Line comments only (--) here: '#' is a comment solely in MySQL and an operator
     // in PostgreSQL (#>>, #>), so treating it as a comment could hide a second statement.
     if (c === '-' && sql[i + 1] === '-') { while (i < sql.length && sql[i] !== '\n') i++; continue; }
+    if (c === '/' && sql[i + 1] === '*' && sql[i + 2] === '!') {
+      // MySQL conditional comment: the contents EXECUTE on MySQL. Keep them as code
+      // (minus the optional version digits) so the keyword guard sees them; a plain
+      // block comment below is stripped instead.
+      const end = sql.indexOf('*/', i + 3);
+      const innerEnd = end < 0 ? sql.length : end;
+      out += ` ${sql.slice(i + 3, innerEnd).replace(/^\d+/, '')} `;
+      i = end < 0 ? sql.length : end + 2;
+      continue;
+    }
     if (c === '/' && sql[i + 1] === '*') {
       let depth = 1;
       i += 2;
@@ -334,7 +348,11 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
             continue;
           }
           if (!res.ok) throw new Error(`REST source ${source.url} failed: ${res.status}`);
-          parsed = await res.json();
+          // Cap the body: an allow-listed host could otherwise stream unbounded JSON
+          // into memory for the full 10s window.
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength > 10 * 1024 * 1024) throw new Error(`REST source ${source.url} returned more than 10 MB`);
+          parsed = JSON.parse(new TextDecoder().decode(buf));
           break;
         }
       } catch (e) {

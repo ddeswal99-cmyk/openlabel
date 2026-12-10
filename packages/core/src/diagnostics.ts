@@ -42,6 +42,9 @@ export function parseZebraHostStatus(text: string): NonNullable<PrinterStatus['z
 
 /** Connect (and, for ZPL, ask for host status). Always resolves. */
 export function probePrinter(host: string, port = 9100, language: 'zpl' | 'other' = 'zpl', timeoutMs = 4000): Promise<PrinterStatus> {
+  if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return Promise.resolve({ reachable: false, error: 'A valid host and port (1–65535) are required' });
+  }
   return new Promise((resolve) => {
     const started = Date.now();
     let buf = '';

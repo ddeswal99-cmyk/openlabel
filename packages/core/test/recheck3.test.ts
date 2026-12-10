@@ -1,10 +1,14 @@
 /** Regression tests from recheck round 3: render-path barcode refusal, control chars, symbol validation/resolution, lineHeight, EPL 2D sizing, TSPL headers, SQL verbs, dpi cap. */
 import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isValidRange, satisfies } from '@openlabel/plugin-api';
 import {
-  emptyDocument, normalizeDpi, printerLanguageGaps, renderSVG, resolveRecord, unknownObjectTypes, validateDocument,
+  barcodeFits, emptyDocument, normalizeDpi, parseGS1, printerLanguageGaps, renderSVG, resolveRecord, unknownObjectTypes, validateDocument,
   type LabelDocument,
 } from '../src/index.js';
-import { assertSelectOnly, renderText } from '../src/node.js';
+import { assertSelectOnly, parseDelimited as parseDelimitedNode, renderPNG, renderText } from '../src/node.js';
 import { resetRegistries } from '../src/index.js';
 
 afterEach(() => resetRegistries());
@@ -90,10 +94,15 @@ describe('lineHeight below 1', () => {
   });
 });
 
-describe('MaxiCode ZPL orientation', () => {
-  it('rotated MaxiCode carries the ^BD orientation letter; EPL still refuses', () => {
+describe('MaxiCode ZPL mode', () => {
+  it('unrotated MaxiCode uses ^BD4 (whole-data standard mode, matching the canvas encoding)', () => {
+    const doc = docWith([bc({ symbology: 'maxicode', data: 'MaxiCode sample' })]);
+    expect(renderText(doc, 'zpl')).toContain('^BD4');
+  });
+  it('rotated MaxiCode refuses on ZPL too (^BD has no orientation parameter)', () => {
     const doc = docWith([bc({ symbology: 'maxicode', data: 'MaxiCode sample', rotation: 90 })]);
-    expect(renderText(doc, 'zpl')).toContain('^BD2,R');
+    expect(printerLanguageGaps(doc, 'zpl')[0]).toMatch(/rotation is not supported/);
+    expect(() => renderText(doc, 'zpl')).toThrow(/rotation is not supported/);
     expect(printerLanguageGaps(doc, 'epl')[0]).toMatch(/rotation is not supported/);
   });
 });
@@ -163,5 +172,71 @@ describe('dpi ceiling', () => {
     expect(normalizeDpi(999999999)).toBe(4800);
     expect(normalizeDpi(203)).toBe(203);
     expect(normalizeDpi(undefined, 96)).toBe(96);
+  });
+});
+
+describe('recheck round 4', () => {
+  it('CSV: a stray quote mid-field is literal, not a quoted-section start', () => {
+    const rows = parseDelimitedNode('a,b\n5" pipe,ok\nplain,2', ',');
+    expect(rows).toEqual([{ a: '5" pipe', b: 'ok' }, { a: 'plain', b: '2' }]);
+    // A quote at field start still opens a quoted field.
+    expect(parseDelimitedNode('a,b\n"x,y",2', ',')).toEqual([{ a: 'x,y', b: '2' }]);
+  });
+
+  it('SQL guard sees through MySQL conditional comments', () => {
+    expect(() => assertSelectOnly("SELECT a /*! INTO OUTFILE '/tmp/pwn' */ FROM t")).toThrow(/must be a SELECT/);
+    expect(() => assertSelectOnly('SELECT a /*!50000 , b */ FROM t')).not.toThrow();
+  });
+
+  it('semver: empty ranges and empty alternatives are invalid, never match-all', () => {
+    expect(isValidRange('')).toBe(false);
+    expect(satisfies('9.9.9', '')).toBe(false);
+    expect(isValidRange('>=2.0.0 ||')).toBe(false);
+    expect(satisfies('1.0.0', '>=2.0.0 ||')).toBe(false);
+    expect(satisfies('1.2.3', '^1.0.0')).toBe(true);
+  });
+
+  it('parseGS1 refuses leading garbage instead of silently skipping to an AI', () => {
+    expect(() => parseGS1('GARBAGE0109501101530003')).toThrow(/application identifier/);
+    expect(parseGS1('0109501101530003')).toEqual({ '01': '09501101530003' });
+  });
+
+  it('deeply nested documents fail validation cleanly (400-class), not a stack overflow', () => {
+    let deep: unknown = { v: 1 };
+    for (let i = 0; i < 5000; i++) deep = { x: deep };
+    const doc = { ...emptyDocument('Deep'), metadata: deep } as LabelDocument;
+    expect(validateDocument(doc).join(';')).toMatch(/nested too deeply/);
+  });
+
+  it('barcode wider than its box at 1-dot modules is refused for printer formats', () => {
+    const doc = docWith([bc({ symbology: 'code128', data: 'A'.repeat(46), width: 10, height: 10 })]);
+    const fits = barcodeFits(doc, {});
+    expect(printerLanguageGaps(doc, 'zpl', { barcodeFits: fits }).join(';')).toMatch(/does not fit its box/);
+    expect(() => renderText(doc, 'zpl')).toThrow(/does not fit its box/);
+  });
+
+  it('the server rasterizer refuses local image paths in documents (no file disclosure)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ol-img-'));
+    try {
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+      const secret = join(dir, 'secret.png');
+      writeFileSync(secret, png);
+      const doc = docWith([{ id: 'im', type: 'image', x: 1, y: 1, width: 20, height: 20, unit: 'mm', src: secret, name: 'Img' } as LabelDocument['objects'][number]]);
+      await expect(renderPNG(doc, {})).rejects.toThrow(/local path/);
+      const ok = docWith([{ id: 'im', type: 'image', x: 1, y: 1, width: 20, height: 20, unit: 'mm', src: `data:image/png;base64,${png.toString('base64')}`, name: 'Img' } as LabelDocument['objects'][number]]);
+      await expect(renderPNG(ok, {})).resolves.toBeInstanceOf(Buffer);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('negative line spacing refuses for aligned single-line ZPL text too', () => {
+    const doc = docWith([{
+      id: 't1', type: 'text', x: 5, y: 5, width: 60, height: 10, unit: 'mm', text: 'Hello', fontSize: 10, lineHeight: 0.5, align: 'center', name: 'T',
+    } as LabelDocument['objects'][number]]);
+    expect(printerLanguageGaps(doc, 'zpl')[0]).toMatch(/negative ZPL line spacing/);
+  });
+
+  it('GS1 element values may contain ) (only ( starts a new AI)', () => {
+    const doc = docWith([bc({ symbology: 'gs1-128', data: '(01)09501101530003(10)A)B' })]);
+    expect(printerLanguageGaps(doc, 'zpl').join(';')).not.toMatch(/not well-formed GS1/);
   });
 });

@@ -98,13 +98,23 @@ export function addFontDir(dir: string): void {
 
 export interface FontInfo { family: string; file: string; custom: boolean }
 
+const familyCache = new Map<string, { key: string; family?: string }>();
+
 /** Families available for rendering (custom first), read from the font files themselves. */
 export function listFonts(customDir?: string): FontInfo[] {
   const seen = new Set<string>();
   const out: FontInfo[] = [];
   for (const file of labelFontFiles()) {
     let family: string | undefined;
-    try { family = fontFamilyOf(readFileSyncImpl(file)); } catch { continue; }
+    try {
+      // Cache by (size, mtime): identity is stat-only, so repeat listings don't re-read
+      // every font file (the endpoint is viewer-accessible; that was a cheap CPU sink).
+      const st = statSync(file);
+      const key = `${st.size}:${st.mtimeMs}`;
+      const hit = familyCache.get(file);
+      if (hit && hit.key === key) family = hit.family;
+      else { family = fontFamilyOf(readFileSyncImpl(file)); familyCache.set(file, { key, family }); }
+    } catch { continue; }
     if (!family) continue;
     const custom = !!customDir && file.startsWith(customDir);
     const key = family.toLowerCase();

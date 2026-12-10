@@ -67,19 +67,20 @@ export const sha256 = (data: string | Uint8Array): string => createHash('sha256'
 /** Stable JSON (sorted keys) so a document hash does not depend on key order. */
 export function canonicalJson(value: unknown): string {
   const seen = new Set<object>();
-  const enc = (v: unknown): string => {
+  const enc = (v: unknown, depth = 0): string => {
+    if (depth > 200) throw new TypeError('canonicalJson: structure nested too deeply');
     if (typeof v === 'bigint') throw new TypeError('canonicalJson: BigInt is not JSON-serializable');
     if (Array.isArray(v)) {
       if (seen.has(v)) throw new TypeError('canonicalJson: circular structure is not JSON-serializable');
       seen.add(v);
-      try { return `[${v.map(enc).join(',')}]`; } finally { seen.delete(v); }
+      try { return `[${v.map((x) => enc(x, depth + 1)).join(',')}]`; } finally { seen.delete(v); }
     }
     if (v && typeof v === 'object') {
       if (seen.has(v)) throw new TypeError('canonicalJson: circular structure is not JSON-serializable');
       seen.add(v);
       try {
         const o = v as Record<string, unknown>;
-        return `{${Object.keys(o).sort().filter((k) => o[k] !== undefined).map((k) => `${JSON.stringify(k)}:${enc(o[k])}`).join(',')}}`;
+        return `{${Object.keys(o).sort().filter((k) => o[k] !== undefined).map((k) => `${JSON.stringify(k)}:${enc(o[k], depth + 1)}`).join(',')}}`;
       } finally { seen.delete(v); }
     }
     return JSON.stringify(v) ?? 'null';
@@ -115,7 +116,7 @@ export class AuditLog {
   private head = GENESIS;
   private seq = 0;
 
-  constructor(private limit = 5000, initial: AuditEntry[] = [], private onAppend?: (e: AuditEntry) => void, private beforeRecord?: () => void) {
+  constructor(private limit = 5000, initial: AuditEntry[] = [], private onAppend?: (e: AuditEntry) => void, private beforeRecord?: () => void, private lock?: () => void, private unlock?: () => void) {
     this.seed(initial);
   }
 
@@ -125,25 +126,45 @@ export class AuditLog {
     // continues past the largest retained seq so numbers are never reused.
     const valid = (initial ?? []).filter((e) => !!e && Number.isFinite(e.seq) && typeof e.hash === 'string' && typeof e.prev === 'string');
     const kept = this.limit > 0 ? valid.slice(-this.limit) : [];
-    this.entries = kept.map((e) => ({ ...e }));
-    this.head = kept.length ? kept[kept.length - 1]!.hash : GENESIS;
-    this.seq = valid.length ? Math.max(...valid.map((e) => e.seq)) : 0;
+    let entries = kept.map((e) => ({ ...e }));
+    let head = kept.length ? kept[kept.length - 1]!.hash : GENESIS;
+    let seq = valid.length ? Math.max(...valid.map((e) => e.seq)) : 0;
+    // Preserve in-memory entries that never reached disk (a failed append is
+    // best-effort by design) when they chain directly onto the file head — reseeding
+    // from disk alone would silently drop them and reuse their sequence numbers.
+    const tail = this.entries.filter((e) => e.seq > seq);
+    if (tail.length && tail[0]!.prev === head) {
+      entries = [...entries, ...tail.map((e) => ({ ...e }))];
+      head = tail[tail.length - 1]!.hash;
+      seq = tail[tail.length - 1]!.seq;
+    }
+    this.entries = this.limit > 0 ? entries.slice(-this.limit) : [];
+    this.head = head;
+    this.seq = seq;
   }
 
   record(entry: Omit<AuditEntry, 'at' | 'seq' | 'prev' | 'hash'>): AuditEntry {
-    // Another process (the CLI) may have appended since this log was seeded: re-read
-    // the tail first so seq/head continue the on-disk chain instead of forking it.
-    this.beforeRecord?.();
-    const base = { seq: this.seq + 1, at: new Date().toISOString(), ...entry, prev: this.head };
-    const full: AuditEntry = { ...base, hash: entryHash(base) };
-    // Persist first: if onAppend fails, nothing is committed in memory either (no
-    // half-committed entry, no consumed sequence number, chain stays intact).
-    this.onAppend?.({ ...full });
-    this.seq = full.seq;
-    this.head = full.hash;
-    this.entries.push(full);
-    if (this.entries.length > this.limit) this.entries.splice(0, this.entries.length - this.limit);
-    return { ...full };
+    // The reseed→hash→append sequence runs under the caller's lock (when provided):
+    // two processes sharing one audit file must not interleave inside that window
+    // and fork the chain with duplicate sequence numbers.
+    this.lock?.();
+    try {
+      // Another process (the CLI) may have appended since this log was seeded: re-read
+      // the tail first so seq/head continue the on-disk chain instead of forking it.
+      this.beforeRecord?.();
+      const base = { seq: this.seq + 1, at: new Date().toISOString(), ...entry, prev: this.head };
+      const full: AuditEntry = { ...base, hash: entryHash(base) };
+      // Persist first: if onAppend fails, nothing is committed in memory either (no
+      // half-committed entry, no consumed sequence number, chain stays intact).
+      this.onAppend?.({ ...full });
+      this.seq = full.seq;
+      this.head = full.hash;
+      this.entries.push(full);
+      if (this.entries.length > this.limit) this.entries.splice(0, this.entries.length - this.limit);
+      return { ...full };
+    } finally {
+      this.unlock?.();
+    }
   }
 
   list(limit = 100): AuditEntry[] {

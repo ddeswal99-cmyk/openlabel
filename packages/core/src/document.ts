@@ -117,6 +117,19 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
 export function validateDocument(doc: LabelDocument): string[] {
   const errors: string[] = [];
   if (!isObj(doc)) return ['Document must be an object'];
+  {
+    // Bound nesting before any recursive walk/hash below: metadata/extensions are
+    // free-form JSON and a 5000-deep nest otherwise overflows the stack (500, not 400).
+    const stack: [unknown, number][] = [[doc, 0]];
+    let tooDeep = false;
+    while (stack.length && !tooDeep) {
+      const [v, d] = stack.pop()!;
+      if (d > 64) { tooDeep = true; break; }
+      if (Array.isArray(v)) for (const x of v) stack.push([x, d + 1]);
+      else if (v && typeof v === 'object') for (const x of Object.values(v)) stack.push([x, d + 1]);
+    }
+    if (tooDeep) errors.push('Document is nested too deeply (max 64 levels)');
+  }
   if (doc.schema !== 'openlabel/1') errors.push(`Unsupported schema: ${String(doc.schema)}`);
   if (typeof doc.id !== 'string' || !doc.id) errors.push('id must be a non-empty string');
   if (typeof doc.name !== 'string') errors.push('name must be a string');

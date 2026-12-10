@@ -88,6 +88,9 @@ export function parseRange(range: string): Comparator[][] | null {
   if (typeof range !== 'string' || range.length > 256) return null;
   const sets: Comparator[][] = [];
   for (const alt of range.split('||')) {
+    // An empty alternative ('' overall, or a trailing '||') is malformed, not '*':
+    // accepting it would make a blank required range match every version.
+    if (!alt.trim()) return null;
     const parts = alt.trim().replace(/(<=|>=|<|>|=|\^|~)\s+/g, '$1').split(/\s+/).filter(Boolean);
     if (parts.includes('-')) return null; // hyphen ranges unsupported
     const set: Comparator[] = [];

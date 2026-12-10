@@ -18,18 +18,19 @@ const pdfLib = () => import('pdf-lib');
 export type { RenderFormat };
 
 export function renderText(doc: LabelDocument, format: RenderFormat, options: RenderOptions = {}): string {
+  // Native barcodes are sized like the designer draws them (see RenderOptions.barcodeFits).
+  const fitted = (): RenderOptions => (options.barcodeFits ? options : { ...options, barcodeFits: barcodeFits(doc, options) });
   // Printer languages refuse what they cannot reproduce faithfully — in every entry
   // point (render/renderBatch/print), not just printLabel.
   if ((PRINTER_FORMATS as readonly string[]).includes(format)) {
-    const gaps = printerLanguageGaps(doc, format as PrinterFormat, options);
+    const fo = fitted();
+    const gaps = printerLanguageGaps(doc, format as PrinterFormat, fo);
     if (gaps.length) throw new Error(`Cannot render as ${format.toUpperCase()}: ${gaps.join('; ')}`);
     // Encodability is format-independent: invalid barcode data must refuse here too,
     // not only in printLabel — otherwise /api/render and the CLI ship it to the printer.
-    const bad = barcodeErrors(doc, options);
+    const bad = barcodeErrors(doc, fo);
     if (bad.length) throw new Error(`Cannot render as ${format.toUpperCase()}: ${bad.join('; ')}`);
   }
-  // Native barcodes are sized like the designer draws them (see RenderOptions.barcodeFits).
-  const fitted = (): RenderOptions => (options.barcodeFits ? options : { ...options, barcodeFits: barcodeFits(doc, options) });
   switch (format) {
     case 'svg': return renderSVG(doc, options);
     case 'zpl': return toZPL(doc, fitted());
@@ -55,6 +56,16 @@ async function rasterize(doc: LabelDocument, options: RenderOptions) {
     throw new Error(`Output would be ${w}×${h} pixels (limit ${MAX_RASTER_PIXELS}); lower the dpi`);
   }
   const svg = renderSVG(doc, { ...options, dpi: 96 });
+  // Sandbox: resvg happily loads LOCAL files named by <image href> (absolute paths,
+  // relative paths, file: URLs) — a document could exfiltrate any readable image on
+  // the server into a PNG/PDF. Refuse local references outright; data: URLs (the
+  // designer's embedded images) and http(s): (which resvg cannot fetch, rendering
+  // blank — the known server-side limitation) are the only allowed hrefs.
+  for (const m of svg.matchAll(/<image\b[^>]*\bhref="([^"]+)"/g)) {
+    const href = m[1]!;
+    if (/^(data:|https?:\/\/)/i.test(href)) continue;
+    throw new Error(`Cannot rasterise: image source "${href}" is a local path. Embed the image in the label (data URL) instead.`);
+  }
   const fontFiles = labelFontFiles();
   const r = new (await Resvg())(svg, {
     fitTo: { mode: 'zoom', value: dpi / 96 },
