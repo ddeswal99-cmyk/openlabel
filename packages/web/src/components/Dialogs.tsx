@@ -205,7 +205,9 @@ export function PrintDialog() {
     const c = saved('openlabel:print', {
       transport: 'tcp' as Transport, format: 'zpl' as PFormat, host: '', port: 9100, printer: '', path: '', backup: '', dpi: 203,
     });
-    return { ...c, transport: normalizeTransportId(String(c.transport)) };
+    // The label's own printer resolution (page settings) wins: stretched barcodes are previewed at it.
+    const pageDpi = useStore.getState().doc.page.printer?.dpi;
+    return { ...c, transport: normalizeTransportId(String(c.transport)), ...(pageDpi ? { dpi: pageDpi } : {}) };
   });
   const [copies, setCopies] = useState(1);
   const [scope, setScope] = useState<'current' | 'all' | 'source'>('current');

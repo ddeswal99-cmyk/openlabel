@@ -12,7 +12,7 @@
  * EPL, `BITMAP` for TSPL). EPL/TSPL strings are byte-strings: text is UTF-8 byte-encoded and
  * bitmap payloads are raw bytes mapped to latin1 code points — send them with `printerBytes`.
  */
-import type { BarcodeFit, BarcodeObject, Bitmap1, LabelDocument, LabelObject, RenderOptions, TextObject } from './types.js';
+import type { BarcodeFit, BarcodeObject, Bitmap1, LabelDocument, LabelObject, PageDef, RenderOptions, TextObject } from './types.js';
 import { interpolate, type InterpolateContext } from './interpolate.js';
 import { mediaSensing, normalizeCopies, normalizeDpi, sheetGrid, toMm } from './units.js';
 import { isKnownSymbology, resolveSymbology } from './symbologies.js';
@@ -32,11 +32,31 @@ export function needsBitmap(o: LabelObject): boolean {
 }
 
 /**
+ * Text and tables set in a TrueType/system font print as a bitmap of the designer's own
+ * rendering (BarTender's default), because no printer has that font: the native fallback
+ * (TSPL font "3" in whole 24-dot steps, ZPL's condensed ^A0, EPL's nearest resident font)
+ * prints visibly smaller/narrower than the canvas. Printer-resident fonts stay native, and
+ * `page.printer.nativeText` opts back into substitution for speed.
+ */
+export function textAsBitmap(o: LabelObject, page?: PageDef): boolean {
+  if (page?.printer?.nativeText) return false;
+  if (o.type === 'text') return !printerFontFor(o.fontFamily);
+  if (o.type === 'table') {
+    if (!printerFontFor(o.fontFamily)) return true;
+    for (let r = 0; r < o.rows; r++) for (let c = 0; c < o.columns; c++) {
+      if (!printerFontFor(resolveTableCell(o, r, c).fontFamily)) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Whether `format` needs object `o` rasterised: on top of the universally-bitmapped objects,
  * EPL has no ellipse or rounded-rectangle command, and TSPL's ELLIPSE draws an outline only.
  */
-export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 'tspl2'): boolean {
+export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', page?: PageDef): boolean {
   if (needsBitmap(o)) return true;
+  if (textAsBitmap(o, page)) return true;
   // Plugin objects print as bitmaps only where the plugin says so; elsewhere they are refused.
   if (!isBuiltinObjectType(o.type)) return getObjectType(o.type)?.print[format] === 'bitmap';
   // A rotated table cannot be drawn cell-by-cell rotated; rasterise it like other rotated graphics.
@@ -52,6 +72,12 @@ export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 
   if (format === 'epl') return o.shape === 'ellipse' || (o.shape === 'rect' && (o.radius ?? 0) > 0);
   if (format === 'tspl' || format === 'tspl2') return o.shape === 'ellipse' && !!o.fill && o.fill !== 'none';
   return false;
+}
+
+/** Whether an object's raster should be error-diffused when reduced to 1 bit: photos yes;
+ *  text, barcodes, tables and line art threshold cleanly (dithering speckles their edges). */
+export function ditherBitmapFor(o: LabelObject): boolean {
+  return o.type === 'image' || !isBuiltinObjectType(o.type);
 }
 
 /**
@@ -259,7 +285,10 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
         gaps.push(`${name} (${s.label}) rotation is not supported by ${format.toUpperCase()} MAXICODE`);
       }
     }
-    if (o.type === 'text') {
+    // Objects that go out as a bitmap of the canvas rendering have none of the native
+    // text/table limitations below.
+    const asBitmap = bitmapsSupported && needsBitmapFor(o, format, doc.page);
+    if (o.type === 'text' && !asBitmap) {
       const pf = printerFontFor(o.fontFamily);
       if (pf) {
         const pfText = applyTextTransform(interpolate(o.text, ctx), o.transform);
@@ -267,7 +296,7 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
         if (pf.uppercaseOnly && format !== 'epl' && /[a-z]/.test(pfText.replace(/\{[^}]*\}/g, ''))) gaps.push(`${name} uses ${pf.family}, an uppercase-only font — lowercase letters cannot be printed in it`);
       }
     }
-    if (o.type === 'table') {
+    if (o.type === 'table' && !asBitmap) {
       outer2: for (let r = 0; r < o.rows; r++) for (let c = 0; c < o.columns; c++) {
         const pf = printerFontFor(resolveTableCell(o, r, c).fontFamily);
         if (!pf) continue;
@@ -276,30 +305,30 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
         if (pf.uppercaseOnly && format !== 'epl' && /[a-z]/.test(raw.replace(/\{[^}]*\}/g, ''))) { gaps.push(`${name} cell R${r + 1}C${c + 1} uses ${pf.family}, an uppercase-only font — lowercase letters cannot be printed in it`); break outer2; }
       }
     }
-    if (o.type === 'text' && format === 'epl') {
+    if (o.type === 'text' && !asBitmap && format === 'epl') {
       // EPL's A command anchors text at its top-left; there is no justification or
       // word-wrap command, so aligned/wrapped text would print in the wrong place.
       if ((o.align ?? 'left') !== 'left') gaps.push(`${name} (text alignment) cannot be reproduced by EPL; use PDF or PNG`);
       else if (o.wrap) gaps.push(`${name} (wrapped text) cannot be reproduced by EPL; use PDF or PNG`);
     }
-    if (o.type === 'text' && (format === 'zpl' || format === 'epl')) {
+    if (o.type === 'text' && !asBitmap && (format === 'zpl' || format === 'epl')) {
       const info = textBlockInfo(o, ctx, normalizeDpi(options.dpi, 203));
       if (o.shrinkToFit && !info.fits) gaps.push(`${name} (shrink-to-fit) cannot be reproduced by ${format.toUpperCase()}; use PDF or PNG`);
       if (format === 'zpl' && o.wrap && info.lines > info.maxLines) gaps.push(`${name} (wrapped text) overflows its box; ZPL would truncate the extra lines`);
     }
-    if (o.type === 'text' && ((o.lineHeight ?? 1.2) < 1)) {
+    if (o.type === 'text' && !asBitmap && ((o.lineHeight ?? 1.2) < 1)) {
       // ZPL ^FB line spacing and TSPL BLOCK space go negative below lineHeight 1;
       // EPL's pitch stays a positive dot count, so only those two refuse.
       if (format === 'zpl' && (o.wrap || (o.align ?? 'left') !== 'left' || textBlockInfo(o, ctx, normalizeDpi(options.dpi, 203)).lines > 1)) gaps.push(`${name} (lineHeight ${o.lineHeight}) would need negative ZPL line spacing`);
       else if ((format === 'tspl' || format === 'tspl2') && (o.wrap || o.shrinkToFit)) gaps.push(`${name} (lineHeight ${o.lineHeight}) would need negative TSPL line spacing`);
     }
-    if (o.type === 'shape' && (o.shape === 'rect' || o.shape === 'ellipse' || o.shape === 'line') && o.lineStyle && o.lineStyle !== 'solid' && o.stroke !== 'none' && !(needsBitmapFor(o, format) && (options.bitmaps as Record<string, unknown> | undefined)?.[o.id])) {
+    if (o.type === 'shape' && (o.shape === 'rect' || o.shape === 'ellipse' || o.shape === 'line') && o.lineStyle && o.lineStyle !== 'solid' && o.stroke !== 'none' && !(needsBitmapFor(o, format, doc.page) && (options.bitmaps as Record<string, unknown> | undefined)?.[o.id])) {
       gaps.push(`${name} (${o.lineStyle} outline) cannot be drawn by ${format.toUpperCase()}; preset shapes are rasterised with their dashing`);
     }
     if (o.type === 'shape' && o.shape === 'line' && format === 'zpl' && (o.x2 !== undefined || o.y2 !== undefined) && !(zplLineEndpoint(o) && ((o.rotation ?? 0) % 360 + 360) % 360 === 0)) {
       gaps.push(`${name} (line to a custom endpoint) cannot be drawn by ZPL; ^GD only connects box corners`);
     }
-    if (o.type === 'table' && format === 'epl') {
+    if (o.type === 'table' && !asBitmap && format === 'epl') {
       // EPL A-text anchors at its top-left: only left-aligned cells can be placed faithfully.
       outer: for (let r = 0; r < o.rows; r++) for (let c = 0; c < o.columns; c++) {
         if (resolveTableCell(o, r, c).align !== 'left') { gaps.push(`${name} (cell alignment) cannot be reproduced by EPL; use ZPL, TSPL2, PDF or PNG`); break outer; }
@@ -312,7 +341,7 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
       // Filled rects invert via LW and text via its R flag; EPL has no reverse for
       // barcode fields or outline-only shapes/lines.
       if (o.type === 'barcode') gaps.push(`${name} (inverted barcode) cannot be reproduced by EPL; use PDF or PNG`);
-      else if (o.type === 'shape' && !(o.shape === 'rect' && o.fill && o.fill !== 'none') && needsBitmapFor(o, format) === false) {
+      else if (o.type === 'shape' && !(o.shape === 'rect' && o.fill && o.fill !== 'none') && needsBitmapFor(o, format, doc.page) === false) {
         gaps.push(`${name} (inverted outline) cannot be reproduced by EPL; use PDF or PNG`);
       }
     }
@@ -322,8 +351,8 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
         gaps.push(`${name} (rotated diagonal line) cannot be drawn in ${format.toUpperCase()}`);
       }
     }
-    if (needsBitmapFor(o, format) && !bitmapsSupported) gaps.push(`${name} (${o.type}${o.type === 'shape' ? ` ${o.shape}` : ''}) needs a bitmap, which ${format.toUpperCase()} output does not include`);
-    if (typeof o.rotation === 'number' && o.rotation % 90 !== 0 && !(bitmapsSupported && needsBitmapFor(o, format))) gaps.push(`${name} has rotation ${o.rotation}°; ${format.toUpperCase()} supports only multiples of 90° (bitmap objects are rasterised rotated)`);
+    if (needsBitmapFor(o, format, doc.page) && !bitmapsSupported) gaps.push(`${name} (${o.type}${o.type === 'shape' ? ` ${o.shape}` : ''}) needs a bitmap, which ${format.toUpperCase()} output does not include`);
+    if (typeof o.rotation === 'number' && o.rotation % 90 !== 0 && !asBitmap) gaps.push(`${name} has rotation ${o.rotation}°; ${format.toUpperCase()} supports only multiples of 90° (bitmap objects are rasterised rotated)`);
   }
   return gaps;
 }
@@ -392,6 +421,19 @@ function linearPlacement(
 ): { x: number; y: number; module: number; barH: number } {
   const fit = options.barcodeFits?.[o.id];
   if (!fit || fit.modules <= 0) return { x, y, module: fallbackModule, barH: Math.max(10, h - textH) };
+  if (o.stretch) {
+    // Stretched: the X dimension is the widest whole-dot module that fits the box width
+    // (bars and spaces widen together), bars take the box height minus the caption band —
+    // the same geometry the canvas previews (render.ts stretchedLinear).
+    const dpiS = normalizeDpi(options.dpi, 203);
+    const qS = o.quietZone && o.quietZone > 0 ? dots(o.quietZone, dpiS) : 0;
+    const module = stretchModule(fit.modules, Math.max(0, w - 2 * qS), maxModule);
+    const band = o.humanReadable ? captionBandDots(o, dpiS) : 0;
+    const barH = Math.max(10, h - band);
+    const rotS = ((o.rotation ?? 0) % 360 + 360) % 360;
+    if (rotS !== 0) return { x, y, module, barH };
+    return { x: x + qS + Math.max(0, Math.round((w - 2 * qS - fit.modules * module) / 2)), y, module, barH };
+  }
   const k = Math.min(w / fit.viewWidth, h / fit.viewHeight); // dots per viewBox unit
   const ideal = (k * fit.barsWidth) / fit.modules;
   // quietZone (mm) is reserved inside the box: the bars fit the remaining width and sit inset.
@@ -407,6 +449,27 @@ function linearPlacement(
     module, barH,
   };
 }
+
+/** Whole-dot X dimension for a stretched linear barcode: as wide as the box allows (1..max). */
+export function stretchModule(modules: number, availDots: number, maxModule = 10): number {
+  return Math.max(1, Math.min(maxModule, Math.floor(availDots / Math.max(1, modules))));
+}
+
+/** Height in dots of a stretched barcode's human-readable band (font size + 25%). */
+function captionBandDots(o: BarcodeObject, dpi: number): number {
+  return Math.round((((o.fontSize ?? 8) * 25.4) / 72) * 1.25 / 25.4 * dpi);
+}
+
+/**
+ * Wide:narrow ratio of the two-width symbologies as the canvas (bwip-js) encodes them —
+ * measured from bwip's bar/space widths. The printer must use the same ratio or the
+ * printed symbol is narrower/wider than designed (TSPL's fixed 2:1 shrank Code 39).
+ */
+const TWO_WIDTH_RATIO: Record<string, number> = {
+  code39: 3, code39ext: 3, rationalizedCodabar: 3, industrial2of5: 3, code11: 3, matrix2of5: 3, code32: 3,
+  interleaved2of5: 2, itf14: 2, msi: 2,
+};
+export const wideRatio = (bwip: string, fallback: number): number => TWO_WIDTH_RATIO[bwip] ?? fallback;
 
 /** Dots of padding buildBitmaps adds around a stroked shape/symbol solo raster (stroke is centred on the path, so half of it falls outside the box). */
 export function bitmapPadDots(o: LabelObject, dpi: number): number {
@@ -790,7 +853,7 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
             const big = oversized2dBitmap(o, options.barcodeFits?.[o.id], w, h, qDots(o, dpi), cap);
             if (big) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, big, true); out.push(`^FO${bx},${by}${reverse}${bitmapToZplGF(big)}^FS`); break; }
           }
-          out.push(`^BY${module},3,${p?.barH ?? h}`, ...zplBarcode(o, is2d ? x : (p?.x ?? x), is2d ? y : (p?.y ?? y), w, h, data, module, p?.barH, options.barcodeFits?.[o.id], qDots(o, dpi)).map((l) => l.replace('^FD', `${reverse}^FD`)));
+          out.push(`^BY${module},${wideRatio(resolveSymbology(o.symbology).bwip, 3)},${p?.barH ?? h}`, ...zplBarcode(o, is2d ? x : (p?.x ?? x), is2d ? y : (p?.y ?? y), w, h, data, module, p?.barH, options.barcodeFits?.[o.id], qDots(o, dpi)).map((l) => l.replace('^FD', `${reverse}^FD`)));
           break;
         }
         case 'shape': {
@@ -943,7 +1006,7 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         const payload = s.gs1 ? gs1EplPayload(data) : data;
         // Without a fit, `h` (full box) stays the bar height as before.
         const p = options.barcodeFits?.[o.id] ? linearPlacement(o, options, x, y, w, h, narrow, 0) : { x, y, module: narrow, barH: h };
-        out.push(`B${p.x},${p.y},${r},${type[s.bwip] ?? '1'},${p.module},${p.module * 3},${p.barH},${o.humanReadable ? 'B' : 'N'},${s.gs1 ? eplQuoteGs1(payload) : eplQuote(payload)}`);
+        out.push(`B${p.x},${p.y},${r},${type[s.bwip] ?? '1'},${p.module},${p.module * wideRatio(s.bwip, 3)},${p.barH},${o.humanReadable ? 'B' : 'N'},${s.gs1 ? eplQuoteGs1(payload) : eplQuote(payload)}`);
       } else if (o.type === 'shape') {
         const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));
         const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);
@@ -1150,7 +1213,7 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
         const textH = o.humanReadable ? 24 : 0;
         // Human-readable alignment per manual: 0 none, 1 left, 2 centre, 3 right — centre matches the SVG renderer.
         const p = linearPlacement(o, options, x, y, w, h, narrow, textH);
-        out.push(`BARCODE ${p.x},${p.y},"${type[s.bwip] ?? '128'}",${p.barH},${o.humanReadable ? 2 : 0},${rot},${p.module},${p.module * 2},${tsplQuote(payload)}`);
+        out.push(`BARCODE ${p.x},${p.y},"${type[s.bwip] ?? '128'}",${p.barH},${o.humanReadable ? 2 : 0},${rot},${p.module},${p.module * wideRatio(s.bwip, 2)},${tsplQuote(payload)}`);
         if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
       } else if (o.type === 'shape') {
         const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));

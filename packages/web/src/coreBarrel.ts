@@ -18,7 +18,7 @@ export { emptyDocument } from '../../core/dist/types.js';
 export { defaultValues, validateForm } from '../../core/dist/forms.js';
 export { lastStableReading } from '../../core/dist/scale.js';
 export { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1 } from '../../core/dist/encoders.js';
-export { bitmapCacheKey, needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL, undrawableReason, unknownObjectTypes } from '../../core/dist/printer-languages.js';
+export { bitmapCacheKey, ditherBitmapFor, needsBitmapFor, textAsBitmap, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL, undrawableReason, unknownObjectTypes } from '../../core/dist/printer-languages.js';
 // Plugin registries: the same module instances the lazily loaded renderer reads.
 export {
   ensurePluginsFor, getObjectType, getPrintTransport, isBuiltinObjectType, isKnownObjectType, listObjectTypes, loadedPluginVersion, missingPlugins,

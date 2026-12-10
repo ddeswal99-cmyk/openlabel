@@ -4,7 +4,7 @@ import { barcodeErrors, barcodeFits, renderSVG, sheetSizeMM } from './render.js'
 import { bitmapPadDots, printerLanguageGaps, toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
-import { bitmapCacheKey, needsBitmapFor } from './printer-languages.js';
+import { bitmapCacheKey, ditherBitmapFor, needsBitmapFor } from './printer-languages.js';
 import { ensurePluginsFor } from './registry.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { normalizeCopies, normalizeDpi, sheetGrid } from './units.js';
@@ -96,7 +96,7 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
   const ctx = contextFor(doc, options);
   const out: Record<string, import('./types.js').Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, options.side)) {
-    if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
+    if (!needsBitmapFor(o, format, doc.page) || !isObjectVisible(o, ctx)) continue;
     // Record-independent objects rasterise identically for every record: reuse the caller's
     // cache (keyed by bitmapCacheKey) instead of re-rasterising per record in a batch.
     const key = cache ? bitmapCacheKey(o, dpi, format) : undefined;
@@ -117,7 +117,7 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
       objects: [{ ...o, x: padU, y: padU, rotation: 0, invert: false, rules: undefined } as typeof o],
       templates: undefined,
     };
-    const rotated = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined })), o.rotation ?? 0);
+    const rotated = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined }), ditherBitmapFor(o)), o.rotation ?? 0);
     const bm = padDots ? { ...rotated, pad: padDots } : rotated;
     out[o.id] = bm;
     if (key) cache!.set(key, bm);

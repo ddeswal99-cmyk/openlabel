@@ -15,7 +15,8 @@ const server = () => {
   apps.push(app);
   return app;
 };
-const docWith = (objects: unknown[]): LabelDocument => ({ ...sampleLabel(), id: 'a6-doc', objects: objects as LabelDocument['objects'] });
+// Native printer text so the table's cell boxes/text are inspectable (TrueType text otherwise prints as a bitmap).
+const docWith = (objects: unknown[]): LabelDocument => { const d = sampleLabel(); return { ...d, id: 'a6-doc', page: { ...d.page, printer: { nativeText: true } }, objects: objects as LabelDocument['objects'] }; };
 
 const tableAndSymbol = docWith([
   { id: 'tb', type: 'table', name: 'Tb', x: 2, y: 2, width: 60, height: 20, unit: 'mm', columns: 2, rows: 1, cells: [['a', 'b']] },

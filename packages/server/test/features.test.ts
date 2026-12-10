@@ -378,6 +378,7 @@ describe('SQL connections, monitors, write-back, email', () => {
     const app = buildServer({ dataDir, connections: { erp: 'sqlite:erp.db' }, mail: { url: smtp.url, from: 'ol@test' }, allowHosts: ['127.0.0.1'], alertEmail: 'ops@test' });
     const doc: LabelDocument = {
       ...sampleLabel(), id: 'orders-label', name: 'Orders', defaults: {},
+      page: { ...sampleLabel().page, printer: { nativeText: true } }, // readable text in the job
       data: { kind: 'sql', connection: 'erp', query: 'SELECT id, sku, qty FROM orders WHERE printed = 0' },
       objects: [{ id: 't', type: 'text', x: 1, y: 1, width: 50, height: 8, unit: 'mm', text: 'Order {id} {sku} x{qty}' }],
       automations: [

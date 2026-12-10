@@ -18,6 +18,8 @@ const docWith = (objects: LabelDocument['objects']): LabelDocument => {
   d.objects = objects;
   return d;
 };
+/** Opt into native printer text (page.printer.nativeText): TrueType text otherwise prints as a bitmap. */
+const nativeText = (d: LabelDocument): LabelDocument => ({ ...d, page: { ...d.page, printer: { ...d.page.printer, nativeText: true } } });
 const bc = (extra: Record<string, unknown> = {}) => ({
   id: 'b1', type: 'barcode', x: 5, y: 5, width: 40, height: 15, unit: 'mm', symbology: 'ean13', data: '5901234123457', name: 'Bc', ...extra,
 } as LabelDocument['objects'][number]);
@@ -84,9 +86,9 @@ describe('symbol objects', () => {
 });
 
 describe('lineHeight below 1', () => {
-  const doc = docWith([{
+  const doc = nativeText(docWith([{
     id: 't1', type: 'text', x: 5, y: 5, width: 60, height: 20, unit: 'mm', text: 'hello world this is text', fontSize: 10, lineHeight: 0.5, wrap: true, name: 'T',
-  } as LabelDocument['objects'][number]]);
+  } as LabelDocument['objects'][number]]));
   it('ZPL/TSPL refuse negative spacing; EPL (positive pitch) still renders', () => {
     expect(printerLanguageGaps(doc, 'zpl')[0]).toMatch(/negative ZPL line spacing/);
     expect(printerLanguageGaps(doc, 'tspl')[0]).toMatch(/negative TSPL line spacing/);
@@ -109,9 +111,9 @@ describe('MaxiCode ZPL mode', () => {
 
 describe('shrink-to-fit consistency with the canvas', () => {
   it('single-line text the SVG shrinks is also refused for ZPL (same fit test)', () => {
-    const doc = docWith([{
+    const doc = nativeText(docWith([{
       id: 't1', type: 'text', x: 5, y: 5, width: 30, height: 3.8, unit: 'mm', text: 'Hello', fontSize: 10, shrinkToFit: true, name: 'T',
-    } as LabelDocument['objects'][number]]);
+    } as LabelDocument['objects'][number]]));
     expect(printerLanguageGaps(doc, 'zpl')[0]).toMatch(/shrink-to-fit/);
   });
 });
@@ -229,9 +231,9 @@ describe('recheck round 4', () => {
   });
 
   it('negative line spacing refuses for aligned single-line ZPL text too', () => {
-    const doc = docWith([{
+    const doc = nativeText(docWith([{
       id: 't1', type: 'text', x: 5, y: 5, width: 60, height: 10, unit: 'mm', text: 'Hello', fontSize: 10, lineHeight: 0.5, align: 'center', name: 'T',
-    } as LabelDocument['objects'][number]]);
+    } as LabelDocument['objects'][number]]));
     expect(printerLanguageGaps(doc, 'zpl')[0]).toMatch(/negative ZPL line spacing/);
   });
 

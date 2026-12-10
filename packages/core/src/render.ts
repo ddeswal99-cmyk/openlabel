@@ -8,7 +8,7 @@ import { interpolate, type InterpolateContext } from './interpolate.js';
 import { mmToPx, normalizeDpi, sheetGrid, toMm } from './units.js';
 import { resolveSymbology } from './symbologies.js';
 import { applyInvert, parseColor } from './colors.js';
-import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
+import { contextFor, effectiveObjects, expandBarcodeCaption, isObjectVisible } from './templates.js';
 import { getObjectType, loadedPluginVersion, pluginIdOf, type ObjectRenderEnv } from './registry.js';
 import { columnSpans, resolveTableCell, rowSpans } from './table.js';
 import { canvasFontFamily } from './printer-fonts.js';
@@ -247,7 +247,7 @@ export function barcodeFits(doc: LabelDocument, options: RenderOptions = {}): Re
   return out;
 }
 
-function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInvert: boolean, placeholders = false): string {
+function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInvert: boolean, placeholders = false, printDpi = 203): string {
   const data = interpolate(o.data, ctx);
   const sym = resolveSymbology(o.symbology);
   if (!data.trim()) {
@@ -269,6 +269,10 @@ function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInve
   const body = color !== '#000000' ? code.inner.replace(/#000000/gi, color) : code.inner;
   const bg = o.backgroundColor && o.backgroundColor !== 'transparent'
     ? `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="${esc(o.backgroundColor)}"/>` : '';
+  if (o.stretch && sym.family === 'linear') {
+    const stretched = stretchedLinearNode(o, b, data, color, printDpi);
+    if (stretched) return bg + stretched;
+  }
   // quietZone (mm): expand the viewBox by the margin (in viewBox units) so the bars
   // keep a clear zone inside the object box instead of touching its edges.
   let viewBox = code.viewBox;
@@ -279,6 +283,38 @@ function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInve
     viewBox = `${num((vx || 0) - q)} ${num((vy || 0) - q)} ${num((vw || 100) + 2 * q)} ${num((vh || 100) + 2 * q)}`;
   }
   return `${bg}<svg x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" viewBox="${viewBox}" preserveAspectRatio="xMidYMid meet">${body}</svg>`;
+}
+
+/**
+ * A stretched linear barcode, previewed exactly as the printers produce it: the X dimension
+ * is the widest whole number of printer dots (at the page's target dpi) whose bars fit the
+ * box width, so widening the box widens bars and spaces together in dot steps; the bars
+ * take the full height above an optional human-readable line drawn at the object's font
+ * size (it is not stretched). Mirrors printer-languages linearPlacement's stretch branch.
+ */
+function stretchedLinearNode(o: BarcodeObject, b: Box, data: string, color: string, printDpi: number): string | undefined {
+  let bars: CachedBarcode;
+  try { bars = encodeBarcode({ ...barcodeOptions(o, data), includetext: false }); } catch { return undefined; }
+  const [vx, vy, vw, vh] = bars.viewBox.split(/[\s,]+/).map(Number) as [number, number, number, number];
+  const scaleOpt = 2; // barcodeOptions' linear scale: one module = 2 viewBox units
+  const modules = Math.round((vw || 0) / scaleOpt);
+  const boxMm = toMm(o.width, o.unit);
+  if (!(modules > 0) || !(boxMm > 0)) return undefined;
+  const pxPerMm = b.w / boxMm;
+  const dpi = normalizeDpi(printDpi, 203);
+  const qMm = o.quietZone && o.quietZone > 0 ? o.quietZone : 0;
+  const availDots = Math.max(0, Math.round(((boxMm - 2 * qMm) / 25.4) * dpi));
+  const module = Math.max(1, Math.min(10, Math.floor(availDots / modules)));
+  const barsW = ((modules * module) / dpi) * 25.4 * pxPerMm;
+  const fontPx = (((o.fontSize ?? 8) * 25.4) / 72) * pxPerMm;
+  const band = o.humanReadable ? fontPx * 1.25 : 0;
+  const barsH = Math.max(1, b.h - band);
+  const bx = b.x + (b.w - barsW) / 2;
+  const body = color !== '#000000' ? bars.inner.replace(/#000000/gi, color) : bars.inner;
+  const svg = `<svg x="${num(bx)}" y="${num(b.y)}" width="${num(barsW)}" height="${num(barsH)}" viewBox="${num(vx || 0)} ${num(vy || 0)} ${num(vw)} ${num(vh)}" preserveAspectRatio="none">${body}</svg>`;
+  if (!o.humanReadable) return svg;
+  const family = esc(canvasFontFamily(o.fontFamily ?? 'Arial'));
+  return svg + `<text x="${num(b.x + b.w / 2)}" y="${num(b.y + b.h - fontPx * 0.18)}" font-size="${num(fontPx)}" font-family="${family}" fill="${esc(color)}" text-anchor="middle">${esc(data)}</text>`;
 }
 
 function dash(style: ShapeObject['lineStyle'], sw: number): string {
@@ -466,12 +502,12 @@ function pluginNode(o: LabelObject, b: Box, s: Scale, ctx: InterpolateContext, p
   }
 }
 
-function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInvert: boolean, defs: string[], placeholders = false): string {
+function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInvert: boolean, defs: string[], placeholders = false, printDpi = 203): string {
   const b = box(o, s.dpi);
   let body: string;
   switch (o.type) {
     case 'text': body = textNode(o, b, s, ctx, pageInvert); break;
-    case 'barcode': body = barcodeNode(o, b, ctx, pageInvert, placeholders); break;
+    case 'barcode': body = barcodeNode(o, b, ctx, pageInvert, placeholders, printDpi); break;
     case 'shape': body = shapeNode(o, b, s, pageInvert); break;
     case 'image': body = imageNode(o, b, ctx, defs); break;
     case 'table': body = tableNode(o, b, s, ctx, pageInvert); break;
@@ -488,7 +524,8 @@ function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInver
 export function renderObjectMarkup(doc: LabelDocument, o: LabelObject, ctx: InterpolateContext, dpi = 96, placeholders = true): string {
   if (!isObjectVisible(o, ctx)) return '';
   const defs: string[] = [];
-  const g = objectNode(o, scale(dpi), ctx, !!doc.page.invert, defs, placeholders);
+  // A 2D code's human-readable caption draws as its own text object (see effectiveObjects).
+  const g = expandBarcodeCaption(o).map((part) => objectNode(part, scale(dpi), ctx, !!doc.page.invert, defs, placeholders, doc.page.printer?.dpi)).join('');
   return defs.length ? `<defs>${defs.join('')}</defs>${g}` : g;
 }
 
@@ -500,7 +537,7 @@ export function renderLabelContent(doc: LabelDocument, options: RenderOptions = 
   const defs: string[] = [];
   const body = effectiveObjects(doc, ctx, options.side)
     .filter((o) => isObjectVisible(o, ctx))
-    .map((o) => objectNode(o, s, ctx, pageInvert, defs))
+    .map((o) => objectNode(o, s, ctx, pageInvert, defs, false, doc.page.printer?.dpi))
     .join('\n');
   return { defs: defs.join(''), body };
 }

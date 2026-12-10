@@ -55,6 +55,16 @@ export interface PrinterOptions {
   partialCut?: boolean;
   /** Reprint a label the printer reports as failed (TSPL `SET REPRINT`). */
   reprint?: boolean;
+  /**
+   * Print text and tables set in TrueType/system fonts with the printer's built-in font
+   * instead of as a graphic (BarTender's "printer font substitution"): faster jobs, but the
+   * printed text is NOT the size/shape shown in the designer. Default off: such text prints
+   * as a bitmap of the designer's rendering. Printer-resident fonts always print natively.
+   */
+  nativeText?: boolean;
+  /** Target printer resolution (dots per inch) the designer previews whole-dot barcode
+   *  module widths at (stretched linear barcodes). Default 203. */
+  dpi?: number;
 }
 
 export type MediaType = 'gap' | 'mark' | 'continuous' | 'printer';
@@ -129,6 +139,10 @@ export interface BarcodeObject extends BaseObject {
   backgroundColor?: string;
   /** Clear margin kept around the bars, in millimetres (object units are converted). */
   quietZone?: number;
+  /** Linear barcodes: widen bars AND spaces (the X dimension, in whole printer dots) to fill
+   *  the object width, with the bar height following the box height — like resizing a
+   *  barcode in BarTender. Off: the encoded proportions are kept and centred ("fit"). */
+  stretch?: boolean;
   heightRatio?: number;
   errorCorrection?: string;
 }

@@ -7,6 +7,9 @@ import {
 import { printLabel } from '../src/node.js';
 
 const withObjects = (objects: unknown[]): LabelDocument => ({ ...sampleLabel(), objects: objects as LabelDocument['objects'] });
+/** Opt into native printer text (page.printer.nativeText): TrueType text otherwise prints as a bitmap. */
+const nativeText = (d: LabelDocument): LabelDocument => ({ ...d, page: { ...d.page, printer: { ...d.page.printer, nativeText: true } } });
+
 const text = (extra: object = {}) => ({ id: 't', type: 'text', name: 'T', x: 1, y: 1, width: 20, height: 5, unit: 'mm', text: 'Hi', ...extra });
 
 describe('document validation of numeric and unit fields', () => {
@@ -78,11 +81,13 @@ describe('automation lint', () => {
 describe('printing refuses incomplete or invalid labels', () => {
   const table = { id: 'tb', type: 'table', name: 'Tb', x: 1, y: 1, width: 30, height: 10, unit: 'mm', columns: 2, rows: 1, cells: [['a', 'b']] };
   it('tables are native in every printer language (no gaps)', () => {
-    const d = withObjects([table]);
+    const d = nativeText(withObjects([table]));
     expect(printerLanguageGaps(d, 'epl')).toEqual([]);
     expect(printerLanguageGaps(d, 'tspl')).toEqual([]);
     expect(printerLanguageGaps(d, 'zpl')).toEqual([]);
-    expect(printerLanguageGaps(withObjects([text({ rotation: 45 })]), 'zpl')[0]).toMatch(/multiples of 90/);
+    expect(printerLanguageGaps(nativeText(withObjects([text({ rotation: 45 })])), 'zpl')[0]).toMatch(/multiples of 90/);
+    // TrueType text prints as a bitmap by default, so any angle is printable.
+    expect(printerLanguageGaps(withObjects([text({ rotation: 45 })]), 'zpl')).toEqual([]);
   });
   it('printLabel still throws for an unencodable barcode', async () => {
     const bc = { id: 'b', type: 'barcode', name: 'B', x: 1, y: 1, width: 30, height: 10, unit: 'mm', symbology: 'ean13', data: 'ABC' };

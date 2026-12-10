@@ -4,6 +4,8 @@ import type { LabelDocument, LabelObject, RenderOptions, Side, TemplateDef } fro
 import { emptyDocument } from './types.js';
 import { interpolate, type InterpolateContext } from './interpolate.js';
 import { evaluateConditionSafe } from './expr.js';
+import { resolveSymbology } from './symbologies.js';
+import { toMm } from './units.js';
 
 export interface TemplateEntry {
   id: string;
@@ -222,10 +224,48 @@ export function applyRules(o: LabelObject, ctx: InterpolateContext): LabelObject
   return out;
 }
 
+/** Id suffix of the caption text object a 2D barcode's human-readable text expands into. */
+export const CAPTION_SUFFIX = '~hr';
+
+/**
+ * A 2D code with `humanReadable` draws its data as a caption under the symbol. No 2D
+ * printer command has a caption, so the object is expanded here — once, for the canvas,
+ * the exporters and every printer language alike — into the symbol (in the box above the
+ * caption band) and a plain centred text object (which prints like any text: natively in
+ * a printer font, else as a bitmap of the canvas rendering). Both keep the object's
+ * rotation about its original centre.
+ */
+export function expandBarcodeCaption(o: LabelObject): LabelObject[] {
+  const fam = o.type === 'barcode' ? resolveSymbology(o.symbology).family : undefined;
+  if (o.type !== 'barcode' || !o.humanReadable || (fam !== '2d' && fam !== 'stacked')) return [o];
+  const perUnit = toMm(1, o.unit) || 1;
+  const sizePt = o.fontSize ?? 8;
+  // Band: one line at the caption size plus a small gap above it (mm -> object units).
+  const bandMm = (sizePt * 25.4) / 72 * 1.25 + 0.6;
+  const band = Math.min(bandMm / perUnit, o.height * 0.5);
+  const symH = o.height - band;
+  if (!(symH > 0) || !(band > 0)) return [o];
+  const th = ((o.rotation ?? 0) * Math.PI) / 180;
+  const cos = Math.cos(th), sin = Math.sin(th);
+  const cx = o.x + o.width / 2, cy = o.y + o.height / 2;
+  // Local (unrotated) centre offsets, rotated clockwise like the canvas transform.
+  const at = (dy: number, w: number, h: number) => ({ x: cx - dy * sin - w / 2, y: cy + dy * cos - h / 2 });
+  const sym = { ...o, humanReadable: false, ...at(-band / 2, o.width, symH), height: symH } as LabelObject;
+  const cap = {
+    id: `${o.id}${CAPTION_SUFFIX}`, type: 'text', name: `${o.name ?? 'Barcode'} (text)`,
+    ...at((o.height - band) / 2, o.width, band), width: o.width, height: band, unit: o.unit,
+    rotation: o.rotation, visible: o.visible, side: o.side, layer: o.layer, hideIfEmpty: o.hideIfEmpty,
+    invert: o.invert, conditions: o.conditions,
+    text: o.data, fontFamily: o.fontFamily ?? 'Arial', fontSize: sizePt, color: o.color,
+    align: 'center', verticalAlign: 'bottom', shrinkToFit: true, minFontSize: 3,
+  } as LabelObject;
+  return [sym, cap];
+}
+
 /** Objects to draw for one record: base objects + selected template, rules applied, filtered by side. */
 export function effectiveObjects(doc: LabelDocument, ctx: InterpolateContext, side?: Side): LabelObject[] {
   const tpl = selectTemplate(doc.templates, ctx.record ?? {}, ctx);
-  const objects = mergeTemplateObjects(doc, tpl).map((o) => applyRules(o, ctx));
+  const objects = mergeTemplateObjects(doc, tpl).map((o) => applyRules(o, ctx)).flatMap(expandBarcodeCaption);
   // An explicit side always filters, even on a page not flagged two-sided: objects
   // assigned to the other side must never leak into this side's render.
   if (!side) return objects;

@@ -823,6 +823,8 @@ export function buildServer(options: ServerOptions = {}) {
     const body = req.body as { host?: string; port?: number; transport?: PrinterTarget['transport']; printer?: string; format?: PrintFormat };
     const doc = sampleLabel();
     doc.name = 'Printer test';
+    // A diagnostics label: the printer's own font is fine (and fastest) here.
+    doc.page = { ...doc.page, printer: { ...doc.page.printer, nativeText: true } };
     doc.objects = doc.objects.map((o) => (o.id === 'title' ? { ...o, text: 'OpenLabel test' } : o));
     return doPrint({ document: doc, format: body.format ?? 'zpl', transport: body.transport ?? 'tcp', host: body.host, port: body.port, printer: body.printer, record: { sku: 'TEST-0001' } }, req.user);
   });

@@ -7,6 +7,9 @@ import {
 } from '../src/index.js';
 
 const withObjects = (objects: LabelObject[]): LabelDocument => ({ ...sampleLabel(), objects, templates: undefined });
+/** Opt into native printer text (page.printer.nativeText): TrueType text otherwise prints as a bitmap. */
+const nativeText = (d: LabelDocument): LabelDocument => ({ ...d, page: { ...d.page, printer: { ...d.page.printer, nativeText: true } } });
+
 
 const table = (extra: Record<string, unknown> = {}): LabelObject => ({
   id: 't', type: 'table', name: 'T', x: 5, y: 5, width: 60, height: 30, unit: 'mm',
@@ -40,7 +43,8 @@ describe('tables: column/row weights and per-cell styles', () => {
   });
 
   it('refuses non-left cell alignment on EPL instead of misplacing the text', () => {
-    expect(printerLanguageGaps(styled(), 'epl')[0]).toMatch(/cell alignment/);
+    expect(printerLanguageGaps(nativeText(styled()), 'epl')[0]).toMatch(/cell alignment/);
+    expect(printerLanguageGaps(styled(), 'epl')).toEqual([]); // default: the table prints as a bitmap
     expect(printerLanguageGaps(styled(), 'zpl')).toEqual([]);
     expect(printerLanguageGaps(styled(), 'tspl2')).toEqual([]);
   });
@@ -100,7 +104,9 @@ describe('arbitrary-angle rotation', () => {
   });
 
   it('native objects at 45° are still refused on thermal printers', () => {
-    const doc = withObjects([{ id: 'x', type: 'text', name: 'X', x: 5, y: 5, width: 40, height: 10, unit: 'mm', text: 'hi', rotation: 45 } as LabelObject]);
+    const doc = withObjects([{ id: 'x', type: 'text', name: 'X', x: 5, y: 5, width: 40, height: 10, unit: 'mm', text: 'hi', rotation: 45, fontFamily: 'Zebra Font 0' } as LabelObject]);
     expect(printerLanguageGaps(doc, 'zpl')[0]).toMatch(/multiples of 90/);
+    const bar = withObjects([{ id: 'b', type: 'barcode', name: 'B', x: 5, y: 5, width: 40, height: 10, unit: 'mm', symbology: 'code128', data: 'X1', rotation: 45 } as LabelObject]);
+    expect(printerLanguageGaps(bar, 'zpl')[0]).toMatch(/multiples of 90/);
   });
 });

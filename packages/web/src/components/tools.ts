@@ -18,7 +18,7 @@ const base = (id: string, w: number, h: number) => ({ id, x: 0, y: 0, width: w, 
 export const tools: ToolDef[] = [
   { id: 'select', label: 'Select', key: 'v', icon: 'select' },
   { id: 'text', label: 'Text', key: 't', icon: 'text', create: (id) => ({ ...base(id, 40, 8), type: 'text', name: 'Text', text: 'Text', fontSize: 12 }) },
-  { id: 'barcode', label: 'Barcode', key: 'b', icon: 'barcode', create: (id) => ({ ...base(id, 50, 18), type: 'barcode', name: 'Barcode', symbology: 'code128', data: '123456789', humanReadable: true }) },
+  { id: 'barcode', label: 'Barcode', key: 'b', icon: 'barcode', create: (id) => ({ ...base(id, 50, 18), type: 'barcode', name: 'Barcode', symbology: 'code128', data: '123456789', humanReadable: true, stretch: true }) },
   { id: 'qr', label: '2D code', key: 'q', icon: 'qr', create: (id) => ({ ...base(id, 20, 20), type: 'barcode', name: 'QR code', symbology: 'qr', data: 'https://example.com' }) },
   { id: 'rect', label: 'Rectangle', key: 'r', icon: 'rect', create: (id) => ({ ...base(id, 30, 15), type: 'shape', shape: 'rect', name: 'Box', fill: 'none', stroke: '#000000', strokeWidth: 0.3 }) },
   { id: 'ellipse', label: 'Ellipse', key: 'e', icon: 'ellipse', create: (id) => ({ ...base(id, 20, 20), type: 'shape', shape: 'ellipse', name: 'Ellipse', fill: 'none', stroke: '#000000', strokeWidth: 0.3 }) },

@@ -246,8 +246,10 @@ describe('print gates', () => {
     await expect(printLabel(doc, 'pdf', { transport: 'file', path: 'x.pdf' })).rejects.toThrow(/unknown symbol/);
   });
   it('EPL refuses aligned and wrapped text instead of misplacing it', () => {
-    expect(printerLanguageGaps(docWith([textObj({ align: 'right' })]), 'epl').join()).toMatch(/alignment/);
-    expect(printerLanguageGaps(docWith([textObj({ wrap: true })]), 'epl').join()).toMatch(/wrapped/);
+    const native = { page: { ...emptyDocument('x').page, printer: { nativeText: true } } } as Partial<LabelDocument>;
+    expect(printerLanguageGaps(docWith([textObj({ align: 'right' })], native), 'epl').join()).toMatch(/alignment/);
+    expect(printerLanguageGaps(docWith([textObj({ wrap: true })], native), 'epl').join()).toMatch(/wrapped/);
+    expect(printerLanguageGaps(docWith([textObj({ align: 'right', wrap: true })]), 'epl')).toEqual([]); // bitmap by default
     expect(printerLanguageGaps(docWith([textObj()]), 'epl')).toEqual([]);
   });
   it('GS1 separator lookalikes in values are reported as gaps', () => {
@@ -379,7 +381,7 @@ describe('output correctness recheck', () => {
     const { render } = await import('../src/node.js');
     const doc = docWith([{ id: 'b', type: 'barcode', symbology: 'postnet', data: '01234', x: 1, y: 1, width: 40, height: 15, unit: 'mm' } as never]);
     await expect(render(doc, 'zpl')).rejects.toThrow(/Cannot render as ZPL.*postnet|POSTNET|no native ZPL/);
-    const aligned = docWith([textObj({ align: 'right' })]);
+    const aligned = docWith([textObj({ align: 'right' })], { page: { ...emptyDocument('x').page, printer: { nativeText: true } } });
     await expect(render(aligned, 'epl')).rejects.toThrow(/Cannot render as EPL.*alignment/);
   });
   it('printer texts apply transform and vertical alignment like the SVG renderer', async () => {

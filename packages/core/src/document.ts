@@ -65,6 +65,7 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
     if (o.type === 'text' && o.fontFamily !== undefined && typeof o.fontFamily !== 'string') push(`Object ${id}: fontFamily must be a string`);
     if (o.type === 'barcode' && typeof o.data !== 'string') push(`Object ${id}: data must be a string`);
     if (o.type === 'barcode' && typeof o.symbology !== 'string') push(`Object ${id}: symbology must be a string`);
+    if (o.type === 'barcode' && o.stretch !== undefined && typeof o.stretch !== 'boolean') push(`Object ${id}: stretch must be a boolean`);
     if (o.type === 'image' && typeof o.src !== 'string') push(`Object ${id}: image src must be a string`);
     if (o.type === 'symbol' && typeof o.symbol !== 'string') push(`Object ${id}: symbol must be a string`);
     if (o.type === 'shape' && o.shape === undefined) push(`Object ${id}: shape kind is required`);
@@ -175,7 +176,8 @@ export function validateDocument(doc: LabelDocument): string[] {
       else {
         if (printer.speed !== undefined && !(finite(printer.speed) && (printer.speed as number) > 0 && (printer.speed as number) <= 14)) errors.push('page.printer.speed must be a number from 0 (exclusive) to 14');
         if (printer.darkness !== undefined && !(finite(printer.darkness) && (printer.darkness as number) >= 0 && (printer.darkness as number) <= 30)) errors.push('page.printer.darkness must be a number from 0 to 30');
-        if (!(['tear', 'peel', 'cutter', 'partialCut', 'reprint'] as const).every((f) => printer[f] === undefined || typeof printer[f] === 'boolean')) errors.push('page.printer tear/peel/cutter/partialCut/reprint must be booleans');
+        if (!(['tear', 'peel', 'cutter', 'partialCut', 'reprint', 'nativeText'] as const).every((f) => printer[f] === undefined || typeof printer[f] === 'boolean')) errors.push('page.printer tear/peel/cutter/partialCut/reprint/nativeText must be booleans');
+        if (printer.dpi !== undefined && !(finite(printer.dpi) && (printer.dpi as number) >= 100 && (printer.dpi as number) <= 1200)) errors.push('page.printer.dpi must be a number from 100 to 1200');
       }
     }
     // Single-label pages: margins are inside the page size, so they must leave a design area.

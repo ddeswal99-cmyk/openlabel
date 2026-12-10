@@ -10,6 +10,8 @@ import {
 import { buildBitmaps, printLabel, renderBatch } from '../src/node.js';
 
 const withObjects = (objects: unknown[]): LabelDocument => ({ ...sampleLabel(), objects: objects as LabelDocument['objects'] });
+/** Native printer text (page.printer.nativeText): TrueType text otherwise prints as a bitmap. */
+const nativeText = (d: LabelDocument): LabelDocument => ({ ...d, page: { ...d.page, printer: { ...d.page.printer, nativeText: true } } });
 
 const table = { id: 'tb', type: 'table', name: 'Tb', x: 2, y: 2, width: 60, height: 20, unit: 'mm', columns: 2, rows: 2, cells: [['a', '{sku}'], ['c', 'd']] };
 const symbol = { id: 'sy', type: 'symbol', name: 'Warn', x: 65, y: 2, width: 12, height: 12, unit: 'mm', symbol: 'warning' };
@@ -51,7 +53,7 @@ describe('bitmap encoders', () => {
 
 describe('tables in EPL and TSPL', () => {
   it('draws a box and text per cell, with record bindings', async () => {
-    const d = withObjects([table]);
+    const d = nativeText(withObjects([table]));
     const epl = Buffer.from(await renderBatch(d, 'epl', [{ sku: 'SKU1' }]) as Buffer).toString('latin1');
     expect(epl.match(/\nX\d+,\d+,\d+,\d+,\d+/g)?.length).toBe(4);
     expect(epl).toContain('"SKU1"');
@@ -84,7 +86,7 @@ describe('rasterised objects in EPL and TSPL', () => {
   });
   it('a printed EPL file carries the bitmap bytes uncorrupted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ol-a6-'));
-    const d = withObjects([symbol, table]);
+    const d = nativeText(withObjects([symbol, table]));
     await printLabel(d, 'epl', { transport: 'file', path: 'label.epl', fileRoot: dir });
     const bytes = readFileSync(join(dir, 'label.epl'));
     const { bytes: raw } = payload(bytes, /GW(\d+),(\d+),(\d+),(\d+),/);
@@ -101,7 +103,7 @@ describe('rasterised objects in EPL and TSPL', () => {
     expect(needsBitmapFor({ id: 'r', type: 'shape', x: 0, y: 0, width: 5, height: 5, unit: 'mm', shape: 'rect', radius: 2 } as never, 'tspl')).toBe(false);
   });
   it('non-ASCII text is UTF-8 byte-encoded in EPL/TSPL jobs', async () => {
-    const d = withObjects([{ id: 't', type: 'text', name: 'T', x: 1, y: 1, width: 40, height: 6, unit: 'mm', text: 'café' }]);
+    const d = nativeText(withObjects([{ id: 't', type: 'text', name: 'T', x: 1, y: 1, width: 40, height: 6, unit: 'mm', text: 'café' }]));
     for (const f of ['epl', 'tspl'] as const) {
       const out = await renderBatch(d, f, [{}]) as Buffer;
       expect(out.includes(Buffer.from('café', 'utf8')), f).toBe(true);

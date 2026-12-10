@@ -183,16 +183,18 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
 
   // Stable shim: renderObjectMarkup only reads doc.page.invert. Passing the whole doc made
   // every object re-render on every edit; this object only changes when the invert flips.
-  const markupDoc = useMemo(() => ({ page: { invert: pageInvert } }) as LabelDocument, [pageInvert]);
+  // The target printer dpi sizes stretched barcodes' whole-dot modules in the preview.
+  const printDpi = doc.page.printer?.dpi;
+  const markupDoc = useMemo(() => ({ page: { invert: pageInvert, printer: printDpi ? { dpi: printDpi } : undefined } }) as LabelDocument, [pageInvert, printDpi]);
   // A plugin's code arriving (or going) changes how its objects draw: part of every cache key.
   const regVersion = useRegistryVersion();
   const ctxSig = useMemo(() => {
     const uses = (o: LabelObject) => objectUsesContext(o);
-    const parts = [pageInvert ? 'inv' : 'fwd', doc.locale ?? '', side, `r${regVersion}`];
+    const parts = [pageInvert ? 'inv' : 'fwd', doc.locale ?? '', side, `r${regVersion}`, `d${printDpi ?? ''}`];
     // Variables/phrases are small; stringify once per change of either reference.
     parts.push(JSON.stringify(doc.variables ?? null), JSON.stringify(doc.phrases ?? null));
     return { parts, uses };
-  }, [pageInvert, doc.locale, doc.variables, doc.phrases, side, regVersion]);
+  }, [pageInvert, doc.locale, doc.variables, doc.phrases, side, regVersion, printDpi]);
   const recordSig = useMemo(() => JSON.stringify(mergedRecord), [mergedRecord]);
   const recordsSig = useMemo(() => (hasRepeatTable ? JSON.stringify(recordsMerged) : ''), [hasRepeatTable, recordsMerged]);
   const sigPrefix = useMemo(() => ctxSig.parts.join('\0'), [ctxSig]);

@@ -1,4 +1,4 @@
-import { assertDocument, bitmapCacheKey, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, ensurePluginsFor, unknownObjectTypes, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
+import { assertDocument, bitmapCacheKey, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, ditherBitmapFor, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, ensurePluginsFor, unknownObjectTypes, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
 
 import { withSvgSize } from './svgSize';
 
@@ -121,7 +121,7 @@ async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | '
   const renderSVG = await loadRenderSVG();
   const bitmaps: Record<string, Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, undefined)) {
-    if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
+    if (!needsBitmapFor(o, format, doc.page) || !isObjectVisible(o, ctx)) continue;
     const key = cache ? bitmapCacheKey(o, dpi, format) : undefined;
     if (key) {
       const hit = cache!.get(key);
@@ -135,7 +135,7 @@ async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | '
     };
     const canvas = await toCanvas(renderSVG(solo, { record, records, dpi: 96 }), dpi);
     const img = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
-    const bm = rotateBitmap1(toBitmap1({ width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) }), o.rotation ?? 0);
+    const bm = rotateBitmap1(toBitmap1({ width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) }, ditherBitmapFor(o)), o.rotation ?? 0);
     bitmaps[o.id] = bm;
     if (key) cache!.set(key, bm);
   }

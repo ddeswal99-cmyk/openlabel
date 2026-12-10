@@ -207,6 +207,14 @@ function PagePanel() {
           {triState(t('Reprint on error'), 'reprint')}
         </div>
         <p class="hint">Speed/darkness/mode sent to ZPL and TSPL printers when set; EPL ignores them. Darkness is 0–30 (TSPL uses 0–15).</p>
+        <div class="grid2">
+          <Select label={t('Printer resolution')} value={String(p.printer?.dpi ?? 203)} options={[['203', '203 dpi (8 dots/mm)'], ['300', '300 dpi (12 dots/mm)'], ['600', '600 dpi (24 dots/mm)']]}
+            onChange={(v) => patchPrinter({ dpi: Number(v) === 203 ? undefined : Number(v) })} />
+        </div>
+        <Toggle label={t('Use printer fonts for TrueType text (faster, not exact)')} checked={!!p.printer?.nativeText} onChange={(v) => patchPrinter({ nativeText: v || undefined })} />
+        <p class="hint">{p.printer?.nativeText
+          ? 'Text in TrueType fonts is printed with the printer\'s built-in font: smaller jobs, but size and shape differ from the designer.'
+          : 'Text in TrueType fonts prints as a graphic exactly as drawn here. Pick a printer font (Zebra/TSC/EPL) for native printer text.'}</p>
         {p.printer && Object.keys(p.printer).length > 0 && (
           <button class="btn small" onClick={() => patchPage({ printer: undefined })}>Reset printer options</button>
         )}
@@ -360,6 +368,7 @@ function BarcodeProps({ o }: { o: BarcodeObject }) {
   const up = (p: Partial<BarcodeObject>) => useStore.getState().updateObject(o.id, p);
   const grouped = useMemo(() => Object.entries(FAMILIES).map(([f, label]) => [label, SYMBOLOGIES.filter((s) => s.family === f)] as const), []);
   const sym = SYMBOLOGIES.find((s) => s.id === o.symbology);
+  const pageDpi = useStore((s) => s.doc.page.printer?.dpi ?? 203);
   const data = o.data ?? '';
   const warning = data.includes('{') ? null : validateBarcodeData(o.symbology, data);
   return (
@@ -382,11 +391,19 @@ function BarcodeProps({ o }: { o: BarcodeObject }) {
       <div class="grid2">
         <ColorField label="Bars" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
         <ColorField label="Background" value={o.backgroundColor} allowNone onChange={(v) => up({ backgroundColor: v === 'none' ? undefined : v })} />
-        {sym?.family === '2d'
-          ? <Select label="Error correction" value={o.errorCorrection ?? 'M'} options={[['L', 'L · 7%'], ['M', 'M · 15%'], ['Q', 'Q · 25%'], ['H', 'H · 30%']]} onChange={(v) => up({ errorCorrection: v })} />
-          : <NumberField label="Text size" suffix="pt" value={o.fontSize ?? 8} step={1} min={4} onChange={(v) => up({ fontSize: v })} />}
+        {sym?.family === '2d' && <Select label="Error correction" value={o.errorCorrection ?? 'M'} options={[['L', 'L · 7%'], ['M', 'M · 15%'], ['Q', 'Q · 25%'], ['H', 'H · 30%']]} onChange={(v) => up({ errorCorrection: v })} />}
+        {(o.humanReadable || sym?.family === 'linear') && <NumberField label="Text size" suffix="pt" value={o.fontSize ?? 8} step={1} min={4} onChange={(v) => up({ fontSize: v })} />}
       </div>
-      {sym?.family !== '2d' && <Toggle label="Human-readable text" checked={!!o.humanReadable} onChange={(v) => up({ humanReadable: v })} />}
+      <Toggle label={sym?.family === '2d' || sym?.family === 'stacked' ? 'Human-readable text (data under the code)' : 'Human-readable text'} checked={!!o.humanReadable} onChange={(v) => up({ humanReadable: v })} />
+      {o.humanReadable && (sym?.family === '2d' || sym?.family === 'stacked' || o.stretch) && (
+        <FontPicker value={o.fontFamily ?? 'Arial'} onChange={(v) => up({ fontFamily: v })} />
+      )}
+      {sym?.family === 'linear' && (
+        <>
+          <Toggle label="Stretch to width (widen bars and spaces)" checked={!!o.stretch} onChange={(v) => up({ stretch: v })} />
+          {o.stretch && <p class="hint">Bars and spaces widen together in whole printer dots (X dimension) as you resize the barcode, like BarTender; the height follows the box. Preview sizes at the page's printer resolution ({pageDpi} dpi).</p>}
+        </>
+      )}
     </>
   );
 }

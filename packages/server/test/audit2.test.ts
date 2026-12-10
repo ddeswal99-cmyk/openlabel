@@ -105,7 +105,9 @@ describe('reprints are exact', () => {
     const dataDir = tmp('ol-a2-');
     const app = buildServer({ dataDir });
     apps.push(app);
-    const doc = { ...sampleLabel(), id: 'ser', name: 'Serial', objects: [{ id: 't', type: 'text' as const, text: 'SN={$serial[start=1;pad=4]} T={$now} S={stamp}', x: 1, y: 1, width: 80, height: 10, unit: 'mm' as const }],
+    const base = sampleLabel();
+    // Native printer text so the serials are readable in the job (TrueType text otherwise prints as a bitmap).
+    const doc = { ...base, page: { ...base.page, printer: { nativeText: true } }, id: 'ser', name: 'Serial', objects: [{ id: 't', type: 'text' as const, text: 'SN={$serial[start=1;pad=4]} T={$now} S={stamp}', x: 1, y: 1, width: 80, height: 10, unit: 'mm' as const }],
       automations: [{ on: 'beforePrint' as const, actions: [{ type: 'set' as const, field: 'stamp', value: '{$now}' }] }] };
     const job = (await post(app, '/api/print', { document: doc, records: [{}, {}], format: 'zpl', transport: 'file', path: 'one.zpl' })).json();
     const original = readFileSync(join(dataDir, 'output', 'one.zpl'), 'utf8');

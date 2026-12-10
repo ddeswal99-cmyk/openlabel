@@ -91,7 +91,7 @@ describe('EPL emission and uppercase-only fonts', () => {
   });
 
   it('refuses a lowercase table cell in an uppercase-only cell font', () => {
-    const tab = withObjects([{ id: 't', type: 'table', x: 5, y: 5, width: 60, height: 20, unit: 'mm', columns: 1, rows: 1, cells: [['cd']], fontSize: 10, cellStyles: { '0,0': { fontFamily: 'TSC Font 8' } } } as LabelObject]);
+    const tab = withObjects([{ id: 't', type: 'table', x: 5, y: 5, width: 60, height: 20, unit: 'mm', columns: 1, rows: 1, cells: [['cd']], fontSize: 10, fontFamily: 'TSC Font 3', cellStyles: { '0,0': { fontFamily: 'TSC Font 8' } } } as LabelObject]);
     expect(printerLanguageGaps(tab, 'tspl2')[0]).toMatch(/uppercase-only/);
     expect(printerLanguageGaps(tab, 'epl')).toEqual([]);
   });
