@@ -1,6 +1,6 @@
 import bwipjs from 'bwip-js';
 import type {
-  BarcodeObject, ImageObject, LabelDocument, LabelObject,
+  BarcodeFit, BarcodeObject, ImageObject, LabelDocument, LabelObject,
   RenderOptions, ShapeObject, SymbolObject, TableObject, TextObject,
 } from './types.js';
 import { SHAPE_PRESETS, getSymbol } from './shapes.js';
@@ -177,6 +177,38 @@ export function barcodeErrors(doc: LabelDocument, options: RenderOptions = {}): 
     catch (e) { errors.push(`Barcode '${o.name ?? o.id}' cannot encode "${data}": ${e instanceof Error ? e.message : e}`); }
   }
   return errors;
+}
+
+const viewBoxSize = (vb: string): [number, number] => {
+  const [, , w, h] = vb.split(/[\s,]+/).map(Number);
+  return [w ?? 0, h ?? 0];
+};
+
+/**
+ * Geometry of each visible linear barcode as the designer draws it, keyed by object id,
+ * for the printer-language generators (`RenderOptions.barcodeFits`): they scale native
+ * barcodes like the canvas does ("meet" fit inside the object box) instead of using a fixed
+ * module width and the full box height.
+ */
+export function barcodeFits(doc: LabelDocument, options: RenderOptions = {}): Record<string, BarcodeFit> {
+  const ctx = contextFor(doc, options);
+  const out: Record<string, BarcodeFit> = {};
+  for (const o of effectiveObjects(doc, ctx, options.side)) {
+    if (o.type !== 'barcode' || !isObjectVisible(o, ctx)) continue;
+    if (resolveSymbology(o.symbology).family !== 'linear') continue;
+    const data = interpolate(o.data, ctx);
+    if (!data.trim()) continue;
+    try {
+      const opts = barcodeOptions(o, data);
+      const [viewWidth, viewHeight] = viewBoxSize(encodeBarcode(opts).viewBox);
+      const [barsWidth, barsHeight] = viewBoxSize(encodeBarcode({ ...opts, includetext: false }).viewBox);
+      const scale = Number(opts.scale) || 1;
+      if (viewWidth > 0 && viewHeight > 0 && barsWidth > 0 && barsHeight > 0) {
+        out[o.id] = { modules: Math.round(barsWidth / scale), viewWidth, viewHeight, barsWidth, barsHeight };
+      }
+    } catch { /* unencodable: barcodeErrors refuses the job */ }
+  }
+  return out;
 }
 
 function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInvert: boolean, placeholders = false): string {

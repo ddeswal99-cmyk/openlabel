@@ -273,6 +273,9 @@ rotation is likewise refused for printer output rather than approximated.
 Copies: printer languages embed them (`^PQ`, `P`, `PRINT`) and a PDF has one page per record and copy,
 so those jobs are sent once. A PNG holds one label, so a PNG batch is one image per record (file
 output: `labels-1.png`, `labels-2.png`, …) and copies are requested from the spooler per image.
+Native linear barcodes are sized like the designer draws them: the barcode is fitted inside its
+object box with its aspect kept, so the module width (whole dots, never wider than the box) follows
+the box width and the bar height follows the fitted drawing, centred in the box.
 TSPL/TSPL2 jobs are CRLF-framed with a terminated final `PRINT` line (like TSC's own drivers emit):
 line-oriented TSC firmware can silently ignore LF-only jobs — the spooler accepts them but nothing prints.
 

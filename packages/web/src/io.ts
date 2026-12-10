@@ -1,10 +1,12 @@
 import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
 
 type RenderSvgFn = (doc: LabelDocument, options?: RenderOptions) => string;
-let renderSvgPromise: Promise<RenderSvgFn> | undefined;
+type RendererModule = typeof import('../../core/dist/index.js');
+let rendererPromise: Promise<RendererModule> | undefined;
 /** Loads the SVG/barcode renderer chunk on first export instead of at startup. */
-const loadRenderSVG = (): Promise<RenderSvgFn> =>
-  (renderSvgPromise ??= import('../../core/dist/index.js').then((m) => m.renderSVG).catch((err: unknown) => { renderSvgPromise = undefined; throw err; }));
+const loadRenderer = (): Promise<RendererModule> =>
+  (rendererPromise ??= import('../../core/dist/index.js').catch((err: unknown) => { rendererPromise = undefined; throw err; }));
+const loadRenderSVG = (): Promise<RenderSvgFn> => loadRenderer().then((m) => m.renderSVG);
 
 export function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -94,7 +96,9 @@ export async function buildPrinterBytes(
   const gaps = printerLanguageGaps(doc, format, { record, records, dpi });
   if (gaps.length) throw new Error(`${gaps.join('; ')}. Use PDF or PNG.`);
   const bitmaps = await buildBrowserBitmaps(doc, format, record, records, dpi);
-  const text = fn(doc, { record, records, dpi, bitmaps, copies });
+  // Size native barcodes like the canvas draws them (same as the server's renderText).
+  const barcodeFits = (await loadRenderer()).barcodeFits(doc, { record, records, dpi });
+  const text = fn(doc, { record, records, dpi, bitmaps, copies, barcodeFits });
   // EPL/TSPL text is a byte-string and may carry raw bitmap bytes: send the exact bytes.
   return format === 'zpl' ? new TextEncoder().encode(text) : printerBytes(text);
 }

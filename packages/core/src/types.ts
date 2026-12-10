@@ -269,12 +269,30 @@ export interface LabelDocument {
   };
 }
 
+/** A linear barcode as the renderer encodes it (units of the barcode engine's SVG viewBox). */
+export interface BarcodeFit {
+  /** Module count of the bars (narrow-bar widths). */
+  modules: number;
+  /** Full drawing incl. human-readable text, as fitted into the object box. */
+  viewWidth: number;
+  viewHeight: number;
+  /** The bars alone (no text). */
+  barsWidth: number;
+  barsHeight: number;
+}
+
 export interface RenderOptions {
   record?: Record<string, unknown>;
   /** All records of the batch, for tables that repeat rows per record. */
   records?: Record<string, unknown>[];
   /** Pre-rasterised 1-bit bitmaps (by object id) for objects printer languages cannot draw. */
   bitmaps?: Record<string, Bitmap1>;
+  /**
+   * Encoded geometry of linear barcodes (by object id), from the barcode engine. Printer
+   * generators use it to size native barcodes the way the designer draws them (scaled to
+   * fit the object box, aspect kept); without it they fall back to fixed module widths.
+   */
+  barcodeFits?: Record<string, BarcodeFit>;
   index?: number;
   /** Total number of records in the batch (for {$count}). */
   count?: number;

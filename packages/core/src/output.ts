@@ -1,6 +1,6 @@
 import type { PDFDocument } from 'pdf-lib';
 import type { LabelDocument, RenderFormat, RenderOptions } from './types.js';
-import { renderSVG, sheetSizeMM } from './render.js';
+import { barcodeFits, renderSVG, sheetSizeMM } from './render.js';
 import { toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
@@ -17,12 +17,14 @@ const pdfLib = () => import('pdf-lib');
 export type { RenderFormat };
 
 export function renderText(doc: LabelDocument, format: RenderFormat, options: RenderOptions = {}): string {
+  // Native barcodes are sized like the designer draws them (see RenderOptions.barcodeFits).
+  const fitted = (): RenderOptions => (options.barcodeFits ? options : { ...options, barcodeFits: barcodeFits(doc, options) });
   switch (format) {
     case 'svg': return renderSVG(doc, options);
-    case 'zpl': return toZPL(doc, options);
-    case 'epl': return toEPL(doc, options);
-    case 'tspl': return toTSPL(doc, options);
-    case 'tspl2': return toTSPL2(doc, options);
+    case 'zpl': return toZPL(doc, fitted());
+    case 'epl': return toEPL(doc, fitted());
+    case 'tspl': return toTSPL(doc, fitted());
+    case 'tspl2': return toTSPL2(doc, fitted());
     default: throw new Error(`Format ${format} is binary`);
   }
 }

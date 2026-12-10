@@ -127,6 +127,33 @@ const geo = (o: LabelObject, dpi: number) => ({
   w: dots(toMm(o.width, o.unit), dpi), h: dots(toMm(o.height, o.unit), dpi),
 });
 
+/**
+ * Native linear-barcode placement matching the designer: the canvas scales the encoded
+ * barcode to fit the object box with its aspect kept ("meet", centred), so the native
+ * module width follows the box width and the bar height follows the fitted drawing — not
+ * the full box height. The module is a whole number of dots and never makes the bars
+ * wider than the box. Without a fit (direct generator calls) the old fixed sizing is kept.
+ * Offsets apply at 0° only; rotated barcodes keep their anchor.
+ */
+function linearPlacement(
+  o: BarcodeObject, options: RenderOptions, x: number, y: number, w: number, h: number,
+  fallbackModule: number, textH: number, maxModule = 10,
+): { x: number; y: number; module: number; barH: number } {
+  const fit = options.barcodeFits?.[o.id];
+  if (!fit || fit.modules <= 0) return { x, y, module: fallbackModule, barH: Math.max(10, h - textH) };
+  const k = Math.min(w / fit.viewWidth, h / fit.viewHeight); // dots per viewBox unit
+  const ideal = (k * fit.barsWidth) / fit.modules;
+  const module = Math.max(1, Math.min(maxModule, Math.round(ideal), Math.floor(w / fit.modules)));
+  const barH = Math.max(10, Math.round(fit.barsHeight * k));
+  const rot = ((o.rotation ?? 0) % 360 + 360) % 360;
+  if (rot !== 0) return { x, y, module, barH };
+  return {
+    x: x + Math.max(0, Math.round((w - fit.modules * module) / 2)),
+    y: y + Math.max(0, Math.round((h - fit.viewHeight * k) / 2)),
+    module, barH,
+  };
+}
+
 /** Top-left for a rasterised object: cardinal rotations keep the box centre, swapping w/h at 90°/270°. */
 function bitmapAt(o: LabelObject, x: number, y: number, w: number, h: number): [number, number] {
   const [bx, by] = rotBox(o, x, y, w, h);
@@ -196,12 +223,12 @@ function gs1EplPayload(data: string): string {
 const zplText = (s: string, ind = '_') => s.replace(/[\^~_\\\x00-\x1f\x7f]/g, (c) => `${ind}${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
 const zplRot = (deg = 0) => ({ 90: 'R', 180: 'I', 270: 'B' } as Record<number, string>)[((deg % 360) + 360) % 360] ?? 'N';
 
-function zplBarcode(o: BarcodeObject, x: number, y: number, w: number, h: number, data: string, module: number): string[] {
+function zplBarcode(o: BarcodeObject, x: number, y: number, w: number, h: number, data: string, module: number, barHeight?: number): string[] {
   const s = resolveSymbology(o.symbology);
   const r = zplRot(o.rotation);
   const hr = o.humanReadable ? 'Y' : 'N';
   const textH = o.humanReadable ? 30 : 0;
-  const barH = Math.max(10, h - textH);
+  const barH = barHeight ?? Math.max(10, h - textH);
   // Field data always goes through ^FH so record data cannot close the field (^FS) or start a command.
   const fd = (v: string) => `^FH^FD${zplText(v)}`;
   switch (s.bwip) {
@@ -304,8 +331,10 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
         }
         case 'barcode': {
           const data = stripControl(interpolate(o.data, ctx));
-          const module = Math.max(1, Math.min(10, Math.round(dpi / 100)));
-          out.push(`^BY${module},3,${h}`, ...zplBarcode(o, x, y, w, h, data, module).map((l) => l.replace('^FD', `${reverse}^FD`)));
+          const fallback = Math.max(1, Math.min(10, Math.round(dpi / 100)));
+          const p = options.barcodeFits?.[o.id] ? linearPlacement(o, options, x, y, w, h, fallback, o.humanReadable ? 30 : 0) : undefined;
+          const module = p?.module ?? fallback;
+          out.push(`^BY${module},3,${p?.barH ?? h}`, ...zplBarcode(o, p?.x ?? x, p?.y ?? y, w, h, data, module, p?.barH).map((l) => l.replace('^FD', `${reverse}^FD`)));
           break;
         }
         case 'shape': {
@@ -406,7 +435,9 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
           upca: 'UA0', upce: 'UE0', interleaved2of5: '2', itf14: '2', rationalizedCodabar: 'K', msi: 'M1',
         };
         const payload = s.gs1 ? gs1EplPayload(data) : data;
-        out.push(`B${x},${y},${r},${type[s.bwip] ?? '1'},${narrow},${narrow * 3},${h},${o.humanReadable ? 'B' : 'N'},${s.gs1 ? eplQuoteGs1(payload) : eplQuote(payload)}`);
+        // Without a fit, `h` (full box) stays the bar height as before.
+        const p = options.barcodeFits?.[o.id] ? linearPlacement(o, options, x, y, w, h, narrow, 0) : { x, y, module: narrow, barH: h };
+        out.push(`B${p.x},${p.y},${r},${type[s.bwip] ?? '1'},${p.module},${p.module * 3},${p.barH},${o.humanReadable ? 'B' : 'N'},${s.gs1 ? eplQuoteGs1(payload) : eplQuote(payload)}`);
       } else if (o.type === 'shape') {
         const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));
         const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);
@@ -547,7 +578,8 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
         })();
         const textH = o.humanReadable ? 24 : 0;
         // Human-readable alignment per manual: 0 none, 1 left, 2 centre, 3 right — centre matches the SVG renderer.
-        out.push(`BARCODE ${x},${y},"${type[s.bwip] ?? '128'}",${Math.max(10, h - textH)},${o.humanReadable ? 2 : 0},${rot},${narrow},${narrow * 2},${tsplQuote(payload)}`);
+        const p = linearPlacement(o, options, x, y, w, h, narrow, textH);
+        out.push(`BARCODE ${p.x},${p.y},"${type[s.bwip] ?? '128'}",${p.barH},${o.humanReadable ? 2 : 0},${rot},${p.module},${p.module * 2},${tsplQuote(payload)}`);
       } else if (o.type === 'shape') {
         const t = Math.max(1, dots(o.strokeWidth ?? 0.3, dpi));
         const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);
