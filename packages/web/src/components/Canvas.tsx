@@ -603,11 +603,16 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
             {/* Margin frame (single-label pages): the hatched strip around the design area is
                 part of the page but unavailable for objects — placement clamps to the design area. */}
             {(mL > 0 || mR > 0 || mT > 0 || mB > 0) && (
-              <div
-                class="page-margin-frame"
-                style={{ width: `${(pageW + mL + mR) * k}px`, height: `${(pageH + mT + mB) * k}px`, left: `${-mL * k}px`, top: `${-mT * k}px` }}
-                aria-hidden="true"
-              />
+              <>
+                <div
+                  class="page-margin-frame"
+                  style={{ width: `${(pageW + mL + mR) * k}px`, height: `${(pageH + mT + mB) * k}px`, left: `${-mL * k}px`, top: `${-mT * k}px` }}
+                  aria-hidden="true"
+                />
+                <div class="page-margin-caption" style={{ left: `${-mL * k}px`, top: `${(pageH + mB) * k + 3}px` }} aria-hidden="true">
+                  ▨ margin — unavailable
+                </div>
+              </>
             )}
             <div
               ref={hostRef}

@@ -202,11 +202,16 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 .page-svg { display: block; position: absolute; inset: 0; }
 .page-margin-frame {
   position: absolute; z-index: 0; pointer-events: none;
-  border: 1px dashed var(--border-strong); border-radius: 3px;
+  border: 1.5px dashed color-mix(in srgb, var(--warning) 75%, transparent); border-radius: 3px;
   box-shadow: var(--shadow-lg);
   background:
-    repeating-linear-gradient(45deg, color-mix(in srgb, var(--muted-foreground) 26%, transparent) 0 5px, transparent 5px 11px),
-    var(--muted);
+    repeating-linear-gradient(45deg, color-mix(in srgb, var(--warning) 42%, transparent) 0 5px, transparent 5px 11px),
+    repeating-linear-gradient(-45deg, color-mix(in srgb, var(--warning) 42%, transparent) 0 5px, transparent 5px 11px),
+    color-mix(in srgb, var(--warning) 14%, var(--muted));
+}
+.page-margin-caption {
+  position: absolute; z-index: 3; pointer-events: none; white-space: nowrap;
+  font-size: 10px; font-weight: 600; color: color-mix(in srgb, var(--warning) 85%, var(--foreground));
 }
 .page-origin-arrow {
   position: absolute; top: 0; left: 0; width: 15px; height: 15px; z-index: 2;
