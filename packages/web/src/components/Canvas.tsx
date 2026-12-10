@@ -607,6 +607,9 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                 <rect width="100%" height="100%" fill={bg} />
                 {drawn.map((o) => <g key={o.id} dangerouslySetInnerHTML={{ __html: htmlById.get(o.id) ?? '' }} />)}
               </svg>
+              {/* Corner arrow: this surface is the label being designed; sheet margins/gaps
+                  around it are added at print time and are not part of the design area. */}
+              <div class="page-origin-arrow" title="Label you are designing — margins/gaps are outside this area and added at print time" aria-hidden="true" />
               {showGrid && grid * k >= 5 && <div class="grid-overlay" />}
               {drawn.filter((o) => own.has(o.id) && (markupFn ? (htmlById.get(o.id) ?? '') !== '' : isObjectVisible(o, ctx))).map((o) => {
                 const sel = selectedSet.has(o.id);

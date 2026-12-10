@@ -163,16 +163,13 @@ function PagePanel() {
           <NumberField label={t('Gap across')} suffix={p.unit} value={gap.horizontal} min={0} max={maxDim} onChange={(v) => patchPage({ gap: { ...gap, horizontal: v } })} />
           <NumberField label={t('Gap down')} suffix={p.unit} value={gap.vertical} min={0} max={maxDim} onChange={(v) => patchPage({ gap: { ...gap, vertical: v } })} />
         </div>
-        {(sheet || margin.top || margin.right || margin.bottom || margin.left) ? (
-          <>
-            <h3 style="margin-top:12px">{t('Margins')}</h3>
-            <div class="grid2">
-              {(['top', 'right', 'bottom', 'left'] as const).map((side) => (
-                <NumberField key={side} label={side[0]!.toUpperCase() + side.slice(1)} suffix={p.unit} value={margin[side]} min={0} max={maxDim} onChange={(v) => patchPage({ margin: { ...margin, [side]: v } })} />
-              ))}
-            </div>
-          </>
-        ) : null}
+        <h3 style="margin-top:12px">{t('Margins')}</h3>
+        <div class="grid2">
+          {(['top', 'right', 'bottom', 'left'] as const).map((side) => (
+            <NumberField key={side} label={side[0]!.toUpperCase() + side.slice(1)} suffix={p.unit} value={margin[side]} min={0} max={maxDim} onChange={(v) => patchPage({ margin: { ...margin, [side]: v } })} />
+          ))}
+        </div>
+        <p class="hint">Margins sit outside the label and are added to the printed sheet size; new labels default to 1.3 mm left/right. The canvas shows the label itself — the corner arrow marks its origin.</p>
       </section>
       <section>
         <h3>{t('Printing')}</h3>

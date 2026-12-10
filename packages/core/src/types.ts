@@ -357,7 +357,9 @@ export function defaultPage(): PageDef {
     width: 100,
     height: 50,
     unit: 'mm',
-    margin: { top: 0, right: 0, bottom: 0, left: 0 },
+    // Default 1.3 mm side margins: thermal printheads/media typically can't print right up
+    // to the edge, so new labels start slightly inset (editable in Design → Sheet layout).
+    margin: { top: 0, right: 1.3, bottom: 0, left: 1.3 },
     gap: { horizontal: 0, vertical: 0 },
     columns: 1,
     rows: 1,

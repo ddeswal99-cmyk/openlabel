@@ -46,7 +46,7 @@ export function WizardDialog() {
   const preview = useMemo(() => {
     const entry = TEMPLATE_LIBRARY.find((x) => x.id === templateId);
     let preset: StockPreset | undefined;
-    if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h };
+    if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h, margin: { top: 0, right: 1.3, bottom: 0, left: 1.3 } };
     else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
     const basePage = entry ? entry.build().page : emptyDocument('preview').page;
     if (!entry && !preset) return null;
@@ -62,7 +62,7 @@ export function WizardDialog() {
       if (templateId.startsWith('user:')) doc = await api<LabelDocument>(`/api/templates/${encodeURIComponent(templateId)}`);
       else doc = entry ? entry.build() : emptyDocument('Untitled label');
       let preset: StockPreset | undefined;
-      if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h };
+      if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h, margin: { top: 0, right: 1.3, bottom: 0, left: 1.3 } };
       else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
       if (preset) doc = { ...doc, page: applyStock(doc.page, preset) };
       // newId() has a fallback outside secure contexts (crypto.randomUUID is missing on plain LAN HTTP).
@@ -137,14 +137,18 @@ export function WizardDialog() {
                           top: `${(g.top + r * (g.cellH + g.gapY)) * scale}px`,
                           width: `${g.cellW * scale}px`, height: `${g.cellH * scale}px`,
                         }}
-                      />
+                      >
+                        {r === 0 && c === 0 && <span class="wizard-cell-arrow" aria-hidden="true" />}
+                      </span>
                     )))
                     : <span class="wizard-sheet-note">{cells}-up sheet</span>}
                 </div>
               </div>
               <p class="hint">
                 {fmtMm(g.cellW)} × {fmtMm(g.cellH)} label
-                {cells > 1 ? ` · ${g.cols} × ${g.rows} per sheet (${fmtMm(g.width)} × ${fmtMm(g.height)} mm)` : ''}
+                {cells > 1 || g.left > 0 || g.right > 0 || g.top > 0 || g.bottom > 0 || g.gapX > 0 || g.gapY > 0
+                  ? ` · sheet ${fmtMm(g.width)} × ${fmtMm(g.height)} mm${cells > 1 ? ` (${g.cols} × ${g.rows} per sheet)` : ''} · ▼ label you design`
+                  : ''}
                 {preset ? ` · ${preset.label}` : ''}
               </p>
             </>

@@ -121,7 +121,7 @@ export const useStore = create<State>((set, get) => {
   return {
     doc: restored.doc,
     selected: [],
-    zoom: 2,
+    zoom: 1, // 100% at load (zoom is not persisted)
     grid: 1,
     snap: true,
     showGrid: true,
