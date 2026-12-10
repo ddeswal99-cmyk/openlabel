@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { lastStableReading, type FormDef, type FormField, type FormValues } from '@openlabel/core';
 import { readLocal } from '../store';
+import { loadQzSettings, readScaleViaQz } from '../qz';
 import { Field, Icon } from '../ui';
 
 /** Downscale a picture to at most `max` px on its long side and return a JPEG data URL. */
@@ -82,6 +83,7 @@ interface SerialPortLike {
 /** Read a weight from a serial scale (Web Serial: Chrome/Edge). The value stays editable by hand. */
 export function ScaleField({ value, onChange, unit }: { value: string; onChange: (v: string) => void; unit?: string }) {
   const [busy, setBusy] = useState(false);
+  const [qzBusy, setQzBusy] = useState(false);
   const [info, setInfo] = useState('');
   const supported = typeof navigator !== 'undefined' && 'serial' in navigator;
   const read = async () => {
@@ -114,14 +116,32 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
     } catch (e) { setInfo(`Scale: ${(e as Error).message}`); }
     finally { try { await port?.close(); } catch { /* already closed */ } setBusy(false); }
   };
+  /** Same reading via QZ Tray's serial bridge — works in browsers without Web Serial. */
+  const readQz = async () => {
+    setQzBusy(true);
+    setInfo('');
+    try {
+      const { port, text } = await readScaleViaQz(loadQzSettings(), Number(readLocal('openlabel:baud') ?? 9600));
+      const reading = lastStableReading(text);
+      if (!reading) setInfo(`No weight received via QZ Tray (${port}). Check cable, baud rate and that the scale streams data.`);
+      else {
+        onChange(String(reading.value));
+        setInfo(`${reading.value} ${reading.unit}${reading.stable ? '' : ' (unstable)'} · via QZ Tray ${port}`);
+      }
+    } catch (e) { setInfo(`QZ scale: ${(e as Error).message}`); }
+    finally { setQzBusy(false); }
+  };
   return (
     <div class="scale">
       <div class="num">
         <input type="text" inputMode="decimal" value={value} onInput={(e) => onChange((e.target as HTMLInputElement).value)} placeholder="Weight" />
         {unit && <em>{unit}</em>}
       </div>
-      <button type="button" class="btn small" disabled={busy || !supported} title={supported ? 'Read from a serial scale' : 'Web Serial needs Chrome or Edge'} onClick={read}>
+      <button type="button" class="btn small" disabled={busy || qzBusy || !supported} title={supported ? 'Read from a serial scale' : 'Web Serial needs Chrome or Edge'} onClick={read}>
         {busy ? 'Reading…' : 'Read scale'}
+      </button>
+      <button type="button" class="btn small" disabled={busy || qzBusy} title="Read via the local QZ Tray app (works in any browser)" onClick={readQz}>
+        {qzBusy ? 'Reading…' : 'Read via QZ Tray'}
       </button>
       {info && <small class="hint">{info}</small>}
     </div>

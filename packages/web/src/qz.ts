@@ -1,0 +1,310 @@
+/**
+ * QZ Tray integration (https://qz.io/docs): print from the browser through the local
+ * QZ Tray app — no server round-trip to the printer, and printers attached to the user's
+ * computer (USB/system printers) become available from the web UI.
+ *
+ * Signing follows the official model (qz.io/docs/signing):
+ *  - Certificate: `qz.security.setCertificatePromise` resolves the site's public cert
+ *    (pasted PEM, fetched URL, or none — then QZ Tray prompts per call).
+ *  - Signatures: `setSignatureAlgorithm('SHA512')` + `setSignaturePromise`, either
+ *    signed locally with a private key via WebCrypto (dev/demo, like the Flask app's
+ *    client-side signer) or by a signing server (recommended; the OpenLabel server
+ *    provides this at /api/qz/sign when OPENLABEL_QZ_PRIVATE_KEY_PATH is configured).
+ * The qz-tray.js library (~140 kB) is dynamically imported only when QZ is first used.
+ */
+import { sheetGrid, type LabelDocument } from '@openlabel/core';
+import { readLocal, writeLocal } from './store';
+import { buildPdfBytes, buildPngBytes, buildPrinterBytes, type PrinterLanguageFormat } from './io';
+import { bytesToBase64, signWithPrivateKeyPem, type QzSignAlgorithm } from './qzSign';
+import type { QzTrayApi } from 'qz-tray';
+
+export type QzCertMode = 'none' | 'pem' | 'url';
+export type QzSignMode = 'none' | 'local' | 'server';
+
+export interface QzSettings {
+  certMode: QzCertMode;
+  certPem: string;
+  certUrl: string;
+  signMode: QzSignMode;
+  /** Browser-held key — LOCAL/DEV ONLY (see UI warning); empty for server signing. */
+  privateKeyPem: string;
+  signUrl: string;
+  algorithm: QzSignAlgorithm;
+  /** QZ Tray host (usually localhost on the user's computer). */
+  host: string;
+  /** Second printer tried if the first fails. */
+  backupPrinter: string;
+  /** Bypass the OS driver for raw jobs (Linux/macOS `lpr -o raw`). */
+  forceRaw: boolean;
+  /** Spool each label as its own job (ZPL/TSPL; smoother large batches). */
+  spool: boolean;
+}
+
+export const QZ_DEFAULT_SETTINGS: QzSettings = {
+  certMode: 'none',
+  certPem: '',
+  certUrl: '/api/qz/cert',
+  signMode: 'none',
+  privateKeyPem: '',
+  signUrl: '/api/qz/sign',
+  algorithm: 'SHA512',
+  host: 'localhost',
+  backupPrinter: '',
+  forceRaw: false,
+  spool: false,
+};
+
+const QZ_SETTINGS_KEY = 'openlabel:qz';
+
+export function loadQzSettings(): QzSettings {
+  try {
+    const parsed = JSON.parse(readLocal(QZ_SETTINGS_KEY) ?? '{}') as Partial<QzSettings>;
+    const merged: QzSettings = { ...QZ_DEFAULT_SETTINGS, ...parsed };
+    if (!['none', 'pem', 'url'].includes(merged.certMode)) merged.certMode = 'none';
+    if (!['none', 'local', 'server'].includes(merged.signMode)) merged.signMode = 'none';
+    if (!['SHA512', 'SHA256', 'SHA1'].includes(merged.algorithm)) merged.algorithm = 'SHA512';
+    return merged;
+  } catch { return { ...QZ_DEFAULT_SETTINGS }; }
+}
+
+export function saveQzSettings(s: QzSettings): void {
+  writeLocal(QZ_SETTINGS_KEY, JSON.stringify(s));
+}
+
+let qzPromise: Promise<QzTrayApi> | undefined;
+
+async function loadQz(): Promise<QzTrayApi> {
+  if (!qzPromise) {
+    qzPromise = import('qz-tray').then((m) => {
+      const api = (m as { default?: QzTrayApi }).default ?? (globalThis as { qz?: QzTrayApi }).qz;
+      if (!api) throw new Error('QZ Tray library failed to initialise');
+      return api;
+    }).catch((e) => { qzPromise = undefined; throw e; });
+  }
+  return qzPromise;
+}
+
+function authHeadersFor(url: URL): Record<string, string> {
+  // Only ever send our API token to our own origin — signing/cert URLs may be external.
+  const token = url.origin === location.origin ? readLocal('openlabel:token') : null;
+  return token ? { authorization: `Bearer ${token}` } : {};
+}
+
+async function signViaServer(signUrl: string, toSign: string, algorithm: QzSignAlgorithm): Promise<string> {
+  const url = new URL(signUrl, location.origin);
+  url.searchParams.set('request', toSign);
+  url.searchParams.set('alg', algorithm);
+  const res = await fetch(url, { cache: 'no-store', headers: { accept: 'text/plain', ...authHeadersFor(url) } });
+  const text = (await res.text()).trim();
+  if (!res.ok) throw new Error(`Signing server HTTP ${res.status}${text ? `: ${text.slice(0, 160)}` : ''}`);
+  // Official sample servers return the bare base64 signature; tolerate {signature} JSON too.
+  let sig = text;
+  if (sig.startsWith('{')) {
+    try { sig = String((JSON.parse(sig) as { signature?: unknown }).signature ?? sig); } catch { /* keep raw text */ }
+  }
+  sig = sig.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/=]+$/.test(sig)) throw new Error('Signing server did not return a base64 signature');
+  return sig;
+}
+
+/** Wire certificate + signature handlers from settings. Call before connecting. */
+function applySecurity(qz: QzTrayApi, s: QzSettings): void {
+  if (s.certMode === 'pem' && s.certPem.trim()) {
+    const pem = s.certPem.trim();
+    qz.security.setCertificatePromise(async () => pem);
+  } else if (s.certMode === 'url' && s.certUrl.trim()) {
+    const certUrl = s.certUrl.trim();
+    qz.security.setCertificatePromise(async () => {
+      const url = new URL(certUrl, location.origin);
+      const res = await fetch(url, { cache: 'no-store', headers: { accept: 'text/plain', ...authHeadersFor(url) } });
+      if (!res.ok) throw new Error(`Certificate HTTP ${res.status}`);
+      return res.text();
+    });
+  }
+  if (s.signMode === 'local') {
+    if (!s.privateKeyPem.trim()) throw new Error('QZ signing mode is "local" but no private key is configured (Settings in the Print dialog)');
+    const pem = s.privateKeyPem;
+    qz.security.setSignatureAlgorithm(s.algorithm);
+    qz.security.setSignaturePromise(async (toSign) => signWithPrivateKeyPem(pem, toSign, s.algorithm));
+  } else if (s.signMode === 'server') {
+    if (!s.signUrl.trim()) throw new Error('QZ signing mode is "server" but no sign URL is configured');
+    const { signUrl, algorithm } = s;
+    qz.security.setSignatureAlgorithm(algorithm);
+    qz.security.setSignaturePromise(async (toSign) => signViaServer(signUrl, toSign, algorithm));
+  } else {
+    qz.security.setSignaturePromise(async () => ''); // unsigned: QZ Tray prompts per call
+  }
+}
+
+/** Connect to the local QZ Tray app (applying cert/signing settings first). */
+export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
+  const qz = await loadQz();
+  applySecurity(qz, s);
+  if (qz.websocket.isActive()) return qz;
+  try {
+    await qz.websocket.connect({ host: s.host.trim() || 'localhost', retries: 1, delay: 1 });
+  } catch (e) {
+    throw new Error(`Could not connect to QZ Tray at ${s.host || 'localhost'} — is QZ Tray running on this computer? (https://qz.io/download) ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return qz;
+}
+
+export interface QzPrinterList { names: string[]; defaultPrinter?: string }
+
+export async function listQzPrinters(s: QzSettings): Promise<QzPrinterList> {
+  const qz = await ensureQzConnected(s);
+  const found = await qz.printers.find();
+  const names = (Array.isArray(found) ? found : [found]).filter((n): n is string => typeof n === 'string');
+  let defaultPrinter: string | undefined;
+  try { defaultPrinter = await qz.printers.getDefault(); } catch { /* older tray versions */ }
+  return { names, defaultPrinter };
+}
+
+export async function qzVersion(s: QzSettings): Promise<string> {
+  const qz = await ensureQzConnected(s);
+  return qz.websocket.getVersion();
+}
+
+/**
+ * One-shot printer status: start listening to the printer (or all), then ask QZ for the
+ * most recent status. Resolves with a human-readable summary (never rejects on timeout).
+ */
+export async function getQzPrinterStatus(s: QzSettings, printer: string): Promise<string> {
+  const qz = await ensureQzConnected(s);
+  return await new Promise<string>((resolve) => {
+    let settled = false;
+    const finish = (text: string) => { if (!settled) { settled = true; resolve(text); } };
+    const timer = setTimeout(() => finish('Connected — no status event reported (this printer may not report status)'), 4000);
+    qz.printers.setPrinterCallbacks((evt) => {
+      clearTimeout(timer);
+      const status = String(evt.statusText ?? evt.status ?? evt.eventType ?? 'status');
+      const message = evt.message ? `: ${String(evt.message)}` : '';
+      const name = evt.printerName ? `${String(evt.printerName)} · ` : '';
+      finish(`${name}${status}${message}`);
+    });
+    (async () => {
+      try {
+        await qz.printers.startListening(printer.trim() || null);
+        await qz.printers.getStatus();
+      } catch (e) {
+        clearTimeout(timer);
+        finish(`Status unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    })();
+  });
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const sep = new Uint8Array([0x0a]);
+  const total = parts.reduce((n, p) => n + p.length, 0) + Math.max(0, parts.length - 1);
+  const out = new Uint8Array(total);
+  let off = 0;
+  parts.forEach((p, i) => { if (i) out.set(sep, off++); out.set(p, off); off += p.length; });
+  return out;
+}
+
+export interface QzPrintJob {
+  doc: LabelDocument;
+  format: PrinterLanguageFormat | 'pdf' | 'png';
+  printer: string;
+  copies: number;
+  dpi: number;
+  /** Records to print (defaults merged in); falls back to `record`. */
+  records?: Record<string, unknown>[];
+  record?: Record<string, unknown>;
+  settings: QzSettings;
+}
+
+async function printToPrinter(qz: QzTrayApi, job: QzPrintJob, printerName: string, list: Record<string, unknown>[]): Promise<number> {
+  const { doc, format, copies, dpi, settings } = job;
+  const jobName = doc.name || 'OpenLabel label';
+  if (format === 'pdf' || format === 'png') {
+    const sheet = sheetGrid(doc.page);
+    const config = qz.configs.create(printerName, {
+      copies, jobName, colorType: 'grayscale', density: String(dpi),
+      size: { width: sheet.width / 25.4, height: sheet.height / 25.4 }, units: 'in',
+      interpolation: 'nearest-neighbor',
+      ...(settings.forceRaw ? { forceRaw: true } : {}),
+    });
+    for (const record of list) {
+      const bytes = format === 'pdf' ? await buildPdfBytes(doc, record, list, dpi) : await buildPngBytes(doc, record, list, dpi);
+      const data = [{ type: 'pixel', format, flavor: 'base64', data: bytesToBase64(bytes) }];
+      await qz.print(config, data);
+    }
+    return list.length * copies;
+  }
+  const parts: Uint8Array[] = [];
+  for (const record of list) parts.push(await buildPrinterBytes(doc, format, record, list, dpi, copies));
+  const configOpts: Record<string, unknown> = { jobName };
+  if (settings.forceRaw) configOpts.forceRaw = true;
+  if (settings.spool && format !== 'epl') {
+    // One spool job per label — steadier for large batches over the websocket.
+    configOpts.spool = { end: format === 'zpl' ? '^XZ' : 'PRINT 1,', size: 1 };
+  }
+  const config = qz.configs.create(printerName, configOpts);
+  const data = [{ type: 'raw', format: 'command', flavor: 'base64', data: bytesToBase64(concatBytes(parts)) }];
+  await qz.print(config, data);
+  return list.length * copies;
+}
+
+/**
+ * Print through QZ Tray, trying the configured backup printer if the primary fails.
+ * Note: this renders in the browser, so server-side print automations and the
+ * document print-password (checked by the server print path) do not run here.
+ */
+export async function printViaQz(job: QzPrintJob): Promise<{ labels: number; printer: string }> {
+  const { doc, settings } = job;
+  if (doc.security?.printPassword) {
+    throw new Error('This label is protected by a print password, which only the server print path can check. Print it via network/system/file instead of QZ Tray.');
+  }
+  const qz = await ensureQzConnected(settings);
+  const list = (job.records?.length ? job.records : [job.record ?? {}]).map((r) => ({ ...(doc.defaults ?? {}), ...r }));
+  const candidates = [job.printer.trim(), settings.backupPrinter.trim()].filter(Boolean);
+  const unique = [...new Set(candidates)];
+  if (!unique.length) {
+    try { unique.push(await qz.printers.getDefault()); } catch { /* fall through to the error below */ }
+  }
+  if (!unique.length) throw new Error('No QZ printer selected (connect to QZ Tray and pick a printer, or leave the name empty to use the system default)');
+  const errors: string[] = [];
+  for (const printerName of unique) {
+    try {
+      const labels = await printToPrinter(qz, job, printerName, list);
+      return { labels, printer: printerName };
+    } catch (e) { errors.push(`${printerName}: ${e instanceof Error ? e.message : String(e)}`); }
+  }
+  throw new Error(`QZ Tray printing failed — ${errors.join(' · ')}`);
+}
+
+/** Small raw test label, so the connection/signing/printer path can be verified quickly. */
+export async function qzTestPrint(settings: QzSettings, printer: string): Promise<string> {
+  const qz = await ensureQzConnected(settings);
+  const name = printer.trim() || await qz.printers.getDefault().catch(() => '');
+  if (!name) throw new Error('No QZ printer selected');
+  const config = qz.configs.create(name, { jobName: 'OpenLabel QZ test' });
+  const zpl = '^XA^FO20,20^A0N,28,28^FDQZ TRAY TEST^FS^XZ';
+  await qz.print(config, [{ type: 'raw', format: 'command', flavor: 'base64', data: bytesToBase64(new TextEncoder().encode(zpl)) }]);
+  return name;
+}
+
+/**
+ * Read a serial scale through QZ Tray (for browsers without Web Serial): opens the first
+ * serial port at the configured baud rate, collects streamed output for a few seconds.
+ */
+export async function readScaleViaQz(settings: QzSettings, baudRate: number, collectMs = 2500): Promise<{ port: string; text: string }> {
+  const qz = await ensureQzConnected(settings);
+  const ports = await qz.serial.findPorts();
+  if (!ports?.length) throw new Error('QZ Tray found no serial ports (is the scale connected? On Linux the user needs the dialout group)');
+  const port = ports[0]!;
+  let text = '';
+  qz.serial.setSerialCallbacks((evt) => { if (evt.type !== 'ERROR' && evt.output) text += evt.output; });
+  try {
+    await qz.serial.openPort(port, {
+      baudRate, dataBits: 8, stopBits: 1, parity: 'NONE', flowControl: 'NONE',
+      rx: { start: '\x02', end: '\r', width: null },
+    });
+    await new Promise((r) => setTimeout(r, collectMs));
+  } finally {
+    try { await qz.serial.closePort(port); } catch { /* already closed */ }
+  }
+  return { port, text };
+}

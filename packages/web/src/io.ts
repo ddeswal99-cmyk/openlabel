@@ -79,24 +79,62 @@ async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | '
   return bitmaps;
 }
 
+export type PrinterLanguageFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2';
+
+/**
+ * Render one record to raw printer-language bytes in the browser (native commands plus
+ * rasterised bitmap objects). Shared by file export and QZ Tray printing. Anything the
+ * language cannot reproduce is refused, not dropped.
+ */
+export async function buildPrinterBytes(
+  doc: LabelDocument, format: PrinterLanguageFormat, record: Record<string, unknown>,
+  records?: Record<string, unknown>[], dpi = 203, copies = 1,
+): Promise<Uint8Array> {
+  const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : format === 'tspl2' ? toTSPL2 : toTSPL;
+  const gaps = printerLanguageGaps(doc, format, { record, records, dpi });
+  if (gaps.length) throw new Error(`${gaps.join('; ')}. Use PDF or PNG.`);
+  const bitmaps = await buildBrowserBitmaps(doc, format, record, records, dpi);
+  const text = fn(doc, { record, records, dpi, bitmaps, copies });
+  // EPL/TSPL text is a byte-string and may carry raw bitmap bytes: send the exact bytes.
+  return format === 'zpl' ? new TextEncoder().encode(text) : printerBytes(text);
+}
+
+/** Render one record to a PDF (image-based, like the PNG export but PDF-wrapped). */
+export async function buildPdfBytes(
+  doc: LabelDocument, record: Record<string, unknown>, records?: Record<string, unknown>[], dpi = 300,
+): Promise<Uint8Array> {
+  const renderSVG = await loadRenderSVG();
+  const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
+  const { PDFDocument } = await import('pdf-lib');
+  const pdf = await PDFDocument.create();
+  const image = await pdf.embedPng(await (await toBlob(canvas, 'image/png')).arrayBuffer());
+  const size = sheetGrid(doc.page); // whole-sheet size in mm (same value sheetSizeMM returns)
+  const page = pdf.addPage([(size.width * 72) / 25.4, (size.height * 72) / 25.4]);
+  page.drawImage(image, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
+  return new Uint8Array(await pdf.save());
+}
+
+/** Render one record to PNG bytes. */
+export async function buildPngBytes(
+  doc: LabelDocument, record: Record<string, unknown>, records?: Record<string, unknown>[], dpi = 300,
+): Promise<Uint8Array> {
+  const renderSVG = await loadRenderSVG();
+  const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
+  return new Uint8Array(await (await toBlob(canvas, 'image/png')).arrayBuffer());
+}
+
 export async function exportDocument(doc: LabelDocument, format: RenderFormat, record: Record<string, unknown>, dpi = 300, records?: Record<string, unknown>[]): Promise<void> {
   const base = slug(doc.name);
   if (format === 'svg') return download(new Blob([ (await loadRenderSVG())(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
   if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
-    const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : format === 'tspl2' ? toTSPL2 : toTSPL;
     // Tables are emitted natively; bitmap objects are rasterised here on canvas.
-    // Anything still unsupported is refused, not dropped.
-    const gaps = printerLanguageGaps(doc, format, { record, records, dpi: 203 });
-    if (gaps.length) throw new Error(`${gaps.join('; ')}. Use PDF or PNG.`);
-    const bitmaps = await buildBrowserBitmaps(doc, format, record, records, 203);
-    const text = fn(doc, { record, records, dpi: 203, bitmaps });
-    // EPL/TSPL text is a byte-string and may carry raw bitmap bytes: send the exact bytes.
-    const part = format === 'zpl' ? text : printerBytes(text);
-    return download(new Blob([part as BlobPart], { type: 'text/plain' }), `${base}.${format}`);
+    const bytes = await buildPrinterBytes(doc, format, record, records, 203);
+    return download(new Blob([bytes as BlobPart], { type: 'text/plain' }), `${base}.${format}`);
   }
+  if (format === 'png') return download(new Blob([await buildPngBytes(doc, record, records, dpi) as BlobPart], { type: 'image/png' }), `${base}.png`);
+  if (format === 'pdf') return download(new Blob([await buildPdfBytes(doc, record, records, dpi) as BlobPart], { type: 'application/pdf' }), `${base}.pdf`);
   const renderSVG = await loadRenderSVG();
   const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
-  if (format === 'png') return download(await toBlob(canvas, 'image/png'), `${base}.png`);
   if (format === 'jpg') return download(await toBlob(canvas, 'image/jpeg', 0.92), `${base}.jpg`);
   if (format === 'bmp' || format === 'tiff' || format === 'pbm') {
     const img = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
@@ -105,13 +143,6 @@ export async function exportDocument(doc: LabelDocument, format: RenderFormat, r
     const type = format === 'bmp' ? 'image/bmp' : format === 'tiff' ? 'image/tiff' : 'image/x-portable-bitmap';
     return download(new Blob([bytes as BlobPart], { type }), `${base}.${format}`);
   }
-  const { PDFDocument } = await import('pdf-lib');
-  const pdf = await PDFDocument.create();
-  const image = await pdf.embedPng(await (await toBlob(canvas, 'image/png')).arrayBuffer());
-  const size = sheetGrid(doc.page); // whole-sheet size in mm (same value sheetSizeMM returns)
-  const page = pdf.addPage([(size.width * 72) / 25.4, (size.height * 72) / 25.4]);
-  page.drawImage(image, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
-  download(new Blob([(await pdf.save()) as BlobPart], { type: 'application/pdf' }), `${base}.pdf`);
 }
 
 export function saveJson(doc: LabelDocument): void {

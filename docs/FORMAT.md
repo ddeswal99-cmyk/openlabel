@@ -274,6 +274,31 @@ Copies: printer languages embed them (`^PQ`, `P`, `PRINT`) and a PDF has one pag
 so those jobs are sent once. A PNG holds one label, so a PNG batch is one image per record (file
 output: `labels-1.png`, `labels-2.png`, …) and copies are requested from the spooler per image.
 
+### QZ Tray (browser printing)
+
+The designer's Print dialog also offers **QZ Tray** ([qz.io](https://qz.io)): the label is rendered in
+the browser and sent to the local QZ Tray app over `ws://localhost:8182` (or your configured host),
+which prints to printers attached to the user's computer. Printer languages go out as raw
+`command/base64`; PDF/PNG go out as pixel jobs scaled to the label size. The dialog can connect,
+list printers (with the system default), print a test label, read live printer status
+(`printers.startListening`/`getStatus`), retry on a backup printer, spool each label separately
+(ZPL/TSPL) and force raw output; the form page's "Read scale" fields can also read a serial scale
+through QZ Tray. Because rendering happens in the browser, server `beforePrint`/`afterPrint`
+automations and the document print password do not run on this path (QZ printing is refused for
+password-protected labels).
+
+Silent printing needs signing (QZ prompts per call otherwise). In Print → QZ Tray → *certificate &
+signing* you can paste a certificate PEM, fetch one from a URL (e.g. `/api/qz/cert`), pick the
+Flask-app/QZ **demo certificate + key** preset (the published demo pair — dev only), or download the
+configured certificate as `digital-certificate.txt`. Signatures are SHA-512 with RSA by default
+(SHA-256/SHA-1 selectable): either sign in the browser with a pasted private key (dev only — the key
+is stored in that browser's local storage) or, recommended, have a signing server sign. The OpenLabel
+server can be that signer: set `OPENLABEL_QZ_PRIVATE_KEY_PATH` (and optionally
+`OPENLABEL_QZ_CERTIFICATE_PATH`) and use sign mode *Signing server* with URL `/api/qz/sign` and
+certificate URL `/api/qz/cert`. Both endpoints require an operator token except on loopback, like
+the rest of the API; the private key never leaves the server. QZ Tray must trust the certificate
+(its Site Manager / `override.crt`) for prompt-free printing.
+
 Reprints (`POST /api/reprints/:id`) are exact: they reuse the job's records (including fields computed
 by `beforePrint`, which does not run again), its serial numbers and the time it was first printed for
 `{$date}`/`{$now}`.

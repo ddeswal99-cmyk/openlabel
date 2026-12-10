@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { defaultValues, recordFromForm, validateForm, type FormValues, type LabelDocument, type RenderOptions } from '@openlabel/core';
 import { ApiError, api, readLocal } from '../store';
+import { loadQzSettings, printViaQz } from '../qz';
 import { Icon, NumberField } from '../ui';
 import { FormFields } from './FormFields';
 
@@ -8,12 +9,14 @@ type PrintCfg = Record<string, string | number>;
 
 /** The transport the designer's Print dialog last used; the dialog keeps old fields (a host) after switching. */
 function printTransport(cfg: PrintCfg): string {
+  if (cfg.transport === 'qz') return 'qz'; // browser-local: handled in print() below, never sent to the server
   if (cfg.transport === 'windows' || cfg.transport === 'cups' || cfg.transport === 'file') return cfg.transport;
   return cfg.host ? 'tcp' : 'file';
 }
 
 function printerLabel(cfg: PrintCfg): string {
   const t = printTransport(cfg);
+  if (t === 'qz') return `QZ Tray: ${cfg.printer || '(system default)'}`;
   if (t === 'tcp') return `${cfg.host}:${cfg.port ?? 9100}`;
   if (t === 'file') return `file ${cfg.path || '(default name)'}`;
   return String(cfg.printer || 'system default');
@@ -88,6 +91,15 @@ export function FormPage({ id }: { id: string }) {
     setBusy(true); setMessage(null);
     try {
       const transport = printTransport(cfg);
+      if (transport === 'qz') {
+        const fmt = (['zpl', 'epl', 'tspl', 'tspl2', 'pdf', 'png'].includes(String(cfg.format)) ? String(cfg.format) : 'zpl') as 'zpl';
+        const res = await printViaQz({
+          doc: doc!, format: fmt, printer: String(cfg.printer || ''), copies, dpi: Number(cfg.dpi ?? 203),
+          records: [record], settings: loadQzSettings(),
+        });
+        setMessage({ ok: true, text: `Printed ${res.labels} label(s) → QZ Tray: ${res.printer}` });
+        return;
+      }
       const job = await api<{ labels: number; target?: string }>('/api/print', {
         documentId: id, formValues: values, copies, format: cfg.format ?? 'zpl', dpi: cfg.dpi ?? 203, printPassword: password || undefined,
         failover: [{ transport, host: cfg.host || undefined, port: cfg.port || undefined, name: cfg.printer || undefined, path: cfg.path || undefined }],
