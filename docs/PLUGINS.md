@@ -1,10 +1,11 @@
 # Plugins
 
-Status: **Phase 2 — core plugins.** A plugin can add label stock presets, templates, UI
-translations and themes (data only), plus **symbols**, **GS1 application identifiers** and
-**custom object types** drawn by its own code (`main.core`). Server plugins, UI panels, data
-sources and printer languages are designed (ADR-010/011) and arrive in later phases; `main.web`
-and `main.server` entries are not run yet.
+Status: **Phase 3 — server plugins.** A plugin can add label stock presets, templates, UI
+translations and themes (data only); **symbols**, **GS1 application identifiers** and **custom
+object types** drawn by its own code (`main.core`); and **server code** (`main.server`): HTTP
+routes, reactions to print and document events, settings and secrets. UI panels, data sources
+and printer languages are designed (ADR-010/011) and arrive in later phases; `main.web` entries
+are not run yet.
 
 ## Installing, removing, restarting
 
@@ -26,10 +27,39 @@ change is written to the audit log. Plugins live in `<data-dir>/plugins/<plugin 
 loading any plugin; the Plugins dialog still lists and manages them. In the designer, `?safe=1`
 in the address skips all plugin code in that browser.
 
-**Plugin code has full access.** A `main.core` entry runs inside the server process and in
-every designer page that needs it, with the same rights as OpenLabel itself; the Plugins dialog
-marks such plugins **Full access**. Install only plugins you trust. (Isolation arrives in a
-later phase; until then declared `permissions` are informational.)
+**Plugin code has full access.** `main.core` runs inside the server process and in every
+designer page that needs it, `main.server` inside the server process — with the same rights as
+OpenLabel itself. The Plugins dialog marks such plugins **Full access**. Install only plugins
+you trust. (Isolation arrives in a later phase; until then declared `permissions` are
+disclosure, except `server.routes`, which a plugin must declare to register routes.)
+
+**Settings, log:** a plugin with `configuration` gets a **Settings** form in the Plugins dialog
+(admin); changes apply immediately, without a restart. Secrets (`"secret": true`) are
+write-only: once saved they are never shown or sent to a browser again, only whether one is
+set. Settings live in `plugins/config.json` (owner-only), a plugin's own files in
+`plugin-data/<id>/` — both are kept when a plugin is updated or removed. **Log** shows what the
+plugin logged since the server started, including activation errors and failing routes.
+
+**Command line** (works on the data folder directly; changes apply at the next restart):
+
+```
+openlabel plugin list [--json]
+openlabel plugin install acme.olplugin [--replace]
+openlabel plugin enable|disable|uninstall acme.labels
+openlabel plugin doctor [folder | plugin id] [--no-run]
+```
+
+`doctor` checks a plugin before you ship or install it: manifest, contributions, templates,
+entry files, imports the runtime cannot resolve (packages must be bundled), a bundled copy of
+Preact, and — unless `--no-run` — activates its code, renders each object type with its
+defaults and starts its server entry against stub services.
+
+**Plugin changes and approvals:** when a label is approved, the approval records the exact
+plugins it uses (`{id, version, sha256}`); every print job records them too. If an approved
+label — or a reprint — is printed after one of those plugins changed, printing still goes
+ahead, but the response carries `pluginDrift`, the designer shows a warning, and the audit log
+gets a `print:plugin-drift` entry. The print history (Reprint list) is kept in
+`print-history.jsonl` and survives restarts.
 
 Errors never stop the server: an invalid, incompatible or broken plugin, or one whose
 dependency is missing, is listed with the reason and skipped while the others load.
@@ -137,6 +167,39 @@ Only `.js`, `.mjs`, `.css`, `.svg`, `.png` and `.woff2` files are served from a 
 See `fixtures/plugins/openlabel.inspection-seal/` for a complete example (a seal object, two
 symbols and AI 7003).
 
+### The server entry
+
+`main.server` is an ES module (`.mjs`) that may use `node:` built-ins but no packages (bundle
+them — the OpenLabel binary has no `node_modules`), and reaches OpenLabel through `ctx`:
+
+```js
+export function activate(ctx) {
+  ctx.routes.register([                                     // needs "permissions": ["server.routes"]
+    { method: 'GET', path: '/summary', handler: () => ({ total: 42 }) },              // viewer+
+    { method: 'POST', path: '/reset', role: 'admin', handler: (req) => { ctx.audit.record('reset', req.user); return { ok: true }; } },
+  ]);
+  ctx.events.on('print:after', (e) => ctx.logger.info(`${e.labels} label(s) of ${e.documentId}`));
+  const key = ctx.config.get('apiKey');                    // settings and secrets from `configuration`
+  ctx.config.onChange((k) => ctx.logger.info(`${k} changed`));
+}
+```
+
+| `ctx.` | |
+|---|---|
+| `routes.register([{ method, path, role?, handler(req, reply) }])` | Served at `/api/plugins/<id><path>` behind OpenLabel's login. `role` (`viewer`/`operator`/`designer`/`admin`) defaults to `viewer` for GET, `operator` otherwise. `req` has `params`, `query`, `body`, `role`, `user` and headers without credentials. Return a value (JSON, or a string with `reply.type(...)`); nothing → 204. Throw `ctx.error(status, message)` for an HTTP error; any other exception answers 500 and is logged. |
+| `events.on(name, fn)` | `print:before`, `print:after` (with `jobId`, `labels`, `reprint`), `print:failed`, `document:changed`. A listener that throws is logged and never affects printing. |
+| `config.get(key)`, `config.all()`, `config.onChange(fn)` | Settings from `configuration`, secrets included (server only). |
+| `dataDir` | The plugin's own folder, kept across updates. |
+| `documents.get(id)`, `documents.list()` | Read-only stored labels. |
+| `audit.record(action, detail?, documentId?)` | Audit log entry `plugin:<id>:<action>`. |
+| `services.register(name, api)`, `services.get(name)` | Share an API with other plugins (one owner per name). |
+| `logger`, `subscriptions`, `pluginId`, `version`, `host` | Everything registered through `ctx` is removed when the plugin is disabled or the server restarts. |
+
+Activation has 5 seconds. A plugin whose server (or core) code fails to load is rolled back as a
+whole and shown as an error with the reason; the server and the other plugins keep running.
+See `fixtures/plugins/openlabel.print-stats/` (counts printed labels; routes, events, settings
+with a secret, data folder, audit).
+
 ## HTTP API
 
 | Method | Path | Role | |
@@ -147,4 +210,8 @@ symbols and AI 7003).
 | POST | `/api/plugins/install` | admin | `{ name, content: base64, replace? }` — 409 `PLUGIN_EXISTS` unless `replace` |
 | POST | `/api/plugins/enable` | admin | `{ id, enabled }` |
 | POST | `/api/plugins/uninstall` | admin | `{ id }` |
+| GET | `/api/plugins/config?id=` | admin | Settings schema, values (secrets omitted) and `secretsSet` |
+| POST | `/api/plugins/config` | admin | `{ id, values }` — a value sets, `null` resets/clears; applied live, audited (`plugin-config`, keys only) |
+| GET | `/api/plugins/logs?id=` | admin | The plugin's log lines since the server started |
+| any | `/api/plugins/<id>/<path>` | per route | Routes registered by a plugin's server code |
 | POST | `/api/server/restart` | admin | In-process restart; `/health` returns a new `boot` id once it is back |

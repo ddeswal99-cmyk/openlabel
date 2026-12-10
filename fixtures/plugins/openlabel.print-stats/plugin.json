@@ -1,0 +1,23 @@
+{
+  "$schema": "../../../packages/plugin-api/plugin.schema.json",
+  "id": "openlabel.print-stats",
+  "version": "1.0.0",
+  "displayName": "Print stats",
+  "description": "Example server plugin: counts printed labels per document from print events, keeps them in its data folder and serves them over a small API.",
+  "publisher": "openlabel",
+  "license": "MIT",
+  "engines": { "openlabel": ">=0.3.0 <1.0.0" },
+  "apiVersion": 1,
+  "main": { "server": "server.mjs" },
+  "activationEvents": ["onStartup"],
+  "permissions": ["server.routes", "filesystem"],
+  "configuration": {
+    "title": "Print stats",
+    "properties": {
+      "title": { "type": "string", "default": "Labels printed", "description": "Heading returned by /summary", "order": 1 },
+      "countReprints": { "type": "boolean", "default": true, "description": "Count reprints too", "order": 2 },
+      "topN": { "type": "integer", "default": 5, "minimum": 1, "maximum": 50, "description": "Documents listed in /summary", "order": 3 },
+      "exportKey": { "type": "string", "secret": true, "description": "Key required by /export (never shown again once saved)", "order": 4 }
+    }
+  }
+}

@@ -366,6 +366,96 @@ program.command('sync <url>')
     process.exitCode = r.errors.length ? 1 : 0;
   });
 
+// --- plugins: manage the plugins folder of a data directory (changes apply when the server restarts) ---
+const plugin = program.command('plugin').description('Manage plugins (install, enable, disable, uninstall, check)');
+const dataDirOf = async (d?: string) => d ?? process.env.OPENLABEL_DATA_DIR ?? (await import('node:path')).join((await import('node:os')).homedir(), '.openlabel');
+async function pluginManager(dataDir?: string) {
+  const { DocumentStore, PluginManager, OPENLABEL_VERSION } = await import('@openlabel/server');
+  const { PLUGIN_API_VERSION } = await import('@openlabel/plugin-api');
+  const dir = await dataDirOf(dataDir);
+  // Not loaded (no code runs): the CLI only reads and changes files, like the Plugins dialog.
+  const manager = new PluginManager(dir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, false);
+  const audit = (action: string, detail: string) => new DocumentStore(dir).auditLog().record({ user: 'cli', action, detail });
+  return { manager, audit };
+}
+const restartNote = () => console.log('Restart the server (or use Restart in File → Plugins…) to apply.');
+
+plugin.command('list')
+  .description('List installed plugins with status, contributions and problems')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .option('--json', 'machine-readable output')
+  .action(async (opts) => {
+    const { manager } = await pluginManager(opts.dataDir);
+    const list = manager.list();
+    if (opts.json) { console.log(JSON.stringify(list, null, 2)); return; }
+    if (!list.length) { console.log('No plugins installed.'); return; }
+    for (const p of list) {
+      console.log(`${p.id} ${p.version}  ${p.status}${p.code.length ? `  [full access: ${p.code.join('+')} code]` : ''}`);
+      if (p.contributes.length) console.log(`  adds ${p.contributes.join(', ')}`);
+      for (const e of p.errors) console.log(`  error: ${e}`);
+      for (const w of p.warnings) console.log(`  warning: ${w}`);
+    }
+  });
+
+plugin.command('install <file>')
+  .description('Install a .zip/.olplugin archive or a plugin.json (validated first)')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .option('--replace', 'replace an installed plugin with the same id')
+  .action(async (file, opts) => {
+    const { manager, audit } = await pluginManager(opts.dataDir);
+    let info;
+    try { info = manager.install(basename(file), new Uint8Array(await readFile(file)), !!opts.replace); }
+    catch (e) { if ((e as { code?: string }).code === 'PLUGIN_EXISTS') throw new Error(`${(e as Error).message} (use --replace to update it)`); throw e; }
+    audit('plugin-installed', `${info.id} ${info.version}${opts.replace ? ' (replaced)' : ''}`);
+    console.log(`Installed ${info.displayName} ${info.version} (${info.id})${info.code.length ? ` — runs ${info.code.join('+')} code with full access` : ''}`);
+    for (const w of info.warnings) console.log(`warning: ${w}`);
+    restartNote();
+  });
+
+for (const [name, enabled] of [['enable', true], ['disable', false]] as const) {
+  plugin.command(`${name} <id>`)
+    .description(`${enabled ? 'Enable' : 'Disable'} an installed plugin`)
+    .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+    .action(async (id, opts) => {
+      const { manager, audit } = await pluginManager(opts.dataDir);
+      manager.setEnabled(id, enabled);
+      audit(enabled ? 'plugin-enabled' : 'plugin-disabled', id);
+      console.log(`${id} ${enabled ? 'enabled' : 'disabled'}.`);
+      restartNote();
+    });
+}
+
+plugin.command('uninstall <id>')
+  .description('Remove an installed plugin (its settings and data folder are kept)')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .action(async (id, opts) => {
+    const { manager, audit } = await pluginManager(opts.dataDir);
+    manager.uninstall(id);
+    audit('plugin-uninstalled', id);
+    console.log(`${id} removed.`);
+    restartNote();
+  });
+
+plugin.command('doctor [target]')
+  .description('Check a plugin folder (default: current folder) or an installed plugin id; runs its code unless --no-run')
+  .option('--data-dir <dir>', 'data directory, to check an installed plugin by id')
+  .option('--no-run', 'only check files; do not activate the code')
+  .action(async (target, opts) => {
+    const { doctorPlugin, OPENLABEL_VERSION } = await import('@openlabel/server');
+    const { PLUGIN_API_VERSION, isPluginId } = await import('@openlabel/plugin-api');
+    const { existsSync } = await import('node:fs');
+    const { join, resolve } = await import('node:path');
+    let dir = resolve(target ?? '.');
+    if (target && isPluginId(target) && !existsSync(join(dir, 'plugin.json'))) dir = join(await dataDirOf(opts.dataDir), 'plugins', target);
+    const r = await doctorPlugin(dir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, { run: opts.run !== false });
+    console.log(`${r.id ?? dir}${r.version ? ` ${r.version}` : ''}`);
+    for (const n of r.notes) console.log(`  ok: ${n}`);
+    for (const w of r.warnings) console.log(`  warning: ${w}`);
+    for (const e of r.errors) console.log(`  error: ${e}`);
+    console.log(r.errors.length ? `${r.errors.length} problem(s) found.` : r.warnings.length ? 'No errors (see warnings).' : 'No problems found.');
+    process.exitCode = r.errors.length ? 1 : 0;
+  });
+
 program.command('serve')
   .description('Run the headless REST server and web designer')
   .option('-p, --port <port>', 'port', process.env.PORT ?? '3000')

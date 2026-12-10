@@ -7,9 +7,11 @@
  * (in-process) restart, which the UI offers. This keeps a running server's catalog consistent
  * — no half-applied plugin set — and is the same model the later code runtimes need.
  *
- * Phase 2 runs `main.core` entries (object type renderers) when the server becomes ready,
- * through the shared core plugin host; `main.web`/`main.server` entries are not run yet.
- * The browser loads the same core entries on demand from `/plugin-assets/<id>/…`.
+ * When the server becomes ready it runs, per plugin in dependency order, the `main.core` entry
+ * (object type renderers, via the shared core host) and then the `main.server` entry (routes,
+ * events, settings — server-host.ts). A plugin whose code fails is rolled back as a whole and
+ * reported; the others keep loading. `main.web` entries are not run yet. The browser loads the
+ * same core entries on demand from `/plugin-assets/<id>/…`.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, lstatSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
@@ -21,6 +23,7 @@ import {
   resolveLoadOrder, validateManifest, type DeclarativeContributions, type HostInfo, type PluginManifest, type PluginTemplate,
 } from '@openlabel/plugin-api';
 import { CorePluginHost, assertDocument, corePluginData, type LabelDocument } from '@openlabel/core';
+import { PluginConfigStore, PluginLogs, ServerPluginHost, type ServerHostDeps } from './server-host.js';
 
 export const MAX_PLUGIN_UPLOAD = 20 * 1024 * 1024;
 const MAX_UNPACKED = 50 * 1024 * 1024;
@@ -42,6 +45,8 @@ export interface PluginInfo {
   permissions: string[];
   /** Runtimes whose code the plugin ships (core code runs in the server and in every designer page). */
   code: string[];
+  /** Has settings (`configuration`), editable in the Plugins dialog. */
+  settings: boolean;
   /** Install, update, enable, disable or removal waiting for a restart. */
   pending?: 'install' | 'update' | 'enable' | 'disable' | 'remove';
   /** The version the running server loaded, when it differs (after an update). */
@@ -106,15 +111,20 @@ export class PluginManager {
   /** Errors from running plugin code (activation), by plugin id. */
   private codeErrors = new Map<string, string>();
   private core: CorePluginHost;
+  private server?: ServerPluginHost;
+  /** Per-plugin log lines (activation, code, routes, events). */
+  readonly logs: PluginLogs;
+  /** Plugin settings and secrets (`plugins/config.json`). */
+  readonly config: PluginConfigStore;
+  private dataRoot: string;
 
-  constructor(dataDir: string, private host: HostInfo, private enabled = true, private log: (msg: string) => void = (m) => console.warn(m)) {
-    this.core = new CorePluginHost({ version: host.version, apiVersion: host.apiVersion, runtime: 'server' }, (id) => ({
-      info: (m) => this.log(`[plugin ${id}] ${m}`),
-      warn: (m) => this.log(`[plugin ${id}] warning: ${m}`),
-      error: (m) => this.log(`[plugin ${id}] error: ${m instanceof Error ? m.stack ?? m.message : m}`),
-    }));
+  constructor(dataDir: string, private host: HostInfo, private enabled = true, log: (msg: string) => void = (m) => console.warn(m)) {
+    this.logs = new PluginLogs(log);
+    this.core = new CorePluginHost({ version: host.version, apiVersion: host.apiVersion, runtime: 'server' }, (id) => this.logs.logger(id));
     this.root = join(dataDir, 'plugins');
+    this.dataRoot = join(dataDir, 'plugin-data');
     mkdirSync(this.root, { recursive: true });
+    this.config = new PluginConfigStore(join(this.root, 'config.json'));
     // Leftovers of an install/uninstall interrupted by a crash.
     for (const d of readdirSync(this.root)) if (/^\.(staging|trash)-/.test(d)) rmSync(join(this.root, d), { recursive: true, force: true });
     if (enabled) this.load();
@@ -148,11 +158,12 @@ export class PluginManager {
     if (!r.manifest) { out.errors.push(...r.errors); return out; }
     out.manifest = r.manifest;
     out.errors.push(...declarativeErrors(r.manifest), ...compatibilityErrors(r.manifest, this.host));
-    const notYet = Object.keys(r.manifest.main ?? {}).filter((k) => k !== 'core');
-    if (notYet.length) out.warnings.push(`contains ${notYet.join('/')} code, which this OpenLabel version does not run yet`);
-    if (r.manifest.main?.core) {
-      try { if (!existsSync(insidePlugin(dir, r.manifest.main.core))) out.errors.push(`main.core file not found: ${r.manifest.main.core}`); }
-      catch (e) { out.errors.push(`main.core: ${(e as Error).message}`); }
+    if (r.manifest.main?.web) out.warnings.push('contains web code, which this OpenLabel version does not run yet');
+    for (const rt of ['core', 'server'] as const) {
+      const entry = r.manifest.main?.[rt];
+      if (!entry) continue;
+      try { if (!existsSync(insidePlugin(dir, entry))) out.errors.push(`main.${rt} file not found: ${entry}`); }
+      catch (e) { out.errors.push(`main.${rt}: ${(e as Error).message}`); }
     }
     for (const t of (r.manifest.contributes?.templates ?? []) as unknown as PluginTemplate[]) {
       try { this.readTemplate(dir, t); } catch (e) { out.errors.push(`template "${t.id}": ${(e as Error).message}`); }
@@ -213,7 +224,7 @@ export class PluginManager {
     return {
       id, version: m?.version ?? '?', displayName: m?.displayName ?? id, description: m?.description, publisher: m?.publisher ?? m?.id.split('.')[0],
       status, errors, warnings, contributes: m ? contributionSummary(m) : [], permissions: m?.permissions ?? [], sha256,
-      code: Object.keys(m?.main ?? {}),
+      code: Object.keys(m?.main ?? {}), settings: !!m?.configuration && Object.keys(m.configuration.properties ?? {}).length > 0,
     };
   }
 
@@ -251,18 +262,26 @@ export class PluginManager {
    * types, symbols, GS1 AIs) — called once when the server becomes ready. A plugin that fails
    * is reported as an error and rolled back; the others keep loading.
    */
-  async activate(): Promise<void> {
+  async activate(deps?: Omit<ServerHostDeps, 'logs' | 'config' | 'host' | 'dataRoot'>): Promise<void> {
+    if (deps) this.server = new ServerPluginHost({ ...deps, logs: this.logs, config: this.config, host: this.host, dataRoot: this.dataRoot });
     const names = Object.fromEntries([...this.loaded].map(([id, l]) => [id, { version: l.manifest.version, name: l.manifest.displayName, hasCode: !!l.manifest.main?.core }]));
     for (const data of corePluginData(this.contributions, this.loaded.keys(), names)) {
       const l = this.loaded.get(data.id)!;
-      const entry = l.manifest.main?.core;
+      // ?v= busts the ESM cache when the plugin was updated before an in-process restart.
+      const url = (entry: string) => `${pathToFileURL(insidePlugin(l.dir, entry)).href}?v=${l.sha256.slice(0, 16)}`;
+      const { core, server } = l.manifest.main ?? {};
       try {
-        // ?v= busts the ESM cache when the plugin was updated before an in-process restart.
-        await this.core.load(data, entry ? () => import(`${pathToFileURL(insidePlugin(l.dir, entry)).href}?v=${l.sha256.slice(0, 16)}`) : undefined);
+        await this.core.load(data, core ? () => import(url(core)) : undefined);
+        if (server) {
+          if (!this.server) throw new Error('server code cannot run in this host');
+          try { await this.server.load(l.manifest, () => import(url(server))); }
+          catch (e) { await this.core.unload(data.id); throw e; } // the plugin goes as a whole
+        }
+        this.logs.write(data.id, 'info', `loaded ${l.manifest.version}${core || server ? ` (${[core && 'core', server && 'server'].filter(Boolean).join(' + ')} code)` : ''}`);
       } catch (e) {
         const msg = `could not load: ${e instanceof Error ? e.message : String(e)}`;
         this.codeErrors.set(data.id, msg);
-        this.log(`[plugin ${data.id}] ${msg}`);
+        this.logs.write(data.id, 'error', e instanceof Error && e.stack ? `${msg}\n${e.stack}` : msg);
         const info = this.bootInfo.get(data.id);
         if (info) this.bootInfo.set(data.id, { ...info, status: 'error', errors: [...info.errors, msg] });
       }
@@ -270,7 +289,19 @@ export class PluginManager {
   }
 
   /** Unload all plugin code and registrations (server close / restart). */
-  async dispose(): Promise<void> { await this.core.unload(); }
+  async dispose(): Promise<void> {
+    await this.server?.unload();
+    await this.core.unload();
+  }
+
+  /** Whether a plugin's code is running (core and, if it has one, server entry). */
+  isRunning(id: string): boolean { return this.core.isActive(id); }
+
+  /** The manifest of an installed plugin (loaded or not), for settings and logs. */
+  installedManifest(id: string): PluginManifest | undefined {
+    if (!isPluginId(id) || !existsSync(join(this.root, id))) return undefined;
+    return this.loaded.get(id)?.manifest ?? this.scanDir(join(this.root, id)).manifest;
+  }
 
   /** Contributions of the plugins loaded at boot (core ones only from plugins whose code activated). */
   getContributions(): DeclarativeContributions {
@@ -308,9 +339,10 @@ export class PluginManager {
     return out;
   }
 
-  /** `{id, version, sha256}` of loaded plugins (recorded with approvals/print jobs in later phases). */
+  /** `{id, version, sha256}` of running plugins (recorded with approvals and print jobs). */
   fingerprints(): { id: string; version: string; sha256: string }[] {
-    return [...this.loaded.values()].map((l) => ({ id: l.manifest.id, version: l.manifest.version, sha256: l.sha256 }));
+    // Only plugins actually running: one whose code failed contributes nothing to output.
+    return [...this.loaded.values()].filter((l) => this.core.isActive(l.manifest.id)).map((l) => ({ id: l.manifest.id, version: l.manifest.version, sha256: l.sha256 }));
   }
 
   /**

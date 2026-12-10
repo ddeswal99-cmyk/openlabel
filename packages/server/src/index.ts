@@ -8,7 +8,7 @@ import { createPrivateKey, createSign, randomBytes, timingSafeEqual, type KeyObj
 import type { Server as NetServer } from 'node:net';
 import {
   AUTOMATION_ACTIONS, STOCK_PRESETS, SYMBOLOGIES, TEMPLATE_LIBRARY, assertDocument, encodeGS1, interpolate, lintDocument, parseGS1, parseTMX,
-  pendingActions, recordFromForm, runBeforePrint, sampleLabel, syncRequires, ensurePluginsFor, missingPluginObjects, toTMX, userTemplate, validateDocument, validateForm,
+  pendingActions, recordFromForm, runBeforePrint, sampleLabel, syncRequires, referencedPlugins, ensurePluginsFor, missingPluginObjects, toTMX, userTemplate, validateDocument, validateForm,
   DocumentError, type AutomationAction, type LabelDocument, type RenderFormat, type TemplateEntry,
 } from '@openlabel/core';
 import {
@@ -23,7 +23,9 @@ import { Mailer, mailConfigFromEnv, type MailConfig } from './mail.js';
 import { Monitors, type MonitorConfig } from './monitors.js';
 import { syncDocuments } from './sync.js';
 import { PluginError, PluginManager } from './plugins/manager.js';
-import { PLUGIN_API_VERSION } from '@openlabel/plugin-api';
+import { PluginRouteTable } from './plugins/dispatcher.js';
+import { pluginDrift, PLUGIN_API_VERSION } from '@openlabel/plugin-api';
+import { ConfigError, HostEventBus, ServiceRegistry } from './plugins/server-host.js';
 
 /** OpenLabel version reported by /health and checked against plugins' engines.openlabel. */
 export const OPENLABEL_VERSION = '0.3.0';
@@ -266,8 +268,15 @@ export function buildServer(options: ServerOptions = {}) {
     }
   };
 
+  /** Fingerprints of the running plugins a label uses (its `requires` plus what it visibly references). */
+  const pluginsFor = (doc: LabelDocument) => {
+    const used = new Set([...Object.keys(doc.requires ?? {}), ...referencedPlugins(doc)]);
+    return plugins.fingerprints().filter((f) => used.has(f.id));
+  };
+  const usedPluginIds = (doc: LabelDocument) => [...new Set([...Object.keys(doc.requires ?? {}), ...referencedPlugins(doc)])];
+
   /** `reprint` replays a stored job: same records, serial start and clock, no beforePrint rerun. */
-  const doPrint = async (body: PrintBody, user?: string, reprint?: { index: number; now: Date }) => {
+  const doPrint = async (body: PrintBody, user?: string, reprint?: { index: number; now: Date; plugins?: PrintJobRecord['plugins'] }) => {
     const doc = docFrom(body);
     const stored = store.get(doc.id);
     // Security and approval are judged on the STORED copy, so an edited inline copy cannot bypass them.
@@ -293,6 +302,17 @@ export function buildServer(options: ServerOptions = {}) {
     // A reprint's records already went through beforePrint (computed fields are stored).
     const records = reprint ? first : first.map((r, i) => runBeforePrint(doc, r, i));
     const transport = body.transport ?? 'file';
+    // Plugin drift (user decision: warn and audit, never block): the approved — or, for a reprint,
+    // the originally printed — output came from other plugin code than what is loaded now.
+    const used = usedPluginIds(doc);
+    const approval = stored?.status === 'approved' && hashDocument(stored.document) === hashDocument(doc)
+      ? stored.signatures.filter((s) => s.action === 'approve').at(-1) : undefined;
+    const baseline = reprint?.plugins ?? approval?.plugins;
+    const drift = baseline && used.length ? pluginDrift(baseline, plugins.fingerprints(), used) : [];
+    if (drift.length) {
+      store.auditLog().record({ user, action: 'print:plugin-drift', documentId: doc.id, detail: `${reprint ? 'since the original print' : 'since approval'}: ${drift.join('; ')}`.slice(0, 500) });
+    }
+    pluginEvents.emit('print:before', { documentId: doc.id, format, records: records.length, user });
     let job: PrintJobRecord;
     try {
       job = await printLabel(doc, format, {
@@ -309,9 +329,12 @@ export function buildServer(options: ServerOptions = {}) {
       if (alertEmail && mailer.enabled) {
         void mailer.send({ to: alertEmail, subject: `OpenLabel print failed: ${doc.name}`, text: `${message}\n\nDocument: ${doc.id}\nUser: ${user ?? 'unknown'}` }).catch(() => undefined);
       }
+      pluginEvents.emit('print:failed', { documentId: doc.id, error: message, format, user });
       throw new HttpError(502, message);
     }
+    job.plugins = pluginsFor(doc);
     store.printHistory().add(job);
+    pluginEvents.emit('print:after', { documentId: doc.id, jobId: job.id, labels: job.labels, format, target: job.target, user, reprint: !!reprint });
     store.auditLog().record({ user, action: 'print', documentId: doc.id, detail: `${job.labels} label(s) → ${job.target ?? job.transport}` });
     const automationErrors: string[] = [];
     for (let i = 0; i < records.length; i++) {
@@ -322,7 +345,7 @@ export function buildServer(options: ServerOptions = {}) {
       }
     }
     const { document: _d, records: _r, ...summary } = job;
-    return automationErrors.length ? { ...summary, automationErrors } : summary;
+    return { ...summary, ...(automationErrors.length ? { automationErrors } : {}), ...(drift.length ? { pluginDrift: drift } : {}) };
   };
 
   // --- discovery ------------------------------------------------------------------
@@ -375,7 +398,49 @@ export function buildServer(options: ServerOptions = {}) {
     if (!a) return reply.code(404).send({ error: 'Not found' });
     return reply.type(a.type).header('cache-control', 'no-cache').header('x-content-type-options', 'nosniff').send(readFileSync(a.path));
   });
-  app.addHook('onReady', async () => { await plugins.activate(); });
+  // --- server plugin runtime: routes under /api/plugins/<id>/…, host events, services --------------
+  const pluginRoutes = new PluginRouteTable();
+  pluginRoutes.register(app);
+  const pluginEvents = new HostEventBus(plugins.logs);
+  const onStoreChange = (e: { id: string; rev?: number; status?: string; by?: string }) =>
+    pluginEvents.emit('document:changed', { documentId: e.id, rev: e.rev, status: e.status, user: e.by });
+  store.on('change', onStoreChange);
+  app.addHook('onReady', async () => {
+    await plugins.activate({
+      routes: pluginRoutes, events: pluginEvents, services: new ServiceRegistry(),
+      documents: {
+        get: (id) => { const s = store.get(id); return s ? { id: s.id, rev: s.rev, status: s.status, document: structuredClone(s.document) } : undefined; },
+        list: () => store.list().map((d) => ({ id: d.id, name: d.name, rev: d.rev, status: d.status })),
+      },
+      audit: (e) => store.auditLog().record({ user: 'plugin', ...e }),
+    });
+  });
+
+  // Plugin settings (admin). Secrets are write-only: the response says which are set, never their values.
+  const manifestFor = (id: unknown) => {
+    const m = typeof id === 'string' ? plugins.installedManifest(id) : undefined;
+    if (!m) throw new HttpError(404, `Plugin not installed: ${String(id)}`);
+    return m;
+  };
+  app.get('/api/plugins/config', async (req) => {
+    need(req, 'admin');
+    const m = manifestFor((req.query as { id?: unknown }).id);
+    return { id: m.id, title: m.configuration?.title ?? m.displayName, properties: m.configuration?.properties ?? {}, ...plugins.config.view(m) };
+  });
+  app.post('/api/plugins/config', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { id?: unknown; values?: unknown };
+    const m = manifestFor(body.id);
+    if (!isRecord(body.values)) throw new HttpError(400, 'values must be an object');
+    let changed: string[];
+    try { changed = plugins.config.update(m, body.values); } catch (e) { if (e instanceof ConfigError) throw new HttpError(400, e.message); throw e; }
+    if (changed.length) store.auditLog().record({ user: req.user, action: 'plugin-config', detail: `${m.id}: ${changed.join(', ')}` });
+    return { id: m.id, changed, ...plugins.config.view(m) };
+  });
+  app.get('/api/plugins/logs', async (req) => {
+    need(req, 'admin');
+    return { id: manifestFor((req.query as { id?: unknown }).id).id, lines: plugins.logs.get(String((req.query as { id?: unknown }).id)) };
+  });
   app.post('/api/plugins/install', async (req) => {
     need(req, 'admin');
     const body = req.body as { name?: unknown; content?: unknown; replace?: unknown };
@@ -549,7 +614,9 @@ export function buildServer(options: ServerOptions = {}) {
     if (!action || !['submit', 'approve', 'reject', 'retire'].includes(action)) throw new HttpError(400, 'action must be submit, approve, reject or retire');
     if (body.reason !== undefined && typeof body.reason !== 'string') throw new HttpError(400, 'reason must be a string');
     need(req, action === 'submit' ? 'designer' : 'admin');
-    const updated = store.transition(id, action, req.user ?? 'unknown', body.reason ?? '', options.fourEyes);
+    const doc = store.get(id)?.document;
+    // An approval also records the plugins whose code shapes the label's output (drift is warned at print).
+    const updated = store.transition(id, action, req.user ?? 'unknown', body.reason ?? '', options.fourEyes, action === 'approve' && doc ? { plugins: pluginsFor(doc) } : {});
     return { id, status: updated.status, signature: updated.signatures.at(-1) };
   });
 
@@ -761,7 +828,7 @@ export function buildServer(options: ServerOptions = {}) {
     return doPrint(
       { document: job.document, format: job.format, records: job.records, copies: job.copies, failover: [job.targetSpec], printPassword: (req.body as { printPassword?: string } | undefined)?.printPassword },
       req.user,
-      { index: job.index ?? 0, now: job.renderedAt ? new Date(job.renderedAt) : new Date(job.at) },
+      { index: job.index ?? 0, now: job.renderedAt ? new Date(job.renderedAt) : new Date(job.at), plugins: job.plugins },
     );
   });
 
@@ -866,6 +933,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
 
   app.addHook('onClose', async () => {
+    store.off('change', onStoreChange);
     await plugins.dispose();
     monitors.stopAll();
     for (const w of watchers.values()) w.close();
@@ -935,4 +1003,6 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
 }
 
 export { DocumentStore } from './store.js';
+export { PluginManager, PluginError } from './plugins/manager.js';
+export { doctorPlugin, type DoctorReport } from './plugins/doctor.js';
 export { syncDocuments } from './sync.js';

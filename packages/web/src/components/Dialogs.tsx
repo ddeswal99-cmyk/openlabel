@@ -303,11 +303,13 @@ export function PrintDialog() {
       }) : []),
     ];
     try {
-      const job = await api<{ labels: number; target?: string; automationErrors?: string[] }>('/api/print', {
+      const job = await api<{ labels: number; target?: string; automationErrors?: string[]; pluginDrift?: string[] }>('/api/print', {
         document: st.doc, format: cfg.format, copies, dpi: cfg.dpi, failover, printPassword: password || undefined,
         ...(scope === 'current' ? { records: [st.records[st.activeRecord] ?? {}] } : scope === 'all' ? { records: st.records } : { allRecords: true }),
       });
       st.toast(`Printed ${job.labels} label(s) → ${job.target ?? active}${job.automationErrors?.length ? ` (${job.automationErrors.length} automation warning(s))` : ''}`, job.automationErrors?.length ? 'info' : 'success');
+      // Printed, but the plugins that shape this label changed since it was approved (audited on the server).
+      if (job.pluginDrift?.length) st.toast(`Plugin changes since approval — check the output: ${job.pluginDrift.join('; ')}`, 'error');
       st.set({ dialog: null });
     } catch (e) {
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); st.toast(password ? 'Wrong print password' : 'This label needs its print password', 'error'); }
@@ -609,7 +611,7 @@ function TokenField() {
 // ---------------------------------------------------------------------------------------------
 interface PluginRow {
   id: string; version: string; displayName: string; description?: string; publisher?: string;
-  status: 'active' | 'disabled' | 'error'; errors: string[]; warnings: string[]; contributes: string[]; permissions: string[]; code?: string[];
+  status: 'active' | 'disabled' | 'error'; errors: string[]; warnings: string[]; contributes: string[]; permissions: string[]; code?: string[]; settings?: boolean;
   pending?: 'install' | 'update' | 'enable' | 'disable' | 'remove'; loadedVersion?: string;
 }
 interface PluginsState { safeMode: boolean; restartRequired: boolean; canRestart: boolean; plugins: PluginRow[] }
@@ -649,6 +651,8 @@ export function PluginsDialog() {
   const [busy, setBusy] = useState<string | null>(null);
   const [replace, setReplace] = useState<{ name: string; content: string; label: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [panel, setPanel] = useState<{ id: string; kind: 'settings' | 'log' } | null>(null);
+  const togglePanel = (id: string, kind: 'settings' | 'log') => setPanel((p) => (p?.id === id && p.kind === kind ? null : { id, kind }));
   const [restarting, setRestarting] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const close = () => { if (!restarting) s().set({ dialog: null }); };
@@ -761,6 +765,8 @@ export function PluginsDialog() {
                       {p.status === 'disabled' ? 'Enable' : 'Disable'}
                     </button>
                   )}
+                  {p.settings && <button class={`btn small${panel?.id === p.id && panel.kind === 'settings' ? ' active' : ''}`} onClick={() => togglePanel(p.id, 'settings')}>Settings</button>}
+                  <button class={`btn small${panel?.id === p.id && panel.kind === 'log' ? ' active' : ''}`} onClick={() => togglePanel(p.id, 'log')}>Log</button>
                   {confirmRemove === p.id ? (
                     <>
                       <button class="btn small danger" disabled={busy === p.id || restarting} onClick={() => void act(p.id, '/api/plugins/uninstall', { id: p.id }, `${p.displayName} removed — restart to unload`)}>Confirm uninstall</button>
@@ -769,6 +775,8 @@ export function PluginsDialog() {
                   ) : <button class="btn small" disabled={restarting} onClick={() => setConfirmRemove(p.id)}><Icon name="trash" size={14} /> Uninstall</button>}
                 </div>
               )}
+              {panel?.id === p.id && panel.kind === 'settings' && <PluginSettings id={p.id} running={p.status === 'active' && !p.pending} />}
+              {panel?.id === p.id && panel.kind === 'log' && <PluginLog id={p.id} />}
             </li>
           ))}
         </ul>
@@ -787,5 +795,82 @@ export function PluginsDialog() {
         </div>
       )}
     </Modal>
+  );
+}
+
+interface ConfigProp { type: 'string' | 'number' | 'integer' | 'boolean'; default?: unknown; description?: string; enum?: (string | number)[]; minimum?: number; maximum?: number; secret?: boolean; order?: number }
+interface ConfigView { id: string; title: string; properties: Record<string, ConfigProp>; values: Record<string, unknown>; secretsSet: string[] }
+
+/** Settings form generated from the plugin's `configuration`. Secrets are write-only (never sent back). */
+function PluginSettings({ id, running }: { id: string; running: boolean }) {
+  const s = useStore.getState;
+  const [view, setView] = useState<ConfigView | null>(null);
+  const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    api<ConfigView>(`/api/plugins/config?id=${encodeURIComponent(id)}`).then((v) => { setView(v); setDraft({}); setError(''); }).catch((e) => setError((e as Error).message));
+  }, [id]);
+  if (error) return <p class="warn">{error}</p>;
+  if (!view) return <p class="hint">Loading settings…</p>;
+  const entries = Object.entries(view.properties).sort(([a, x], [b, y]) => (x.order ?? 0) - (y.order ?? 0) || a.localeCompare(b));
+  const value = (k: string) => (k in draft ? draft[k] : view.values[k]);
+  const set = (k: string, v: unknown) => setDraft((d) => ({ ...d, [k]: v }));
+  const save = async () => {
+    setSaving(true);
+    try {
+      const r = await api<ConfigView & { changed: string[] }>('/api/plugins/config', { id, values: draft });
+      s().toast(r.changed.length ? `Saved ${r.changed.length} setting(s)${running ? ' — applied now' : ''}` : 'No changes', 'success');
+      setView({ ...view, values: r.values, secretsSet: r.secretsSet });
+      setDraft({});
+    } catch (e) { s().toast((e as Error).message, 'error'); }
+    finally { setSaving(false); }
+  };
+  return (
+    <div class="plugin-panel">
+      <div class="menu-label">{view.title}</div>
+      <div class="grid2">
+        {entries.map(([k, p]) => {
+          const label = p.description ? `${k} — ${p.description}` : k;
+          if (p.secret) {
+            const isSet = view.secretsSet.includes(k);
+            return (
+              <Field key={k} label={`${label}${isSet ? ' (set)' : ''}`} wide>
+                <div class="secret-row">
+                  <input type="password" autoComplete="new-password" placeholder={isSet ? 'Saved — type to replace' : 'Not set'} value={typeof draft[k] === 'string' ? (draft[k] as string) : ''}
+                    onInput={(e) => { const v = (e.target as HTMLInputElement).value; setDraft((d) => { const n = { ...d }; if (v) n[k] = v; else delete n[k]; return n; }); }} />
+                  {isSet && <button type="button" class="btn small" onClick={() => set(k, null)} disabled={draft[k] === null}>{draft[k] === null ? 'Will clear' : 'Clear'}</button>}
+                </div>
+              </Field>
+            );
+          }
+          if (p.type === 'boolean') return <Toggle key={k} label={label} checked={!!value(k)} onChange={(v) => set(k, v)} />;
+          if (p.enum) return <Select key={k} label={label} value={String(value(k) ?? '')} options={p.enum.map((e) => [String(e), String(e)] as [string, string])} onChange={(v) => set(k, p.type === 'string' ? v : Number(v))} />;
+          if (p.type === 'number' || p.type === 'integer') return <NumberField key={k} label={label} value={typeof value(k) === 'number' ? (value(k) as number) : 0} step={p.type === 'integer' ? 1 : 0.1} min={p.minimum} max={p.maximum} onChange={(v) => set(k, p.type === 'integer' ? Math.round(v) : v)} />;
+          return <TextField key={k} label={label} value={String(value(k) ?? '')} onChange={(v) => set(k, v)} wide />;
+        })}
+      </div>
+      <div class="btn-row">
+        <button class="btn small primary" disabled={saving || !Object.keys(draft).length} onClick={() => void save()}>{saving ? 'Saving…' : 'Save settings'}</button>
+        {Object.keys(draft).length > 0 && <button class="btn small" onClick={() => setDraft({})}>Discard</button>}
+      </div>
+    </div>
+  );
+}
+
+function PluginLog({ id }: { id: string }) {
+  const [lines, setLines] = useState<{ at: string; level: string; message: string }[] | null>(null);
+  const [error, setError] = useState('');
+  const load = () => api<{ lines: { at: string; level: string; message: string }[] }>(`/api/plugins/logs?id=${encodeURIComponent(id)}`).then((r) => setLines(r.lines)).catch((e) => setError((e as Error).message));
+  useEffect(() => { void load(); }, [id]);
+  if (error) return <p class="warn">{error}</p>;
+  return (
+    <div class="plugin-panel">
+      <div class="menu-label">Log (since the server started) <button class="btn small" onClick={() => void load()}>Refresh</button></div>
+      {lines && !lines.length && <p class="hint">Nothing logged.</p>}
+      {lines && lines.length > 0 && (
+        <pre class="plugin-log">{lines.map((l, i) => <div key={i} class={`log-${l.level}`}>{l.at.slice(11, 19)} {l.level === 'info' ? '' : `${l.level.toUpperCase()} `}{l.message}</div>)}</pre>
+      )}
+    </div>
   );
 }

@@ -44,10 +44,12 @@ export interface PluginLogger { info(msg: string): void; warn(msg: string): void
 /** Typed host events (WordPress-style actions). Filters are separate and priority-ordered. */
 export interface HostEvents {
   'document:opened': { documentId: string };
-  'document:changed': { documentId: string };
-  'print:before': { documentId: string; format: string; records: number };
-  'print:after': { documentId: string; jobId: string; labels: number };
-  'print:failed': { documentId: string; error: string };
+  /** A stored label was saved, signed, synced or deleted. */
+  'document:changed': { documentId: string; rev?: number; status?: string; user?: string };
+  'print:before': { documentId: string; format: string; records: number; user?: string };
+  /** `reprint` is true when the job replays an earlier one (Reprint list). */
+  'print:after': { documentId: string; jobId: string; labels: number; format: string; target?: string; user?: string; reprint?: boolean };
+  'print:failed': { documentId: string; error: string; format: string; user?: string };
 }
 
 export interface PluginContextBase {
@@ -84,4 +86,76 @@ export function pluginDrift(approved: PluginFingerprint[], current: PluginFinger
     }
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server runtime (Phase 3): what a plugin's `main.server` entry gets in `activate(ctx)`.
+// Server plugin code runs in the OpenLabel process with full access (isolation is Phase 7);
+// these services are the supported surface, and everything registered through them is removed
+// when the plugin is disabled, fails, or the server restarts.
+// ---------------------------------------------------------------------------------------------
+
+export type HostRole = 'viewer' | 'operator' | 'designer' | 'admin';
+
+export interface ServerRouteRequest {
+  params: Record<string, string>;
+  query: Record<string, unknown>;
+  body: unknown;
+  /** Request headers without credentials (authorization and cookie are removed). */
+  headers: Record<string, string | string[] | undefined>;
+  /** Role and user of the caller (already authenticated by OpenLabel). */
+  role: HostRole;
+  user?: string;
+}
+
+/** Minimal reply: set a status/headers, or just return a value (sent as JSON, or as-is for strings/buffers). */
+export interface ServerRouteReply {
+  code(status: number): ServerRouteReply;
+  header(name: string, value: string): ServerRouteReply;
+  type(contentType: string): ServerRouteReply;
+}
+
+export interface ServerRoute {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  /** Relative to `/api/plugins/<pluginId>`, e.g. `/orders/:id`. */
+  path: string;
+  /** Minimum role; default `viewer` for GET and `operator` otherwise. */
+  role?: HostRole;
+  handler(req: ServerRouteRequest, reply: ServerRouteReply): unknown;
+}
+
+export interface ServerPluginContext {
+  readonly pluginId: string;
+  readonly version: string;
+  readonly runtime: 'server';
+  readonly host: { version: string; apiVersion: number; runtime: 'server' };
+  readonly subscriptions: DisposableStore;
+  readonly logger: PluginLogger;
+  /** A private folder for this plugin's files (`<data-dir>/plugin-data/<id>`), kept across updates. */
+  readonly dataDir: string;
+  /** Settings declared in `configuration` (secrets included: server-side only). */
+  readonly config: {
+    get<T = unknown>(key: string): T | undefined;
+    all(): Record<string, unknown>;
+    onChange(fn: (key: string) => void): Disposable;
+  };
+  /** HTTP routes under `/api/plugins/<pluginId>/…` (needs the `server.routes` permission declared). */
+  readonly routes: { register(routes: ServerRoute[]): Disposable };
+  readonly events: { on<K extends keyof HostEvents>(name: K, fn: (e: HostEvents[K]) => void | Promise<void>): Disposable };
+  /** Inter-plugin services: one owner per name. */
+  readonly services: { register<T>(name: string, api: T): Disposable; get<T>(name: string): T | undefined };
+  /** Read-only access to stored labels. */
+  readonly documents: {
+    get(id: string): { id: string; rev: number; status: string; document: unknown } | undefined;
+    list(): { id: string; name: string; rev: number; status: string }[];
+  };
+  /** Write an entry to OpenLabel's audit log (action is prefixed `plugin:<id>:`). */
+  readonly audit: { record(action: string, detail?: string, documentId?: string): void };
+  /** An error a route handler can throw to answer with that HTTP status. */
+  error(status: number, message: string): Error;
+}
+
+export interface ServerPluginModule {
+  activate?(ctx: ServerPluginContext): void | Promise<void>;
+  deactivate?(): void | Promise<void>;
 }

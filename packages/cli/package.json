@@ -12,9 +12,10 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@openlabel/core": "*",
     "@openlabel/btw": "*",
-    "commander": "^14.0.0",
-    "@openlabel/server": "*"
+    "@openlabel/core": "*",
+    "@openlabel/plugin-api": "*",
+    "@openlabel/server": "*",
+    "commander": "^14.0.0"
   }
 }

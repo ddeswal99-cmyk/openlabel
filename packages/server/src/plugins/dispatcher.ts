@@ -1,5 +1,5 @@
 /**
- * Plugin route dispatcher (Phase 0 spike, kept as the Phase 3 foundation).
+ * Plugin route dispatcher (Phase 0 spike; used by the Phase 3 server plugin host).
  *
  * Fastify cannot add or remove routes once the server is ready, so plugins never call
  * `app.get(...)`. Instead one catch-all route, registered at boot, forwards
@@ -75,11 +75,14 @@ export class PluginRouteTable {
         if (!found) throw new RouteError(404, `No route ${req.method} /${rest} in plugin ${pluginId}`);
         const { route, role } = found.store as Handle;
         if (!hasPermission(req.role, role)) throw new RouteError(403, `Requires ${role} role`);
-        return route.handler({
+        const out = await route.handler({
           params: { ...(found.params as Record<string, string>) },
           query: (req.query ?? {}) as Record<string, unknown>,
           body: req.body, headers: req.headers, role: req.role, user: req.user,
         }, reply);
+        // A handler that returns nothing (and did not send) answers 204 instead of hanging.
+        if (out === undefined && !reply.sent) return reply.code(reply.statusCode === 200 ? 204 : reply.statusCode).send();
+        return out;
       },
     });
   }

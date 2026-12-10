@@ -53,6 +53,8 @@ export interface PrintJobRecord {
   /** First serial index and the clock used for dates, so a reprint shows the same values. */
   index?: number;
   renderedAt?: string;
+  /** Plugins the label used when it printed (`{id, version, sha256}`), so a reprint can warn if output may differ. */
+  plugins?: { id: string; version: string; sha256: string }[];
 }
 
 const RAW_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl', 'tspl2']);
@@ -197,8 +199,8 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
 
 /** Bounded print history enabling reprint (BarTender's Reprint Console). */
 export class PrintHistory {
-  private jobs: PrintJobRecord[] = [];
-  constructor(private limit = 200) {}
+  protected jobs: PrintJobRecord[] = [];
+  constructor(protected limit = 200) {}
 
   add(job: PrintJobRecord): void {
     this.jobs.push(job);

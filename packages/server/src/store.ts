@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AuditLog, CounterStore, PrintHistory, canonicalJson, sha256, type AuditEntry, type LabelDocument } from '@openlabel/core/node';
+import { AuditLog, CounterStore, PrintHistory, canonicalJson, sha256, type AuditEntry, type LabelDocument, type PrintJobRecord } from '@openlabel/core/node';
 
 export type DocStatus = 'draft' | 'review' | 'approved' | 'retired';
 
@@ -15,6 +15,8 @@ export interface Signature {
   /** SHA-256 of the document content that was signed. */
   documentHash: string;
   rev: number;
+  /** On approval: the plugins the label used then (output also depends on their code). */
+  plugins?: { id: string; version: string; sha256: string }[];
 }
 
 export interface StoredDocument {
@@ -84,17 +86,48 @@ const TRANSITIONS: Record<DocStatus, Partial<Record<Signature['action'], DocStat
  * one JSON file each; only an index is in memory. The audit log is appended to disk as a
  * hash chain so it survives restarts and stays verifiable.
  */
+/**
+ * Print history that survives restarts (the Reprint list, and the plugin set each job used):
+ * one JSON line appended per job, compacted to the newest `limit` jobs once the file holds
+ * twice as many. The file can hold record data, so it is created owner-only (0600).
+ */
+export class PersistentPrintHistory extends PrintHistory {
+  private lines = 0;
+  constructor(private file: string, limit = 200) {
+    super(limit);
+    if (!existsSync(file)) return;
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try { const j = JSON.parse(line) as PrintJobRecord; if (j && typeof j.id === 'string') { this.jobs.push(j); this.lines++; } } catch { /* torn last line after a crash */ }
+    }
+    if (this.jobs.length > this.limit) this.jobs.splice(0, this.jobs.length - this.limit);
+  }
+  override add(job: PrintJobRecord): void {
+    super.add(job);
+    try {
+      appendFileSync(this.file, `${JSON.stringify(job)}\n`, { mode: 0o600 });
+      if (++this.lines > this.limit * 2) {
+        const tmp = `${this.file}.tmp`;
+        writeFileSync(tmp, this.jobs.map((j) => JSON.stringify(j)).join('\n') + '\n', { mode: 0o600 });
+        renameSync(tmp, this.file);
+        this.lines = this.jobs.length;
+      }
+    } catch { /* history is best-effort: never fail a print because it could not be recorded */ }
+  }
+}
+
 export class DocumentStore extends EventEmitter {
   private readonly dir: string;
   private index = new Map<string, { name: string; updatedAt: string; rev: number; status: DocStatus }>();
   private readonly audit: AuditLog;
-  private readonly history = new PrintHistory(200);
+  private readonly history: PersistentPrintHistory;
   readonly counters: CounterStore;
 
   constructor(readonly dataDir: string) {
     super();
     this.dir = join(dataDir, 'documents');
     mkdirSync(this.dir, { recursive: true });
+    this.history = new PersistentPrintHistory(join(dataDir, 'print-history.jsonl'), 200);
     const countersFile = join(dataDir, 'counters.json');
     let initial: Record<string, number> = {};
     try {
@@ -165,7 +198,7 @@ export class DocumentStore extends EventEmitter {
   }
 
   /** Signed workflow step. Throws TransitionError for moves the state machine does not allow. */
-  transition(id: string, action: Signature['action'], by: string, reason: string, fourEyes = false): StoredDocument {
+  transition(id: string, action: Signature['action'], by: string, reason: string, fourEyes = false, extra: { plugins?: Signature['plugins'] } = {}): StoredDocument {
     const stored = this.get(id);
     if (!stored) throw new TransitionError(`Document not found: ${id}`);
     const next = TRANSITIONS[stored.status][action];
@@ -175,7 +208,10 @@ export class DocumentStore extends EventEmitter {
       throw new TransitionError('The author who submitted a document cannot approve it');
     }
     const documentHash = hashDocument(stored.document);
-    const signature: Signature = { at: new Date().toISOString(), by, action, reason: reason.trim(), documentHash, rev: stored.rev };
+    const signature: Signature = {
+      at: new Date().toISOString(), by, action, reason: reason.trim(), documentHash, rev: stored.rev,
+      ...(action === 'approve' && extra.plugins ? { plugins: extra.plugins } : {}),
+    };
     const updated = { ...stored, status: next, signatures: [...stored.signatures, signature] };
     this.save(updated);
     this.audit.record({ user: by, action: `sign:${action}`, documentId: id, reason: signature.reason, documentHash });

@@ -100,11 +100,11 @@ export function FormPage({ id }: { id: string }) {
         setMessage({ ok: true, text: `Printed ${res.labels} label(s) → QZ Tray: ${res.printer}` });
         return;
       }
-      const job = await api<{ labels: number; target?: string }>('/api/print', {
+      const job = await api<{ labels: number; target?: string; pluginDrift?: string[] }>('/api/print', {
         documentId: id, formValues: values, copies, format: cfg.format ?? 'zpl', dpi: cfg.dpi ?? 203, printPassword: password || undefined,
         failover: [{ transport, host: cfg.host || undefined, port: cfg.port || undefined, name: cfg.printer || undefined, path: cfg.path || undefined }],
       });
-      setMessage({ ok: true, text: `Printed ${job.labels} label(s) → ${job.target ?? transport}` });
+      setMessage({ ok: true, text: `Printed ${job.labels} label(s) → ${job.target ?? transport}${job.pluginDrift?.length ? `. Warning — plugins changed since approval: ${job.pluginDrift.join('; ')}` : ''}` });
     } catch (e) {
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); setMessage({ ok: false, text: password ? 'Wrong print password.' : 'This label needs its print password.' }); }
       else setMessage({ ok: false, text: (e as Error).message });
