@@ -48,7 +48,7 @@ describe('printer languages: page invert and control characters', () => {
   it('white-on-black reaches every language', () => {
     const inv = { ...sampleLabel(), page: { ...sampleLabel().page, invert: true } };
     expect(toZPL(inv)).toContain('^LRY');
-    expect(toTSPL(inv)).toMatch(/^REVERSE 0,0,\d+,\d+$/m);
+    expect(toTSPL(inv)).toMatch(/^REVERSE 0,0,\d+,\d+\r?$/m);
     expect(toEPL(inv)).toMatch(/,R,"Demo product"/); // EPL reverses text (no area reverse exists)
   });
   it('never emits raw control bytes', () => {
@@ -56,7 +56,7 @@ describe('printer languages: page invert and control characters', () => {
       { id: 't', type: 'text', text: 'A\u0000B\u001fC', x: 1, y: 1, width: 30, height: 5, unit: 'mm' },
       { id: 'b', type: 'barcode', symbology: 'code128', data: 'X\u0001Y', x: 1, y: 8, width: 30, height: 10, unit: 'mm' },
     ] } as ReturnType<typeof sampleLabel>;
-    for (const out of [toZPL(doc), toEPL(doc), toTSPL(doc)]) expect(out).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/);
+    for (const out of [toZPL(doc), toEPL(doc), toTSPL(doc)]) expect(out).not.toMatch(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/);
     expect(toZPL(doc)).toContain('_00'); // ZPL hex-escapes them instead
   });
 });

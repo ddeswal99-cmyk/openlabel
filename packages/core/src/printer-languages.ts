@@ -468,7 +468,7 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
   const gapMm = sheetGrid(doc.page).gapY.toFixed(1);
   const out = [
     `SIZE ${toMillimetres(sheet.width)} mm,${toMillimetres(sheet.height)} mm`,
-    `GAP ${gapMm} mm,0 mm`, 'DIRECTION 1', 'CODEPAGE UTF-8', 'CLS',
+    `GAP ${gapMm} mm,0 mm`, 'DIRECTION 1,0', 'CODEPAGE UTF-8', 'CLS',
   ];
   if (doc.page.invert) out.push(`REVERSE 0,0,${Math.max(1, sheet.width - 1)},${Math.max(1, sheet.height - 1)}`);
   const narrow = Math.max(1, Math.round(dpi / 100));
@@ -579,5 +579,8 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
     }
   }
   out.push(`PRINT 1,${normalizeCopies(options.copies)}`);
-  return out.join('\n');
+  // CRLF framing (and a terminated final PRINT) like TSC's own drivers emit: TSPL is
+  // line-oriented and some firmware ignores LF-only jobs or an unterminated last line —
+  // the spooler accepts them, the printer prints nothing.
+  return `${out.join('\r\n')}\r\n`;
 }
