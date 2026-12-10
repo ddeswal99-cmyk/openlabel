@@ -49,6 +49,26 @@ export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 
 }
 
 /**
+ * Cache key for rasterising `o` once and reusing its bitmap across records of a batch
+ * (server `buildBitmaps`, browser exporter), or undefined when the bitmap can depend on
+ * the record: any `{…}` interpolation in a string value (data/text/rules/visibility), or a
+ * table repeating rows per record. The key fingerprints the whole object (id + dpi +
+ * format + content hash), so same-id objects with different content never collide.
+ */
+export function bitmapCacheKey(o: LabelObject, dpi: number, format: 'zpl' | 'epl' | 'tspl' | 'tspl2'): string | undefined {
+  if (o.type === 'table' && o.repeat === 'records') return undefined;
+  const hasInterpolation = (v: unknown): boolean =>
+    typeof v === 'string' ? /\{[^{}\n]+\}/.test(v)
+      : Array.isArray(v) ? v.some(hasInterpolation)
+        : !!v && typeof v === 'object' ? Object.values(v).some(hasInterpolation) : false;
+  if (hasInterpolation(o)) return undefined;
+  const s = JSON.stringify(o);
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = (((h << 5) + h) + s.charCodeAt(i)) >>> 0;
+  return `${o.id}@${dpi}:${format}#${s.length}.${h.toString(36)}`;
+}
+
+/**
  * Visible objects a printer language cannot reproduce faithfully (they would be dropped or drawn
  * differently). `bitmapsSupported` means the caller rasterises the objects `needsBitmapFor`
  * flags for this format (the Node layer in `render`/`renderBatch`, the browser exporter) — the
@@ -310,8 +330,8 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
   // Optional printer setup (page.printer), sent only when set — unset keeps the printer's
   // own setting, like BarTender's driver settings. ~SD darkness 00-30, ^PR speed ips, ^MM mode.
   const po = doc.page.printer;
-  if (po?.darkness !== undefined) out.push(`~SD${String(Math.min(30, Math.max(0, Math.round(po.darkness)))).padStart(2, '0')}`);
-  if (po?.speed !== undefined) out.push(`^PR${Math.min(14, Math.max(1, Math.round(po.speed)))}`);
+  if (po?.darkness !== undefined && Number.isFinite(po.darkness)) out.push(`~SD${String(Math.min(30, Math.max(0, Math.round(po.darkness)))).padStart(2, '0')}`);
+  if (po?.speed !== undefined && Number.isFinite(po.speed)) out.push(`^PR${Math.min(14, Math.max(1, Math.round(po.speed)))}`);
   if (po?.peel === true) out.push('^MMP');
   else if (po?.cutter === true || po?.partialCut === true) out.push('^MMC');
   else if (po?.tear === true) out.push('^MMT');
@@ -533,8 +553,8 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
     po?.cutter !== undefined ? `SET CUTTER ${onOff(po.cutter)}` : undefined,
     po?.partialCut !== undefined ? `SET PARTIAL_CUTTER ${onOff(po.partialCut)}` : undefined,
     po?.reprint !== undefined ? `SET REPRINT ${onOff(po.reprint)}` : undefined,
-    po?.speed !== undefined ? `SPEED ${+po.speed.toFixed(2)}` : undefined,
-    po?.darkness !== undefined ? `DENSITY ${Math.min(15, Math.max(0, Math.round(po.darkness)))}` : undefined,
+    po?.speed !== undefined && Number.isFinite(po.speed) ? `SPEED ${Math.min(14, +po.speed.toFixed(2))}` : undefined,
+    po?.darkness !== undefined && Number.isFinite(po.darkness) ? `DENSITY ${Math.min(15, Math.max(0, Math.round(po.darkness)))}` : undefined,
   ].filter((l): l is string => l !== undefined);
   const out = [
     `SIZE ${toMillimetres(sheet.width)} mm,${toMillimetres(sheet.height)} mm`,

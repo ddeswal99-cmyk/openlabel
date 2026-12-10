@@ -18,7 +18,7 @@ export { emptyDocument } from '../../core/dist/types.js';
 export { defaultValues, validateForm } from '../../core/dist/forms.js';
 export { lastStableReading } from '../../core/dist/scale.js';
 export { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1 } from '../../core/dist/encoders.js';
-export { needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL } from '../../core/dist/printer-languages.js';
+export { bitmapCacheKey, needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL } from '../../core/dist/printer-languages.js';
 
 export type {
   BarcodeObject, Bitmap1, DataSource, FormDef, FormField, FormValues, ImageObject, InterpolateContext,

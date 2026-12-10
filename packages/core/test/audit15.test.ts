@@ -45,6 +45,11 @@ describe('page.printer setup options', () => {
     expect(z).not.toMatch(/~SD\dd|^\^PR\d|^\^MM[TP C]/m);
     expect(toEPL(withPrinter({ speed: 4, darkness: 10, tear: true }))).not.toMatch(/^(S|D)\d/m);
   });
+  it('non-finite direct values never reach the wire', () => {
+    const bad = withPrinter({ speed: Number.NaN, darkness: Number.POSITIVE_INFINITY });
+    expect(toTSPL(bad)).not.toMatch(/SPEED|DENSITY/);
+    expect(toZPL(bad)).not.toMatch(/~SD|^\^PR/m);
+  });
   it('validation rejects bad printer options', () => {
     expect(validateDocument(withPrinter({ speed: 4, darkness: 15, tear: true }))).toEqual([]);
     expect(validateDocument(withPrinter({ speed: 0 })).join()).toMatch(/printer/);
@@ -71,7 +76,32 @@ describe('static bitmap cache across records', () => {
     const second = await buildBitmaps(d, { dpi: 203, record: { lot: 'B' } }, 'tspl', cache);
     expect(second.sy).toBe(first.sy); // static symbol: rasterised once
     expect(second.b).not.toBe(first.b); // GS1 data bound to {lot}: rebuilt per record
-    expect(cache.has('sy')).toBe(true);
-    expect(cache.has('b')).toBe(false);
+    expect(cache.size).toBe(1); // only the static symbol is cached (under a fingerprinted key)
+  });
+  it('same object id with different content never collides in the cache', async () => {
+    const withSymbol = (symbol: string): LabelDocument => {
+      const d = sampleLabel();
+      d.objects = [{ id: 'sy', type: 'symbol', x: 5, y: 5, width: 10, height: 10, unit: 'mm', symbol }] as LabelDocument['objects'];
+      return d;
+    };
+    const cache = new Map();
+    const a = await buildBitmaps(withSymbol('warning'), { dpi: 203 }, 'tspl', cache);
+    const b = await buildBitmaps(withSymbol('fragile'), { dpi: 203 }, 'tspl', cache);
+    expect(b.sy).not.toBe(a.sy);
+    expect(cache.size).toBe(2);
+  });
+  it('repeating tables are never cached (their bitmap depends on the records)', async () => {
+    const d = sampleLabel();
+    d.objects = [{
+      id: 't', type: 'table', x: 5, y: 5, width: 60, height: 40, unit: 'mm', rotation: 90,
+      columns: 1, rows: 2, repeat: 'records', cells: [['H'], ['{v}']],
+    }] as LabelDocument['objects'];
+    const cache = new Map();
+    const recordsA = [{ v: 'AAA' }, { v: 'BBB' }];
+    const recordsB = [{ v: 'CCC' }, { v: 'DDD' }];
+    const first = await buildBitmaps(d, { dpi: 203, record: {}, records: recordsA }, 'tspl', cache);
+    const second = await buildBitmaps(d, { dpi: 203, record: {}, records: recordsB }, 'tspl', cache);
+    expect(second.t).not.toBe(first.t);
+    expect(cache.size).toBe(0);
   });
 });

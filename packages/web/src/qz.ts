@@ -12,7 +12,7 @@
  *    provides this at /api/qz/sign when OPENLABEL_QZ_PRIVATE_KEY_PATH is configured).
  * The qz-tray.js library (~140 kB) is dynamically imported only when QZ is first used.
  */
-import { sheetGrid, type LabelDocument } from '@openlabel/core';
+import { sheetGrid, type Bitmap1, type LabelDocument } from '@openlabel/core';
 import { readLocal, writeLocal } from './store';
 import { buildPdfBytes, buildPngBytes, buildPrinterBytes, type PrinterLanguageFormat } from './io';
 import { bytesToBase64, signWithPrivateKeyPem, type QzSignAlgorithm } from './qzSign';
@@ -338,7 +338,8 @@ async function printToPrinter(qz: QzTrayApi, job: QzPrintJob, printerName: strin
     return list.length * copies;
   }
   const parts: Uint8Array[] = [];
-  for (const record of list) parts.push(await buildPrinterBytes(doc, format, record, list, dpi, copies));
+  const bitmapCache = new Map<string, Bitmap1>();
+  for (const record of list) parts.push(await buildPrinterBytes(doc, format, record, list, dpi, copies, bitmapCache));
   const configOpts: Record<string, unknown> = { jobName };
   if (settings.forceRaw) configOpts.forceRaw = true;
   if (settings.spool && format !== 'epl') {

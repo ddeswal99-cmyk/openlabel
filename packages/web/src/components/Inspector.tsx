@@ -195,7 +195,7 @@ function PagePanel() {
         {media.type === 'continuous' && <p class="hint">Only for continuous rolls: on die-cut labels the printer ignores the gaps and each label drifts into the next.</p>}
         {/* Printer setup sent with ZPL/TSPL jobs (like BarTender's driver settings); empty = printer's own setting. */}
         <div class="grid2">
-          <NumberField label={t('Print speed')} suffix="in/s" value={p.printer?.speed} min={0.1} max={20} step={1}
+          <NumberField label={t('Print speed')} suffix="in/s" value={p.printer?.speed} min={0.1} max={14} step={1}
             onChange={(v) => patchPrinter({ speed: v })} />
           <NumberField label={t('Darkness')} value={p.printer?.darkness} min={0} max={30} step={1}
             onChange={(v) => patchPrinter({ darkness: Math.round(v) })} />
@@ -206,6 +206,9 @@ function PagePanel() {
           {triState(t('Reprint on error'), 'reprint')}
         </div>
         <p class="hint">Speed/darkness/mode sent to ZPL and TSPL printers when set; EPL ignores them. Darkness is 0–30 (TSPL uses 0–15).</p>
+        {p.printer && Object.keys(p.printer).length > 0 && (
+          <button class="btn small" onClick={() => patchPage({ printer: undefined })}>Reset printer options</button>
+        )}
       </section>
       <section>
         <h3>Print protection</h3>

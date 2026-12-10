@@ -123,7 +123,7 @@ export function validateDocument(doc: LabelDocument): string[] {
     if (printer !== undefined) {
       if (!isObj(printer)) errors.push('page.printer must be an object');
       else {
-        if (printer.speed !== undefined && !(finite(printer.speed) && (printer.speed as number) > 0 && (printer.speed as number) <= 20)) errors.push('page.printer.speed must be a number from 0 (exclusive) to 20');
+        if (printer.speed !== undefined && !(finite(printer.speed) && (printer.speed as number) > 0 && (printer.speed as number) <= 14)) errors.push('page.printer.speed must be a number from 0 (exclusive) to 14');
         if (printer.darkness !== undefined && !(finite(printer.darkness) && (printer.darkness as number) >= 0 && (printer.darkness as number) <= 30)) errors.push('page.printer.darkness must be a number from 0 to 30');
         if (!(['tear', 'peel', 'cutter', 'partialCut', 'reprint'] as const).every((f) => printer[f] === undefined || typeof printer[f] === 'boolean')) errors.push('page.printer tear/peel/cutter/partialCut/reprint must be booleans');
       }

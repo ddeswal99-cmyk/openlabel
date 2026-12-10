@@ -4,7 +4,7 @@ import { barcodeFits, renderSVG, sheetSizeMM } from './render.js';
 import { toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
-import { needsBitmapFor } from './printer-languages.js';
+import { bitmapCacheKey, needsBitmapFor } from './printer-languages.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { normalizeCopies, normalizeDpi, sheetGrid } from './units.js';
 
@@ -75,16 +75,11 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
   const out: Record<string, import('./types.js').Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, options.side)) {
     if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
-    // Record-independent objects (no `{…}` interpolation in any string value, e.g. {$serial}
-    // or {field} bindings) rasterise identically for every record: reuse the caller's cache
-    // instead of re-rasterising per record in a batch.
-    const hasInterpolation = (v: unknown): boolean =>
-      typeof v === 'string' ? /\{[^{}\n]+\}/.test(v)
-        : Array.isArray(v) ? v.some(hasInterpolation)
-          : !!v && typeof v === 'object' ? Object.values(v).some(hasInterpolation) : false;
-    const reusable = !!cache && !hasInterpolation(o);
-    if (reusable) {
-      const hit = cache.get(o.id);
+    // Record-independent objects rasterise identically for every record: reuse the caller's
+    // cache (keyed by bitmapCacheKey) instead of re-rasterising per record in a batch.
+    const key = cache ? bitmapCacheKey(o, dpi, format) : undefined;
+    if (key) {
+      const hit = cache!.get(key);
       if (hit) { out[o.id] = hit; continue; }
     }
     const solo: LabelDocument = {
@@ -97,7 +92,7 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
     };
     const bm = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined })), o.rotation ?? 0);
     out[o.id] = bm;
-    if (reusable) cache.set(o.id, bm);
+    if (key) cache!.set(key, bm);
   }
   return out;
 }

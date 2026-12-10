@@ -1,4 +1,4 @@
-import { assertDocument, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
+import { assertDocument, bitmapCacheKey, contextFor, effectiveObjects, encodeBMP, encodePBM, encodeTIFF, isObjectVisible, needsBitmapFor, parseDocument, printerBytes, printerLanguageGaps, sheetGrid, rotateBitmap1, toBitmap1, toEPL, toTSPL, toTSPL2, toZPL, type Bitmap1, type LabelDocument, type RenderFormat, type RenderOptions } from '@openlabel/core';
 
 type RenderSvgFn = (doc: LabelDocument, options?: RenderOptions) => string;
 type RendererModule = typeof import('../../core/dist/index.js');
@@ -62,12 +62,17 @@ export const EXPORT_FORMATS: { format: RenderFormat; hint: string }[] = [
 ];
 
 /** Rasterise the objects a printer language cannot draw natively, mirroring the server's buildBitmaps. */
-async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', record: Record<string, unknown>, records: Record<string, unknown>[] | undefined, dpi: number): Promise<Record<string, Bitmap1>> {
+async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', record: Record<string, unknown>, records: Record<string, unknown>[] | undefined, dpi: number, cache?: Map<string, Bitmap1>): Promise<Record<string, Bitmap1>> {
   const ctx = contextFor(doc, { record, records, dpi });
   const renderSVG = await loadRenderSVG();
   const bitmaps: Record<string, Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, undefined)) {
     if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
+    const key = cache ? bitmapCacheKey(o, dpi, format) : undefined;
+    if (key) {
+      const hit = cache!.get(key);
+      if (hit) { bitmaps[o.id] = hit; continue; }
+    }
     const solo: LabelDocument = {
       ...doc,
       page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
@@ -76,7 +81,9 @@ async function buildBrowserBitmaps(doc: LabelDocument, format: 'zpl' | 'epl' | '
     };
     const canvas = await toCanvas(renderSVG(solo, { record, records, dpi: 96 }), dpi);
     const img = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
-    bitmaps[o.id] = rotateBitmap1(toBitmap1({ width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) }), o.rotation ?? 0);
+    const bm = rotateBitmap1(toBitmap1({ width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) }), o.rotation ?? 0);
+    bitmaps[o.id] = bm;
+    if (key) cache!.set(key, bm);
   }
   return bitmaps;
 }
@@ -90,12 +97,12 @@ export type PrinterLanguageFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2';
  */
 export async function buildPrinterBytes(
   doc: LabelDocument, format: PrinterLanguageFormat, record: Record<string, unknown>,
-  records?: Record<string, unknown>[], dpi = 203, copies = 1,
+  records?: Record<string, unknown>[], dpi = 203, copies = 1, bitmapCache?: Map<string, Bitmap1>,
 ): Promise<Uint8Array> {
   const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : format === 'tspl2' ? toTSPL2 : toTSPL;
   const gaps = printerLanguageGaps(doc, format, { record, records, dpi });
   if (gaps.length) throw new Error(`${gaps.join('; ')}. Use PDF or PNG.`);
-  const bitmaps = await buildBrowserBitmaps(doc, format, record, records, dpi);
+  const bitmaps = await buildBrowserBitmaps(doc, format, record, records, dpi, bitmapCache);
   // Size native barcodes like the canvas draws them (same as the server's renderText).
   const barcodeFits = (await loadRenderer()).barcodeFits(doc, { record, records, dpi });
   const text = fn(doc, { record, records, dpi, bitmaps, copies, barcodeFits });
