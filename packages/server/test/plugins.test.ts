@@ -186,7 +186,7 @@ async function get(url: string): Promise<Response> {
 describe('in-process restart', () => {
   it('restarts on the same port and picks up newly installed plugins', async () => {
     const dataDir = tmp();
-    const srv = await startServer({ port: 0, host: '127.0.0.1', dataDir });
+    const srv = await startServer({ port: 0, host: '127.0.0.1', dataDir, auth: false });
     try {
       const base = srv.url;
       const install = await fetch(`${base}/api/plugins/install`, {

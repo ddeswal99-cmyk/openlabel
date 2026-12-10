@@ -73,6 +73,12 @@ Roles are `viewer` < `operator` < `designer` < `admin`. File output, data files 
 folders are confined to the data directory (`~/.openlabel` or `OPENLABEL_DATA_DIR`); REST data
 sources and webhooks must be allow-listed with `OPENLABEL_REST_HOSTS`.
 
+Served deployments also get **user accounts** by default: sign-up/sign-in with server-side
+sessions, a seeded `admin` whose temporary password is printed on first run, and per-user
+roles plus feature switches (plugins, printing, exports, data sources, library, QZ) managed
+by admins in the UI or via `openlabel user …`. Legacy `OPENLABEL_TOKENS` bearer tokens keep
+working alongside. See [Users](docs/USERS.md).
+
 ## Repository layout
 
 ```
@@ -86,7 +92,8 @@ docs             Format spec, features, performance, reverse-engineering notes
 ```
 
 Full detail: [Features](docs/FEATURES.md) · [Format spec](docs/FORMAT.md) ·
-[Performance](docs/PERFORMANCE.md) · [BTW notes](docs/BTW-REVERSE-ENGINEERING.md).
+[Users](docs/USERS.md) · [Performance](docs/PERFORMANCE.md) ·
+[BTW notes](docs/BTW-REVERSE-ENGINEERING.md).
 
 ## License
 

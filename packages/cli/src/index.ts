@@ -466,6 +466,121 @@ plugin.command('doctor [target]')
     process.exitCode = r.errors.length ? 1 : 0;
   });
 
+// --- user administration (recovery path when locked out of the web UI) -----------------
+// Operates directly on <data-dir>/users.json; the running server picks changes up on the
+// next request (sessions are re-checked per request), except a brand-new admin seed.
+const loadUserStore = async (dataDir?: string) => {
+  const { UserStore } = await import('@openlabel/server');
+  const { homedir } = await import('node:os');
+  const { join } = await import('node:path');
+  return new UserStore(dataDir ?? process.env.OPENLABEL_DATA_DIR ?? join(homedir(), '.openlabel'), {
+    adminPassword: process.env.OPENLABEL_ADMIN_PASSWORD,
+    onAdminCreated: (username, temporaryPassword) => {
+      console.log(`Created administrator "${username}" with temporary password: ${temporaryPassword} (sign in and change it immediately)`);
+    },
+  });
+};
+const userIdByName = (store: Awaited<ReturnType<typeof loadUserStore>>, username: string): string => {
+  const u = store.list().find((x) => x.username === username.trim().toLowerCase());
+  if (!u) throw new Error(`No such user: ${username}`);
+  return u.id;
+};
+const cliPassword = async (opts: { password?: string; generate?: boolean }): Promise<string> => {
+  if (opts.generate) {
+    const { generateTemporaryPassword } = await import('@openlabel/server');
+    const pw = generateTemporaryPassword();
+    console.log(`Generated password: ${pw}`);
+    return pw;
+  }
+  const pw = opts.password ?? process.env.OPENLABEL_USER_PASSWORD;
+  if (!pw) throw new Error('Provide --password, set OPENLABEL_USER_PASSWORD, or pass --generate (a command-line password is visible in shell history)');
+  return pw;
+};
+
+const userCmd = program.command('user').description('Manage OpenLabel user accounts (sign-in users, roles and feature switches)');
+userCmd.command('list')
+  .description('List users with roles, status and features')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .action(async (opts) => {
+    const store = await loadUserStore(opts.dataDir);
+    for (const u of store.list()) {
+      const feats = Object.entries(u.features).filter(([, on]) => on).map(([k]) => k).join(',') || '(none)';
+      console.log(`${u.username}\t${u.role}\t${u.status}${u.mustChangePassword ? '\tmust-change-password' : ''}\tfeatures: ${feats}`);
+    }
+  });
+userCmd.command('create')
+  .description('Create a user')
+  .argument('<username>')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .option('--password <password>', 'password (or set OPENLABEL_USER_PASSWORD)')
+  .option('--generate', 'generate and print a temporary password')
+  .option('--role <role>', 'viewer | operator | designer | admin', 'viewer')
+  .option('--features <list>', 'comma list of features to enable, e.g. plugins,printing (default: all but plugins)')
+  .action(async (username, opts) => {
+    const { FEATURE_KEYS } = await import('@openlabel/server');
+    const store = await loadUserStore(opts.dataDir);
+    const features: Record<string, boolean> = {};
+    if (opts.features !== undefined) {
+      for (const k of FEATURE_KEYS) features[k] = false;
+      for (const name of String(opts.features).split(',').map((s: string) => s.trim()).filter(Boolean)) {
+        if (!(FEATURE_KEYS as readonly string[]).includes(name)) throw new Error(`Unknown feature '${name}' (use ${FEATURE_KEYS.join(', ')})`);
+        features[name] = true;
+      }
+    }
+    const u = store.createUser({ username, password: await cliPassword(opts), role: opts.role, features });
+    console.log(`Created ${u.username} (${u.role}, ${u.status})`);
+  });
+userCmd.command('reset-password')
+  .description('Set a temporary password (user must change it at next sign-in; all their sessions end)')
+  .argument('<username>')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .option('--password <password>', 'password (or set OPENLABEL_USER_PASSWORD)')
+  .option('--generate', 'generate and print a temporary password')
+  .action(async (username, opts) => {
+    const store = await loadUserStore(opts.dataDir);
+    store.resetPassword(userIdByName(store, username), await cliPassword(opts));
+    console.log(`Temporary password set for ${username}`);
+  });
+for (const verb of ['enable', 'disable'] as const) {
+  userCmd.command(verb)
+    .description(`${verb === 'enable' ? 'Activate' : 'Disable'} a user (disabling ends their sessions)`)
+    .argument('<username>')
+    .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+    .action(async (username, opts) => {
+      const store = await loadUserStore(opts.dataDir);
+      store.updateUser(userIdByName(store, username), { status: verb === 'enable' ? 'active' : 'disabled' });
+      console.log(`${username} ${verb === 'enable' ? 'enabled' : 'disabled'}`);
+    });
+}
+userCmd.command('features')
+  .description('Turn features on/off, e.g.: openlabel user features sam plugins=on printing=off')
+  .argument('<username>')
+  .argument('<settings...>', 'feature=on|off pairs')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .action(async (username: string, settings: string[], opts) => {
+    const { FEATURE_KEYS } = await import('@openlabel/server');
+    const store = await loadUserStore(opts.dataDir);
+    const id = userIdByName(store, username);
+    const current = store.list().find((u) => u.id === id)!;
+    const features: Record<string, boolean> = { ...current.features };
+    for (const s of settings) {
+      const [k, v] = s.split('=');
+      if (!k || !(FEATURE_KEYS as readonly string[]).includes(k) || (v !== 'on' && v !== 'off')) throw new Error(`Expected feature=on|off with feature one of ${FEATURE_KEYS.join(', ')} (got '${s}')`);
+      features[k] = v === 'on';
+    }
+    store.updateUser(id, { features });
+    console.log(`${username}: ${Object.entries(features).map(([k, on]) => `${k}=${on ? 'on' : 'off'}`).join(' ')}`);
+  });
+userCmd.command('delete')
+  .description('Delete a user')
+  .argument('<username>')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .action(async (username, opts) => {
+    const store = await loadUserStore(opts.dataDir);
+    store.deleteUser(userIdByName(store, username));
+    console.log(`Deleted ${username}`);
+  });
+
 program.command('serve')
   .description('Run the headless REST server and web designer')
   .option('-p, --port <port>', 'port', process.env.PORT ?? '3000')
@@ -484,7 +599,8 @@ program.command('desktop')
   .option('--safe-mode', 'start without loading any plugins')
   .action(async (opts) => {
     const { startServer } = await import('@openlabel/server');
-    const { url } = await startServer({ port: 0, host: '127.0.0.1', dataDir: opts.dataDir, safeMode: !!opts.safeMode });
+    // The single-user desktop shell stays sign-in-free on loopback; served deployments use accounts.
+    const { url } = await startServer({ port: 0, host: '127.0.0.1', dataDir: opts.dataDir, safeMode: !!opts.safeMode, auth: false });
     const { openAppWindow } = await import('./desktop.js');
     console.log(`OpenLabel running at ${url} — close this terminal or press Ctrl+C to quit`);
     const child = openAppWindow(url);

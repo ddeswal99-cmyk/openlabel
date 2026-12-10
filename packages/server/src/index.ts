@@ -26,6 +26,7 @@ import { PluginError, PluginManager } from './plugins/manager.js';
 import { PluginRouteTable } from './plugins/dispatcher.js';
 import { pluginDrift, PLUGIN_API_VERSION } from '@openlabel/plugin-api';
 import { ConfigError, HostEventBus, ServiceRegistry } from './plugins/server-host.js';
+import { FEATURE_KEYS, UserError, UserStore, noPluginContributions, toPublicUser as toPublic, type FeatureKey, type PublicUser, type SignupMode } from './users.js';
 
 /** OpenLabel version reported by /health and checked against plugins' engines.openlabel. */
 export const OPENLABEL_VERSION = '0.3.0';
@@ -62,6 +63,16 @@ export interface ServerOptions {
   plugins?: boolean;
   /** Provided by startServer: restarts the server in-process (reloads plugins). */
   restart?: () => void;
+  /**
+   * Enable user accounts (signup/signin with server-side sessions). Legacy OPENLABEL_TOKENS
+   * bearer tokens keep working alongside. Off (default in buildServer) preserves the
+   * token/loopback behaviour exactly; startServer turns it on unless opted out.
+   */
+  auth?: boolean;
+  /** First-run signup mode; the admin can change it later (persisted in users.json). */
+  signupMode?: SignupMode;
+  /** First-run admin password instead of a generated temporary one (never must-change). */
+  adminPassword?: string;
 }
 
 const MIME: Record<RenderFormat, string> = {
@@ -81,7 +92,16 @@ function btwOrBadRequest(bytes: Uint8Array) {
 }
 
 declare module 'fastify' {
-  interface FastifyRequest { role: Role; user?: string }
+  interface FastifyRequest {
+    role: Role;
+    user?: string;
+    /** The signed-in account (user-auth mode only); undefined for legacy tokens / loopback. */
+    account?: PublicUser;
+    /** How the request authenticated: 'session' (cookie), 'bearer-session', 'token' or 'loopback'. */
+    authVia?: string;
+    /** The raw session token when authVia is a session kind (for logout/CSRF). */
+    sessionToken?: string;
+  }
 }
 
 /** Locate the built web UI next to the binary, in the monorepo, or via env. */
@@ -125,6 +145,42 @@ export function buildServer(options: ServerOptions = {}) {
   mkdirSync(outputDir, { recursive: true });
   const store = new DocumentStore(dataDir);
   const tokenList = Object.entries(options.tokens ?? {}).map(([t, v]) => [t, typeof v === 'string' ? { role: v, name: `${v}-${t.slice(0, 3)}` } : v] as const);
+  // User accounts (optional here so embedded/tests keep the exact legacy behaviour;
+  // startServer enables them for real deployments). Seeding prints the one-time admin
+  // password to the console exactly once — it is never stored or shown again.
+  const envSignupMode = (v: string | undefined): SignupMode | undefined => (v === 'open' || v === 'approval' || v === 'off' ? v : undefined);
+  const userStore = options.auth ? new UserStore(dataDir, {
+    adminPassword: options.adminPassword ?? process.env.OPENLABEL_ADMIN_PASSWORD,
+    signupMode: options.signupMode ?? envSignupMode(process.env.OPENLABEL_SIGNUP),
+    onAdminCreated: (username, temporaryPassword) => {
+      console.log([
+        '',
+        '================================================================',
+        `  OpenLabel first run: administrator account "${username}" created.`,
+        `  Temporary password: ${temporaryPassword}`,
+        '  Sign in with it and change the password immediately.',
+        '  (Set OPENLABEL_ADMIN_PASSWORD before first run to choose your own.)',
+        '================================================================',
+        '',
+      ].join('\n'));
+    },
+  }) : undefined;
+  const SESSION_COOKIE = 'openlabel_session';
+  const parseCookies = (header: string | undefined): Map<string, string> => {
+    const out = new Map<string, string>();
+    for (const part of (header ?? '').split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) out.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+    }
+    return out;
+  };
+  const setSessionCookie = (req: FastifyRequest, reply: FastifyReply, token: string) => {
+    const secure = req.protocol === 'https' ? '; Secure' : '';
+    reply.header('set-cookie', `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secure}`);
+  };
+  const clearSessionCookie = (reply: FastifyReply) => {
+    reply.header('set-cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+  };
   const connections = new Connections(process.env, dataDir, options.connections);
   const mailer = new Mailer(options.mail ?? mailConfigFromEnv());
   const alertEmail = options.alertEmail ?? process.env.OPENLABEL_ALERT_EMAIL;
@@ -157,7 +213,17 @@ export function buildServer(options: ServerOptions = {}) {
   let socketTriggerOpts: { port: number; host: string; documentId?: string; format?: PrintFormat; target?: PrinterTarget } | undefined;
 
   // --- auth: only /api is protected; the static UI is public --------------------
+  // With user accounts enabled a request may authenticate by session cookie (CSRF-checked
+  // on mutations), by a session token as Bearer, or by a legacy OPENLABEL_TOKENS bearer —
+  // in that order. Legacy tokens are service credentials and keep working unchanged.
   app.decorateRequest('role', 'viewer');
+  app.decorateRequest('account', undefined);
+  app.decorateRequest('authVia', undefined);
+  app.decorateRequest('sessionToken', undefined);
+  /** Auth endpoints reachable without a session (signup/login themselves are the credential). */
+  const PUBLIC_AUTH_PATHS = new Set(['/api/auth/config', '/api/auth/signup', '/api/auth/login']);
+  /** What a must-change-password session may still do. */
+  const MUST_CHANGE_ALLOWED = new Set(['/api/auth/config', '/api/auth/me', '/api/auth/change-password', '/api/auth/logout']);
   app.addHook('onRequest', async (req, reply) => {
     // Judge the path the router will use: %61pi/… decodes to api/… and must not skip authentication.
     const rawPath = req.url.split('?')[0]!;
@@ -165,14 +231,61 @@ export function buildServer(options: ServerOptions = {}) {
     try { decoded = decodeURIComponent(rawPath); } catch { /* malformed escape: keep raw */ }
     const routed = req.routeOptions?.url ?? '';
     if (!rawPath.startsWith('/api/') && !decoded.startsWith('/api/') && !routed.startsWith('/api/')) return;
+    if (PUBLIC_AUTH_PATHS.has(decoded)) return;
     const header = req.headers.authorization ?? '';
     // HTTP auth schemes are case-insensitive and may use extra separating whitespace.
     const given = /^Bearer[ \t]+(.+)$/i.exec(header)?.[1]?.trim() ?? '';
+    if (userStore) {
+      // 1) Session cookie (the browser path). A stale bearer token in localStorage must not
+      //    shadow a valid session, so the cookie wins; mutations then need the CSRF header.
+      const rawCookie = parseCookies(req.headers.cookie).get(SESSION_COOKIE);
+      let cookieToken = rawCookie;
+      try { cookieToken = rawCookie ? decodeURIComponent(rawCookie) : undefined; } catch { cookieToken = rawCookie; }
+      const byCookie = cookieToken ? userStore.verifySession(cookieToken) : undefined;
+      if (byCookie && byCookie.user.status === 'active') {
+        req.account = toPublic(byCookie.user);
+        req.role = byCookie.user.role;
+        req.user = byCookie.user.username;
+        req.authVia = 'session';
+        req.sessionToken = cookieToken!;
+        if (byCookie.user.mustChangePassword && !MUST_CHANGE_ALLOWED.has(decoded)) {
+          return reply.code(403).send({ error: 'You must change your password before continuing', code: 'MUST_CHANGE_PASSWORD' });
+        }
+        if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)
+          && !userStore.checkCsrf(req.sessionToken, req.headers['x-csrf-token'] as string | undefined)) {
+          return reply.code(403).send({ error: 'Missing or invalid CSRF token', code: 'CSRF' });
+        }
+        return;
+      }
+      // 2) Legacy bearer tokens (OPENLABEL_TOKENS / OPENLABEL_TOKEN), unchanged.
+      const legacy = given ? tokenList.find(([t]) => safeEqual(t, given)) : undefined;
+      if (legacy) {
+        req.role = legacy[1].role;
+        req.user = legacy[1].name;
+        req.authVia = 'token';
+        return;
+      }
+      // 3) A session token presented as Bearer (API clients; not ambient, so no CSRF needed).
+      const byBearer = given ? userStore.verifySession(given) : undefined;
+      if (byBearer && byBearer.user.status === 'active') {
+        req.account = toPublic(byBearer.user);
+        req.role = byBearer.user.role;
+        req.user = byBearer.user.username;
+        req.authVia = 'bearer-session';
+        req.sessionToken = given;
+        if (byBearer.user.mustChangePassword && !MUST_CHANGE_ALLOWED.has(decoded)) {
+          return reply.code(403).send({ error: 'You must change your password before continuing', code: 'MUST_CHANGE_PASSWORD' });
+        }
+        return;
+      }
+      return reply.code(401).send({ error: 'Unauthorized' });
+    }
     if (tokenList.length) {
       const match = tokenList.find(([t]) => safeEqual(t, given));
       if (!match) return reply.code(401).send({ error: 'Unauthorized' });
       req.role = match[1].role;
       req.user = match[1].name;
+      req.authVia = 'token';
     } else {
       if (!isLoopback(req.ip)) return reply.code(401).send({ error: 'Remote access requires OPENLABEL_TOKENS' });
       // Loopback-admin is only safe for genuinely local names: a DNS-rebinding page
@@ -181,6 +294,7 @@ export function buildServer(options: ServerOptions = {}) {
       if (!['localhost', '127.0.0.1', '::1'].includes(hostName)) return reply.code(403).send({ error: 'Invalid Host header' });
       req.role = 'admin';
       req.user = 'local';
+      req.authVia = 'loopback';
     }
   });
 
@@ -195,6 +309,169 @@ export function buildServer(options: ServerOptions = {}) {
   const need = (req: FastifyRequest, role: Role) => {
     if (!hasPermission(req.role, role)) throw new HttpError(403, `Requires ${role} role`);
   };
+
+  /**
+   * Per-account feature switches (admin-managed). Legacy token and loopback callers have
+   * no account and keep full access; administrators are never feature-gated (they manage
+   * the switches, and gating them could only lock the server's operator out).
+   */
+  const needFeature = (req: FastifyRequest, feature: FeatureKey) => {
+    if (!req.account || req.account.role === 'admin') return;
+    if (!req.account.features[feature]) throw new HttpError(403, `The '${feature}' feature is disabled for your account`, 'FEATURE_DISABLED');
+  };
+  const userError = (e: unknown): never => {
+    if (e instanceof UserError) throw new HttpError(e.statusCode, e.message, e.code);
+    throw e;
+  };
+
+  // --- user accounts: signup / signin / sessions -------------------------------------
+  const auditUser = (req: FastifyRequest, action: string, detail?: string) => {
+    try { store.auditLog().record({ user: req.user, action, detail }); } catch { /* audit is best-effort here */ }
+  };
+  /** Cross-origin form posts must not be able to drive signup/signin (login CSRF). */
+  const rejectCrossOrigin = (req: FastifyRequest) => {
+    const origin = req.headers.origin;
+    if (!origin) return;
+    let host: string;
+    try { host = new URL(origin).host; } catch { throw new HttpError(403, 'Invalid Origin header'); }
+    if (host !== (req.headers.host ?? '')) throw new HttpError(403, 'Cross-origin authentication request refused');
+  };
+  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+  /** Per-IP failed-attempt budget (the per-account lockout lives in the user store). Only
+   *  failures count, so a busy NAT with many legitimate sign-ins is not throttled. */
+  const loginThrottled = (key: string): boolean => {
+    const hit = loginAttempts.get(key);
+    return !!hit && hit.resetAt > Date.now() && hit.count >= 30;
+  };
+  const recordLoginFailure = (key: string): void => {
+    const now = Date.now();
+    const hit = loginAttempts.get(key);
+    if (!hit || hit.resetAt <= now) loginAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    else hit.count += 1;
+  };
+  const openSessionFor = (req: FastifyRequest, reply: FastifyReply, userId: string) => {
+    const session = userStore!.startSession(userId);
+    setSessionCookie(req, reply, session.sessionToken);
+    return session;
+  };
+
+  app.get('/api/auth/config', async (req) => {
+    void req;
+    return { authEnabled: !!userStore, signupMode: userStore ? userStore.signupMode : 'off' };
+  });
+  app.post('/api/auth/signup', async (req, reply) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    rejectCrossOrigin(req);
+    const body = req.body as { username?: unknown; password?: unknown; displayName?: unknown; email?: unknown };
+    let result: ReturnType<UserStore['signup']>;
+    try { result = userStore.signup(body); } catch (e) { userError(e); }
+    auditUser(req, 'user-signup', `${result!.user.username}${result!.pending ? ' (pending approval)' : ''}`);
+    if (result!.pending) return reply.code(201).send({ user: result!.user, pending: true });
+    const session = openSessionFor(req, reply, result!.user.id);
+    return reply.code(201).send({ user: result!.user, csrfToken: session.csrfToken, expiresAt: session.expiresAt });
+  });
+  app.post('/api/auth/login', async (req, reply) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    rejectCrossOrigin(req);
+    const body = req.body as { username?: unknown; password?: unknown };
+    if (loginThrottled(req.ip)) throw new HttpError(429, 'Too many sign-in attempts. Try again later.', 'LOCKED');
+    let auth: ReturnType<UserStore['authenticate']>;
+    try { auth = userStore.authenticate(body.username, body.password); }
+    catch (e) { recordLoginFailure(req.ip); userError(e); }
+    setSessionCookie(req, reply, auth!.sessionToken);
+    try { store.auditLog().record({ user: auth!.user.username, action: 'user-login' }); } catch { /* best-effort */ }
+    return { user: auth!.user, csrfToken: auth!.csrfToken, expiresAt: auth!.expiresAt };
+  });
+  app.post('/api/auth/logout', async (req, reply) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    if (req.sessionToken) userStore.logout(req.sessionToken);
+    clearSessionCookie(reply);
+    return { loggedOut: true, ...(req.account ? { user: req.account.username } : {}) };
+  });
+  app.get('/api/auth/me', async (req) => {
+    if (!userStore) return { user: { username: req.user ?? 'local', role: req.role, features: Object.fromEntries(FEATURE_KEYS.map((k) => [k, true])) }, csrfToken: null };
+    if (!req.account) {
+      // Legacy-token caller: synthesize an all-features identity so the UI treats it as signed in.
+      return { user: { username: req.user ?? 'token', role: req.role, legacy: true, features: Object.fromEntries(FEATURE_KEYS.map((k) => [k, true])) }, csrfToken: null };
+    }
+    // Rotating the CSRF token here lets a reloaded page regain a usable one; the old one dies.
+    const csrfToken = req.sessionToken ? userStore.rotateCsrf(req.sessionToken) : null;
+    return { user: req.account, csrfToken };
+  });
+  app.post('/api/auth/change-password', async (req) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    if (!req.account || req.authVia === 'token') throw new HttpError(403, 'Changing a password requires a signed-in user account');
+    const body = req.body as { currentPassword?: unknown; newPassword?: unknown };
+    try { userStore.changePassword(req.account.id, body.currentPassword, body.newPassword, req.sessionToken); } catch (e) { userError(e); }
+    auditUser(req, 'user-password-changed');
+    const csrfToken = req.sessionToken ? userStore.rotateCsrf(req.sessionToken) : null;
+    const fresh = userStore.byId(req.account.id);
+    return { user: fresh ? toPublic(fresh) : req.account, csrfToken };
+  });
+
+  // --- user administration (admin only) ------------------------------------------------
+  app.get('/api/users', async (req) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    need(req, 'admin');
+    return { users: userStore.list(), settings: { signupMode: userStore.signupMode }, features: FEATURE_KEYS };
+  });
+  app.post('/api/users', async (req) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    need(req, 'admin');
+    const body = req.body as { username?: unknown; password?: unknown; role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown };
+    let created!: PublicUser;
+    try { created = userStore.createUser(body); } catch (e) { userError(e); }
+    auditUser(req, 'user-created', `${created!.username} (${created!.role})`);
+    return { user: created };
+  });
+  app.patch('/api/users/:id', async (req) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    need(req, 'admin');
+    const { id } = req.params as { id: string };
+    const target = userStore.byId(id);
+    if (!target) throw new HttpError(404, 'User not found');
+    const body = req.body as { role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown };
+    // Self-lockout guards: an admin must not demote/disable their own account (the store
+    // separately refuses to strand the server without an active administrator).
+    if (req.account && req.account.id === id) {
+      if (body.status !== undefined && body.status !== 'active') throw new HttpError(400, 'You cannot disable your own account');
+      if (body.role !== undefined && body.role !== 'admin') throw new HttpError(400, 'You cannot demote your own account');
+    }
+    let updated!: PublicUser;
+    try { updated = userStore.updateUser(id, body); } catch (e) { userError(e); }
+    auditUser(req, 'user-updated', `${target.username}: ${Object.keys(body).join(', ')}`);
+    return { user: updated };
+  });
+  app.post('/api/users/:id/reset-password', async (req) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    need(req, 'admin');
+    const { id } = req.params as { id: string };
+    const target = userStore.byId(id);
+    if (!target) throw new HttpError(404, 'User not found');
+    try { userStore.resetPassword(id, (req.body as { password?: unknown }).password); } catch (e) { userError(e); }
+    auditUser(req, 'user-password-reset', target.username);
+    return { reset: true, mustChangePassword: true };
+  });
+  app.delete('/api/users/:id', async (req) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    need(req, 'admin');
+    const { id } = req.params as { id: string };
+    if (req.account && req.account.id === id) throw new HttpError(400, 'You cannot delete your own account');
+    const target = userStore.byId(id);
+    if (!target) throw new HttpError(404, 'User not found');
+    try { userStore.deleteUser(id); } catch (e) { userError(e); }
+    auditUser(req, 'user-deleted', target.username);
+    return { deleted: id };
+  });
+  app.post('/api/users/settings', async (req) => {
+    if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
+    need(req, 'admin');
+    const mode = (req.body as { signupMode?: unknown }).signupMode;
+    if (mode !== 'open' && mode !== 'approval' && mode !== 'off') throw new HttpError(400, 'signupMode must be open, approval or off');
+    try { userStore.setSignupMode(mode); } catch (e) { userError(e); }
+    auditUser(req, 'signup-mode', mode);
+    return { settings: { signupMode: mode } };
+  });
 
   const asDoc = (input: unknown): LabelDocument => {
     if (input === undefined || input === null) throw new HttpError(400, 'document is required');
@@ -407,6 +684,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
   app.post('/api/templates', async (req) => {
     need(req, 'designer');
+    needFeature(req, 'library');
     const body = req.body as { id?: unknown; document?: unknown };
     if (body.id !== undefined && typeof body.id !== 'string') throw new HttpError(400, 'id must be a string');
     const doc = asDoc(body.document);
@@ -423,14 +701,21 @@ export function buildServer(options: ServerOptions = {}) {
   // Changes are written immediately and take effect after a restart (POST /api/server/restart).
   app.get('/api/plugins', async (req) => {
     need(req, 'operator');
+    needFeature(req, 'plugins');
     // One scan per request: restartRequired's getter rescans (and rehashes) every plugin.
     const list = plugins.list();
     return { safeMode: plugins.safeMode, restartRequired: list.some((p) => p.pending), canRestart: !!options.restart, plugins: list };
   });
-  app.get('/api/plugins/contributions', async () => plugins.getContributions());
+  app.get('/api/plugins/contributions', async (req) => {
+    // Plugin-disabled accounts get an empty contribution set (their UI then shows no
+    // plugin tools/templates/themes instead of failing to load the designer).
+    if (req.account && req.account.role !== 'admin' && !req.account.features.plugins) return noPluginContributions();
+    return plugins.getContributions();
+  });
   // Plugin code and assets for the browser (public like the web UI: plugins are installed by an admin
   // and their code runs in every designer; data files such as templates are not served here).
   app.get('/plugin-assets/:id/*', async (req, reply) => {
+    if (req.account && req.account.role !== 'admin' && !req.account.features.plugins) return reply.code(403).send({ error: 'Plugins access is disabled for your account' });
     const { id, '*': rel } = req.params as { id: string; '*': string };
     const a = plugins.asset(id, rel);
     if (!a) return reply.code(404).send({ error: 'Not found' });
@@ -438,7 +723,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
   // --- server plugin runtime: routes under /api/plugins/<id>/…, host events, services --------------
   const pluginRoutes = new PluginRouteTable();
-  pluginRoutes.register(app);
+  pluginRoutes.register(app, (req) => !req.account || req.account.role === 'admin' || req.account.features.plugins);
   const pluginEvents = new HostEventBus(plugins.logs);
   const onStoreChange = (e: { id: string; rev?: number; status?: string; by?: string }) =>
     pluginEvents.emit('document:changed', { documentId: e.id, rev: e.rev, status: e.status, user: e.by });
@@ -532,6 +817,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
   app.post('/api/printers/test', async (req) => {
     need(req, 'operator');
+    needFeature(req, 'printing');
     const body = req.body as { host?: string; port?: number; transport?: PrinterTarget['transport']; printer?: string; format?: PrintFormat };
     const doc = sampleLabel();
     doc.name = 'Printer test';
@@ -548,10 +834,12 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/render', async (req, reply) => {
     const body = req.body as PrintBody & { format?: RenderFormat; dpi?: number; side?: 'front' | 'back'; single?: boolean };
     // Loading the data source reads databases/REST/files: the same right as /api/data/query.
-    if (body.allRecords) need(req, 'operator');
+    if (body.allRecords) { need(req, 'operator'); needFeature(req, 'data'); }
     const doc = docFrom(body);
     const format = body.format ?? 'svg';
     if (!Object.prototype.hasOwnProperty.call(MIME, format)) throw new HttpError(400, `Unsupported format: ${format}`);
+    // SVG renders are the designer's preview path; file exports are the gated feature.
+    if (format !== 'svg') needFeature(req, 'export');
     const records = await recordsFor(doc, body);
     // Never export a label with plugin content silently left out: name the missing plugin.
     await ensurePluginsFor(doc);
@@ -639,6 +927,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
   app.post('/api/documents', async (req) => {
     need(req, 'designer');
+    needFeature(req, 'library');
     const body = req.body as { document?: unknown; note?: string; baseRev?: number; force?: boolean };
     // Record the plugins the label uses (doc.requires) so other installs know what it needs.
     const stored = store.put(syncRequires(asDoc(body.document)), { by: req.user, note: body.note, baseRev: body.force ? undefined : body.baseRev });
@@ -846,6 +1135,7 @@ export function buildServer(options: ServerOptions = {}) {
   // --- data ----------------------------------------------------------------------------------
   app.post('/api/data/query', async (req) => {
     need(req, 'operator');
+    needFeature(req, 'data');
     const records = await loadRecords(docFrom(req.body as PrintBody));
     return { count: records.length, records: records.slice(0, 1000) };
   });
@@ -855,11 +1145,13 @@ export function buildServer(options: ServerOptions = {}) {
   // hex digest QZ Tray hands out — the same contract as QZ's sample signing servers.
   app.get('/api/qz/cert', async (req, reply) => {
     need(req, 'operator');
+    needFeature(req, 'qz');
     if (!qzCertificate) throw new HttpError(404, 'No QZ certificate configured (set OPENLABEL_QZ_CERTIFICATE_PATH)');
     return reply.type('text/plain; charset=utf-8').send(qzCertificate);
   });
   const qzSign = async (req: FastifyRequest, reply: FastifyReply) => {
     need(req, 'operator');
+    needFeature(req, 'qz');
     if (!qzKey) throw new HttpError(503, 'QZ signing is not configured (set OPENLABEL_QZ_PRIVATE_KEY_PATH)');
     const source = (req.method === 'GET' ? req.query : req.body) as Record<string, unknown> | undefined;
     const request = typeof source?.request === 'string' ? source.request : typeof source?.data === 'string' ? source.data : '';
@@ -878,10 +1170,11 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/qz/sign', qzSign);
 
   // --- printing -----------------------------------------------------------------------------
-  app.post('/api/print', async (req) => { need(req, 'operator'); return doPrint(req.body as PrintBody, req.user); });
+  app.post('/api/print', async (req) => { need(req, 'operator'); needFeature(req, 'printing'); return doPrint(req.body as PrintBody, req.user); });
   app.get('/api/reprints', async (req) => { need(req, 'operator'); return store.printHistory().list(Number((req.query as { limit?: string }).limit ?? 50)); });
   app.post('/api/reprints/:id', async (req) => {
     need(req, 'operator');
+    needFeature(req, 'printing');
     const job = store.printHistory().find((req.params as { id: string }).id);
     if (!job?.document || !job.targetSpec) throw new HttpError(404, 'Print job not found');
     return doPrint(
@@ -1088,17 +1381,22 @@ export function buildServer(options: ServerOptions = {}) {
 }
 
 /** Start with environment configuration; refuses insecure network exposure. */
-export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string; safeMode?: boolean } = {}) {
+export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string; safeMode?: boolean; auth?: boolean } = {}) {
   const host = opts.host ?? process.env.HOST ?? '127.0.0.1';
   const tokens = parseTokens(process.env.OPENLABEL_TOKENS ?? (process.env.OPENLABEL_TOKEN ? `${process.env.OPENLABEL_TOKEN}:admin` : ''));
-  if (!['127.0.0.1', 'localhost', '::1'].includes(host) && !Object.keys(tokens).length) {
+  // Real deployments get user accounts by default (seeded admin, printed once); the
+  // desktop shell and tests opt out. Legacy tokens remain valid alongside sessions.
+  const authEnabled = opts.auth ?? process.env.OPENLABEL_AUTH !== 'off';
+  if (authEnabled) {
+    if (Object.keys(tokens).length) console.log('OpenLabel: user sign-in enabled (legacy OPENLABEL_TOKENS bearer tokens also accepted).');
+  } else if (!['127.0.0.1', 'localhost', '::1'].includes(host) && !Object.keys(tokens).length) {
     console.warn(`Listening on ${host} without OPENLABEL_TOKENS: the API only answers loopback clients.`);
   }
   let restarting: Promise<void> | undefined;
   let disposed = false;
   const make = () => {
     const instance = buildServer({
-      dataDir: opts.dataDir, webDir: opts.webDir, tokens,
+      dataDir: opts.dataDir, webDir: opts.webDir, tokens, auth: authEnabled,
       requireApproval: process.env.OPENLABEL_REQUIRE_APPROVAL === '1',
       fourEyes: process.env.OPENLABEL_FOUR_EYES === '1',
       allowHosts: (process.env.OPENLABEL_REST_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
@@ -1163,6 +1461,7 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
 }
 
 export { DocumentStore } from './store.js';
+export { UserStore, UserError, FEATURE_KEYS, FEATURE_LABELS, generateTemporaryPassword, type PublicUser, type UserFeatures, type FeatureKey, type SignupMode } from './users.js';
 export { PluginManager, PluginError } from './plugins/manager.js';
 export { doctorPlugin, type DoctorReport } from './plugins/doctor.js';
 export { syncDocuments } from './sync.js';

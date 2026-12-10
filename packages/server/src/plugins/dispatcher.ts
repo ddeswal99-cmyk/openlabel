@@ -62,8 +62,9 @@ export class PluginRouteTable {
 
   has(pluginId: string): boolean { return this.routers.has(pluginId); }
 
-  /** Register the single catch-all route. Call once, before `listen()`. */
-  register(app: FastifyInstance): void {
+  /** Register the single catch-all route. Call once, before `listen()`. `canUsePlugins`
+   *  is the host's per-account feature gate (false = the caller's plugins feature is off). */
+  register(app: FastifyInstance, canUsePlugins?: (req: FastifyRequest) => boolean): void {
     app.route({
       method: METHODS,
       url: '/api/plugins/:pluginId/*',
@@ -75,6 +76,7 @@ export class PluginRouteTable {
         if (!found) throw new RouteError(404, `No route ${req.method} /${rest} in plugin ${pluginId}`);
         const { route, role } = found.store as Handle;
         if (!hasPermission(req.role, role)) throw new RouteError(403, `Requires ${role} role`);
+        if (canUsePlugins && !canUsePlugins(req)) throw new RouteError(403, 'Plugins access is disabled for your account');
         const out = await route.handler({
           params: { ...(found.params as Record<string, string>) },
           query: (req.query ?? {}) as Record<string, unknown>,
