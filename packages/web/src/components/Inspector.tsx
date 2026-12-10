@@ -241,8 +241,8 @@ export function ObjectPanel({ o }: { o: LabelObject }) {
           <h3 title={o.type}>{typeLabel}</h3>
           <div class="btn-row tight">
             <IconButton icon={o.locked ? 'lock' : 'unlock'} label={o.locked ? 'Unlock' : 'Lock'} active={o.locked} onClick={() => up({ locked: !o.locked })} />
-            <IconButton icon="copy" label="Duplicate (Ctrl+D)" onClick={() => s().duplicateSelected()} />
-            <IconButton icon="trash" label="Delete (Del)" kind="danger" onClick={() => s().removeSelected()} />
+            <IconButton icon="copy" label="Duplicate (Ctrl+D)" onClick={() => { s().select(o.id); s().duplicateSelected(); }} />
+            <IconButton icon="trash" label="Delete (Del)" kind="danger" onClick={() => { s().select(o.id); s().removeSelected(); }} />
           </div>
         </div>
         <TextField label="Name" value={o.name ?? ''} onChange={(v) => up({ name: v })} wide />

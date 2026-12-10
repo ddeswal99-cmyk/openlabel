@@ -56,9 +56,11 @@ export function FormPage({ id }: { id: string }) {
     return () => { live = false; };
   }, [id]);
 
-  const form = doc?.form && Array.isArray(doc.form.fields)
+  // Memoized: a fresh `form` object every render would make `record` a new object every
+  // render, and the debounce effect below would loop forever re-rendering the preview.
+  const form = useMemo(() => (doc?.form && Array.isArray(doc.form.fields)
     ? { ...doc.form, fields: doc.form.fields.filter((f) => !!f && typeof f === 'object') }
-    : undefined;
+    : undefined), [doc]);
   const record = useMemo(() => (doc && form ? recordFromForm({ ...doc, form }, values) : {}), [doc, form, values]);
   // Debounce the live preview: re-encoding every barcode on every keystroke is the page's
   // main cost, and a ~120 ms settle delay is imperceptible while typing.
@@ -121,7 +123,7 @@ export function FormPage({ id }: { id: string }) {
       <header><Icon name="logo" size={22} /><h1>{doc.name}</h1><span class={`badge ${status}`}>{status}</span></header>
       <div class="form-page-body">
         <section>
-          <FormFields form={form!} values={values} errors={errors} onChange={(name, v) => { setValues({ ...values, [name]: v }); setMessage(null); }} />
+          <FormFields form={form!} values={values} errors={errors} onChange={(name, v) => { setValues((prev) => ({ ...prev, [name]: v })); setMessage(null); }} />
           <NumberField label="Copies" value={copies} step={1} min={1} max={9999} onChange={(v) => setCopies(Math.round(v))} />
           {needPassword && <label class="field"><span>Print password</span><input type="password" autoComplete="off" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} /></label>}
           <button class="btn primary big" disabled={busy} onClick={() => void print()}><Icon name="print" size={18} /> {busy ? 'Printing…' : 'Print'}</button>

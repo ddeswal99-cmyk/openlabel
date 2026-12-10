@@ -372,3 +372,71 @@ describe('recheck regressions 2', () => {
     expect(seen?.has('1')).toBe(true);
   });
 });
+
+describe('recheck round 3', () => {
+  it('read endpoints with operational data require operator', async () => {
+    const s = setup();
+    for (const url of ['/api/reprints', '/api/printers', '/api/plugins', '/api/stats']) {
+      expect((await s.call('GET', url, 'v')).statusCode, url).toBe(403);
+      expect((await s.call('GET', url, 'o')).statusCode, url).toBe(200);
+    }
+    await s.app.close();
+  });
+
+  it('/api/render refuses unencodable barcode data for printer formats (400, not a shipped label)', async () => {
+    const s = setup();
+    const doc = { ...sampleLabel(), objects: [{ id: 'b', type: 'barcode', x: 5, y: 5, width: 40, height: 15, unit: 'mm', symbology: 'ean13', data: 'ABC', name: 'Bc' }] };
+    const r = await s.call('POST', '/api/render', 'o', { document: doc, format: 'zpl' });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toMatch(/cannot encode/);
+    await s.app.close();
+  });
+
+  it('print refusals are 422 and printer outages stay 502', async () => {
+    const s = setup();
+    const doc = sampleLabel();
+    const refused = await s.call('POST', '/api/print', 'o', { document: doc, format: 'zpl', transport: 'tcp' });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().error).toMatch(/requires a host/);
+    const outage = await s.call('POST', '/api/print', 'o', { document: doc, format: 'zpl', transport: 'tcp', host: '127.0.0.1', port: 1 });
+    expect(outage.statusCode).toBe(502);
+    await s.app.close();
+  });
+
+  it('sync receive reports keptDeleted when a tombstone refuses the document', async () => {
+    const s = setup();
+    const doc = { ...sampleLabel(), id: 'gone-doc' };
+    expect((await s.call('POST', '/api/documents', 'd', { document: doc })).statusCode).toBe(200);
+    const stored = (await s.call('GET', '/api/documents/gone-doc?full=1', 'a')).json();
+    await s.call('DELETE', '/api/documents/gone-doc', 'a');
+    const r = await s.call('POST', '/api/sync/receive', 'a', { stored });
+    expect(r.json()).toMatchObject({ ok: false, keptDeleted: true });
+    await s.app.close();
+  });
+
+  it('two stores on one data dir keep one audit chain (CLI + server interleaved)', () => {
+    const dir = tmp();
+    const server = new DocumentStore(dir);
+    const cli = new DocumentStore(dir);
+    server.auditLog().record({ action: 'one' });
+    cli.auditLog().record({ action: 'two' });
+    server.auditLog().record({ action: 'three' });
+    cli.auditLog().record({ action: 'four' });
+    const fresh = new DocumentStore(dir);
+    expect(fresh.auditLog().verify()).toMatchObject({ ok: true, entries: 4 });
+    const seqs = fresh.auditLog().list(10).map((e) => e.seq).sort((a, b) => a - b);
+    expect(seqs).toEqual([1, 2, 3, 4]);
+  });
+
+  it('a misshapen newest duplicate does not hide the older valid copy', () => {
+    const dir = tmp();
+    const store = new DocumentStore(dir);
+    const doc = { ...sampleLabel(), id: 'dup-doc' };
+    store.put(doc, {});
+    // Plant a newer but document-less copy under a stray filename.
+    writeFileSync(join(dir, 'documents', 'dup-doc-stray.json'), JSON.stringify({ id: 'dup-doc', updatedAt: '2999-01-01T00:00:00.000Z', rev: 99, status: 'draft' }));
+    const fresh = new DocumentStore(dir);
+    expect(fresh.list().map((d) => d.id)).toContain('dup-doc');
+    expect(fresh.get('dup-doc')?.document.id).toBe('dup-doc');
+  });
+});

@@ -62,11 +62,11 @@ function objectUsesContext(o: LabelObject): boolean {
 
 type Handle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 type Gesture =
-  | { kind: 'move'; x0: number; y0: number; start: Record<string, { x: number; y: number; w: number; h: number }> }
-  | { kind: 'resize'; id: string; handle: Handle; x0: number; y0: number; box: { x: number; y: number; w: number; h: number } }
-  | { kind: 'marquee'; x0: number; y0: number; x1: number; y1: number }
-  | { kind: 'create'; tool: ToolId; x0: number; y0: number; x1: number; y1: number }
-  | { kind: 'pan'; x0: number; y0: number; sl: number; st: number };
+  | { kind: 'move'; pid: number; x0: number; y0: number; start: Record<string, { x: number; y: number; w: number; h: number }> }
+  | { kind: 'resize'; pid: number; id: string; handle: Handle; x0: number; y0: number; box: { x: number; y: number; w: number; h: number } }
+  | { kind: 'marquee'; pid: number; x0: number; y0: number; x1: number; y1: number }
+  | { kind: 'create'; pid: number; tool: ToolId; x0: number; y0: number; x1: number; y1: number }
+  | { kind: 'pan'; pid: number; x0: number; y0: number; sl: number; st: number };
 
 interface Mods { altKey: boolean; shiftKey: boolean }
 interface Pt { x: number; y: number }
@@ -98,6 +98,8 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const gestureRef = useRef<Gesture | null>(null);
   gestureRef.current = gesture;
   const pendingRef = useRef<{ p: Pt; mods: Mods } | null>(null);
+  /** Whether an animation frame already applied this drag (pointer-up must then land the final point even back at the origin). */
+  const dragAppliedRef = useRef(false);
   const rafRef = useRef<number | undefined>(undefined);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef(false);
@@ -266,16 +268,20 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       const thresh = 6 / k;
       let guideX: number | undefined, guideY: number | undefined;
       let bestX = thresh, bestY = thresh;
-      for (const anchor of [bx0 + rawDx, bx1 + rawDx, (bx0 + bx1) / 2 + rawDx]) {
-        for (const line of candX) {
-          const d = Math.abs(line - anchor);
-          if (d <= bestX) { bestX = d; guideX = line; dx = rawDx + (line - anchor); }
+      // Smart guides are snapping too: the Snap toggle and Alt-drag (move without
+      // snapping) must disable them, not just grid snapping.
+      if (snap && !mods.altKey) {
+        for (const anchor of [bx0 + rawDx, bx1 + rawDx, (bx0 + bx1) / 2 + rawDx]) {
+          for (const line of candX) {
+            const d = Math.abs(line - anchor);
+            if (d <= bestX) { bestX = d; guideX = line; dx = rawDx + (line - anchor); }
+          }
         }
-      }
-      for (const anchor of [by0 + rawDy, by1 + rawDy, (by0 + by1) / 2 + rawDy]) {
-        for (const line of candY) {
-          const d = Math.abs(line - anchor);
-          if (d <= bestY) { bestY = d; guideY = line; dy = rawDy + (line - anchor); }
+        for (const anchor of [by0 + rawDy, by1 + rawDy, (by0 + by1) / 2 + rawDy]) {
+          for (const line of candY) {
+            const d = Math.abs(line - anchor);
+            if (d <= bestY) { bestY = d; guideY = line; dy = rawDy + (line - anchor); }
+          }
         }
       }
       if (guideX !== undefined) snapX = false;
@@ -333,10 +339,11 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const pend = pendingRef.current;
     const g = gestureRef.current;
     pendingRef.current = null;
-    if (pend && g && (g.kind === 'move' || g.kind === 'resize')) applyDrag(g, pend.p, pend.mods);
+    if (pend && g && (g.kind === 'move' || g.kind === 'resize')) { applyDrag(g, pend.p, pend.mods); dragAppliedRef.current = true; }
   };
 
   const onObjectDown = (e: PointerEvent, o: LabelObject) => {
+    if (gestureRef.current) return; // a second pointer must not hijack the running gesture
     if (spaceRef.current || tool !== 'select' || e.button !== 0) return; // let pan see it
     e.stopPropagation();
     const s = st();
@@ -349,38 +356,42 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const p = toPage(e);
     s.begin();
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    setGesture({ kind: 'move', x0: p.x, y0: p.y, start: Object.fromEntries(movable.map((m) => [m.id, { x: mmOf(m.x, m.unit), y: mmOf(m.y, m.unit), w: mmOf(m.width, m.unit), h: mmOf(m.height, m.unit) }])) });
+    dragAppliedRef.current = false;
+    setGesture({ kind: 'move', pid: e.pointerId, x0: p.x, y0: p.y, start: Object.fromEntries(movable.map((m) => [m.id, { x: mmOf(m.x, m.unit), y: mmOf(m.y, m.unit), w: mmOf(m.width, m.unit), h: mmOf(m.height, m.unit) }])) });
   };
 
   const onHandleDown = (e: PointerEvent, o: LabelObject, handle: Handle) => {
+    if (gestureRef.current) return; // a second pointer must not hijack the running gesture
     if (spaceRef.current) return; // pan instead
     e.stopPropagation();
     const p = toPage(e);
     st().begin();
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    setGesture({ kind: 'resize', id: o.id, handle, x0: p.x, y0: p.y, box: { x: mmOf(o.x, o.unit), y: mmOf(o.y, o.unit), w: mmOf(o.width, o.unit), h: mmOf(o.height, o.unit) } });
+    dragAppliedRef.current = false;
+    setGesture({ kind: 'resize', pid: e.pointerId, id: o.id, handle, x0: p.x, y0: p.y, box: { x: mmOf(o.x, o.unit), y: mmOf(o.y, o.unit), w: mmOf(o.width, o.unit), h: mmOf(o.height, o.unit) } });
   };
 
   const onBackgroundDown = (e: PointerEvent) => {
+    if (gestureRef.current) return; // a second pointer must not hijack the running gesture
     if (spaceRef.current || e.button === 1) {
       const scroller = scrollRef.current;
       if (!scroller) return;
       e.preventDefault();
       (e.currentTarget as Element).setPointerCapture(e.pointerId);
-      setGesture({ kind: 'pan', x0: e.clientX, y0: e.clientY, sl: scroller.scrollLeft, st: scroller.scrollTop });
+      setGesture({ kind: 'pan', pid: e.pointerId, x0: e.clientX, y0: e.clientY, sl: scroller.scrollLeft, st: scroller.scrollTop });
       return;
     }
     if (e.button !== 0) return;
     const p = toPage(e);
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    if (tool !== 'select') { setGesture({ kind: 'create', tool, x0: p.x, y0: p.y, x1: p.x, y1: p.y }); return; }
+    if (tool !== 'select') { setGesture({ kind: 'create', pid: e.pointerId, tool, x0: p.x, y0: p.y, x1: p.x, y1: p.y }); return; }
     if (!e.shiftKey) st().select(null);
-    setGesture({ kind: 'marquee', x0: p.x, y0: p.y, x1: p.x, y1: p.y });
+    setGesture({ kind: 'marquee', pid: e.pointerId, x0: p.x, y0: p.y, x1: p.x, y1: p.y });
   };
 
   const onMove = (e: PointerEvent) => {
     const g = gestureRef.current;
-    if (!g) return;
+    if (!g || e.pointerId !== g.pid) return;
     if (g.kind === 'pan') {
       const scroller = scrollRef.current;
       if (scroller) {
@@ -408,15 +419,17 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
 
   const onUp = (e: PointerEvent) => {
     const g = gestureRef.current;
-    if (!g) return;
+    if (!g || e.pointerId !== g.pid) return;
     cancelPending();
     const s = st();
     const mods: Mods = { altKey: e.altKey, shiftKey: e.shiftKey };
     if (g.kind === 'move' || g.kind === 'resize') {
       const end = toPage(e);
       // A plain click (no real movement) must not spend an undo step on identical geometry.
+      // But if a frame already applied an intermediate offset, the final point must land
+      // even when it is back at the origin — otherwise that offset is committed as-is.
       const moved = Math.abs(end.x - g.x0) > 0.001 || Math.abs(end.y - g.y0) > 0.001;
-      if (moved) applyDrag(g, end, mods); // land exactly where the pointer was released
+      if (moved || dragAppliedRef.current) applyDrag(g, end, mods); // land exactly where the pointer was released
       setGuides({});
       s.commit();
     }
@@ -444,23 +457,31 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       // Clamp to the label: a drag ending outside the page (pointer capture delivers it)
       // must not create an object hanging off the edge.
       const end = { x: Math.min(pageW, Math.max(0, endRaw.x)), y: Math.min(pageH, Math.max(0, endRaw.y)) };
-      const dragged = Math.abs(end.x - g.x0) > 2 || Math.abs(end.y - g.y0) > 2;
+      const dragX = Math.abs(end.x - g.x0) > 2, dragY = Math.abs(end.y - g.y0) > 2;
       const obj = def.create(newId());
       const x = snapV(Math.min(g.x0, end.x), mods), y = snapV(Math.min(g.y0, end.y), mods);
       // Snapping a short drag to a coarse grid must not give a zero-size (ungrabbable) object.
+      // An axis that was not dragged keeps the tool's default size rather than collapsing.
       const size = (d: number) => Math.min(MAX_DIMENSION_MM, Math.max(snap && !mods.altKey ? grid : 0.5, snapV(d, mods)));
-      Object.assign(obj, { x, y }, dragged ? { width: size(Math.abs(end.x - g.x0)), height: size(Math.abs(end.y - g.y0)) } : {});
+      Object.assign(obj, { x, y },
+        dragX ? { width: size(Math.abs(end.x - g.x0)) } : {},
+        dragY ? { height: size(Math.abs(end.y - g.y0)) } : {});
+      // Click-to-create near an edge must keep the whole object on the label (like the
+      // context-menu path), not hang a default-width object off the right/bottom edge.
+      obj.x = fromMm(Math.min(Math.max(0, mmOf(obj.x, obj.unit)), Math.max(0, pageW - mmOf(obj.width, obj.unit))), obj.unit);
+      obj.y = fromMm(Math.min(Math.max(0, mmOf(obj.y, obj.unit)), Math.max(0, pageH - mmOf(obj.height, obj.unit))), obj.unit);
       if (doc.page.sides === 2 && side === 'back') (obj as LabelObject & { side?: string }).side = 'back';
       s.addObject(obj);
       setTool('select');
     }
+    dragAppliedRef.current = false;
     setGesture(null);
   };
 
   /** The browser took the pointer away (touch scroll, alt-tab): finish a drag so later edits stay undoable. */
-  const onCancel = () => {
+  const onCancel = (e?: { pointerId?: number }) => {
     const g = gestureRef.current;
-    if (!g) return;
+    if (!g || (e?.pointerId !== undefined && e.pointerId !== g.pid)) return;
     flushPending();
     cancelPending();
     setGuides({});

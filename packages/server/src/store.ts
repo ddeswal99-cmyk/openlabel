@@ -213,6 +213,10 @@ export class DocumentStore extends EventEmitter {
       // this process; on restart the chain resumes from the last persisted entry.
       try { appendFileSync(auditFile, `${JSON.stringify(e)}\n`, { mode: 0o600 }); }
       catch (err) { console.warn(`OpenLabel: could not persist audit entry (${err instanceof Error ? err.message : String(err)})`); }
+    }, () => {
+      // Another process sharing this data dir (the CLI) may have appended since we
+      // seeded: refresh seq/head from disk so the chain continues instead of forking.
+      this.audit.seed(readAuditEntries(auditFile));
     });
 
     // Index documents by id. When duplicate copies of one id exist, the newest valid
@@ -228,7 +232,9 @@ export class DocumentStore extends EventEmitter {
         corrupt.add(f);
         continue;
       }
-      if (!s || typeof s.id !== 'string' || !s.id) continue;
+      // A copy whose document is missing/misshapen must not win selection (and then fail
+      // index.set below, hiding an older valid copy): treat it as corrupt and move on.
+      if (!s || typeof s.id !== 'string' || !s.id || !s.document || typeof s.document !== 'object') { corrupt.add(f); continue; }
       const prev = found.get(s.id);
       const newer = !prev
         || (s.updatedAt ?? '') > (prev.stored.updatedAt ?? '')
@@ -346,20 +352,24 @@ export class DocumentStore extends EventEmitter {
   get(id: string): StoredDocument | undefined {
     if (!this.index.has(id)) return undefined;
     const normalize = (s: StoredDocument): StoredDocument => ({ ...s, rev: s.rev ?? s.revisions?.length ?? 0, status: s.status ?? 'draft', signatures: s.signatures ?? [] });
+    const usable = (s: StoredDocument): boolean => !!s && s.id === id && !!s.document && typeof s.document === 'object';
     try {
       const s = JSON.parse(readFileSync(join(this.dir, documentFileName(id)), 'utf8')) as StoredDocument;
-      if (s.id === id) return normalize(s);
+      if (usable(s)) return normalize(s);
     } catch { /* fall through to a duplicate copy below */ }
-    // Canonical file unreadable or mismatched: fall back to any other copy of this id
-    // so get() agrees with the index (which prefers the newest valid copy) instead of
-    // reporting a listed document as missing.
+    // Canonical file unreadable or mismatched: fall back to the newest valid copy of
+    // this id (updatedAt, then rev — the same ordering the index scan uses) so get()
+    // agrees with the index instead of returning an arbitrary readdir-order copy.
     try {
+      let best: StoredDocument | undefined;
       for (const f of readdirSync(this.dir).filter((n) => n.endsWith('.json') && n !== documentFileName(id))) {
         try {
           const s = JSON.parse(readFileSync(join(this.dir, f), 'utf8')) as StoredDocument;
-          if (s && s.id === id) return normalize(s);
+          if (!usable(s)) continue;
+          if (!best || (s.updatedAt ?? '') > (best.updatedAt ?? '') || ((s.updatedAt ?? '') === (best.updatedAt ?? '') && (s.rev ?? 0) > (best.rev ?? 0))) best = s;
         } catch { /* not a document file */ }
       }
+      return best ? normalize(best) : undefined;
     } catch { /* directory unreadable */ }
     return undefined;
   }

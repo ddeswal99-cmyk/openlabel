@@ -46,7 +46,7 @@ describe('POST /api/render', () => {
     expect(v.payload).toContain('page.unit');
     const legacy = docWith([{ id: 'r', type: 'rfid', name: 'Old', x: 1, y: 1, width: 10, height: 5, unit: 'mm', data: 'E280' }]);
     const p = await app.inject({ method: 'POST', url: '/api/print', payload: { document: legacy, format: 'zpl', transport: 'file' }, headers: H });
-    expect(p.statusCode).toBe(502);
+    expect(p.statusCode).toBe(422); // a document refusal is a client error, not a printer outage
     expect(p.payload).toContain("unknown object type 'rfid'");
   });
 });

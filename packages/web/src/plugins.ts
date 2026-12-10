@@ -32,6 +32,12 @@ export function loadPlugin(id: string): Promise<void> {
   const entry = byId.get(id);
   if (!entry || host.isActive(id)) return Promise.resolve();
   let p = loading.get(id);
+  // A settled failure stays cached only during the cooldown: once it has elapsed, a
+  // later ensurePluginsFor (document change, render, …) must be able to retry.
+  if (p && pluginLoadErrors.has(id) && Date.now() - (failedAt.get(id) ?? 0) >= FAILURE_COOLDOWN_MS) {
+    loading.delete(id);
+    p = undefined;
+  }
   if (!p) {
     if (pluginLoadErrors.has(id) && Date.now() - (failedAt.get(id) ?? 0) < FAILURE_COOLDOWN_MS) return Promise.resolve();
     pluginLoadErrors.delete(id);
@@ -80,9 +86,19 @@ export function initPluginRuntime(c: DeclarativeContributions): void {
   // Whenever the open label needs a plugin that is not loaded yet, load it (opening a file,
   // undo, a template, a pasted object…). missingPlugins is a cheap synchronous scan.
   let last: unknown;
+  const hasTemplatedSymbol = (d: Parameters<typeof missingPlugins>[0]): boolean => {
+    const lists = [d.objects, ...((d.templates ?? []) as { objects?: unknown[] }[]).map((t) => t?.objects ?? [])];
+    return lists.some((l) => Array.isArray(l) && l.some((o) => {
+      const x = o as { type?: unknown; symbol?: unknown } | null;
+      return !!x && x.type === 'symbol' && typeof x.symbol === 'string' && x.symbol.includes('{');
+    }));
+  };
   const check = (doc: Parameters<typeof missingPlugins>[0]) => {
     if (doc === last) return;
     last = doc;
+    // A templated symbol id ({field}) names no plugin statically: load every known
+    // plugin so the resolved symbol's owner is active whichever record supplies it.
+    if (hasTemplatedSymbol(doc)) void Promise.all([...byId.keys()].map((id) => loadPlugin(id)));
     if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id))) void ensurePluginsFor(doc);
   };
   check(useStore.getState().doc);

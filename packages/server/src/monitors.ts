@@ -127,5 +127,12 @@ export class Monitors {
 
   list(): MonitorState[] { return [...this.state.values()]; }
 
-  stopAll(): void { for (const id of [...this.timers.keys()]) this.stop(id); }
+  async stopAll(): Promise<void> {
+    for (const id of [...this.state.keys()]) this.stop(id);
+    for (const id of [...this.timers.keys()]) this.stop(id);
+    // Drain polls in flight (a print may be running) so shutdown/restart cannot
+    // complete against the old store while they finish. Bounded.
+    const deadline = Date.now() + 5000;
+    while (this.busy.size && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+  }
 }

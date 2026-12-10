@@ -6,6 +6,7 @@ export interface ServerFont { family: string; custom: boolean; file?: string }
 export const COMMON_FONTS = ['Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans', 'Noto Sans', 'Roboto', 'Courier New', 'Liberation Mono', 'DejaVu Sans Mono', 'Times New Roman', 'Liberation Serif', 'Verdana', 'Georgia'];
 
 let loaded = new Set<string>();
+const faces = new Map<string, FontFace>();
 let listInflight: Promise<ServerFont[]> | undefined;
 
 /**
@@ -60,7 +61,9 @@ export async function ensureFontFaces(families?: Iterable<string>): Promise<void
         const res = await fetch(`/api/fonts/file/${encodeURIComponent(f.file!)}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
         if (!res.ok) return;
         const face = new FontFace(f.family, await res.arrayBuffer());
-        document.fonts.add(await face.load());
+        const loadedFace = await face.load();
+        document.fonts.add(loadedFace);
+        faces.set(f.file!, loadedFace);
         loaded.add(f.file!);
       } catch { /* the label still prints with the server's copy */ }
     }));
@@ -83,6 +86,11 @@ export async function uploadFont(file: File): Promise<string> {
   const fonts = await fetchServerFonts(true);
   const stale = new Set(fonts.filter((f) => f.family === res.family && f.file).map((f) => f.file!));
   loaded = new Set([...loaded].filter((f) => !stale.has(f)));
+  // The old FontFace objects must leave document.fonts too, or the replaced font keeps winning.
+  for (const f of stale) {
+    const face = faces.get(f);
+    if (face) { document.fonts.delete(face); faces.delete(f); }
+  }
   await ensureFontFaces([res.family]);
   useStore.getState().toast(`Font “${res.family}” added`, 'success');
   return res.family;

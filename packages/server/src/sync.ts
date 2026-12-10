@@ -54,8 +54,9 @@ export async function syncDocuments(
       const r = remoteById.get(id);
       if (r && cmpListed(r, local) >= 0) { if (cmpListed(r, local) === 0) result.skipped++; continue; }
       try {
-        await call(remote, token, '/api/sync/receive', { stored: store.get(id) });
-        result.pushed.push(id);
+        const res = await call<{ ok?: boolean }>(remote, token, '/api/sync/receive', { stored: store.get(id) });
+        if (res?.ok === false) result.skipped++; // receiver kept it deleted (tombstone)
+        else result.pushed.push(id);
       } catch (e) { result.errors.push(`push ${id}: ${(e as Error).message}`); }
     }
   }

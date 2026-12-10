@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
-import { isReloading, loadPluginContributions, readLocal, storedToken, useStore, writeLocal } from './store';
+import { api, isReloading, loadPluginContributions, readLocal, storedToken, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
 import { useLanguages, useT } from './i18n';
 import { loadPlugin, startPluginRuntime } from './pluginHooks';
@@ -30,7 +30,9 @@ export default function App() {
   const pluginTheme = useStore((s) => s.pluginTheme);
   const themes = useStore((s) => s.plugins.themes);
   const [contribLoaded, setContribLoaded] = useState(false);
-  useEffect(() => { void loadPluginContributions().then(() => { setContribLoaded(true); startPluginRuntime(useStore.getState().plugins); }); }, []);
+  // Only a successful load marks contributions as loaded: a failed fetch must not let
+  // the theme effect below clear a persisted plugin theme against an empty list.
+  useEffect(() => { void loadPluginContributions().then((ok) => { if (ok) { setContribLoaded(true); startPluginRuntime(useStore.getState().plugins); } }); }, []);
   // A plugin theme sets its base (light/dark) plus validated colour tokens as inline CSS variables.
   useEffect(() => {
     // A persisted theme the (now loaded) plugin list no longer has: clear it instead of
@@ -150,8 +152,8 @@ function Designer() {
       const st = s();
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
-      if (mod && key === 's') { if (st.txn) return; e.preventDefault(); st.set({ dialog: 'library' }); return; }
-      if (mod && key === 'p') { if (st.txn) return; e.preventDefault(); st.set({ dialog: 'print' }); return; }
+      if (mod && key === 's') { e.preventDefault(); if (st.txn) return; st.set({ dialog: 'library' }); return; }
+      if (mod && key === 'p') { e.preventDefault(); if (st.txn) return; st.set({ dialog: 'print' }); return; }
       if (typing(e.target) || st.dialog) return;
       if (mod && key === 'z' && !e.shiftKey) { e.preventDefault(); st.undo(); }
       else if (mod && (key === 'y' || (key === 'z' && e.shiftKey))) { e.preventDefault(); st.redo(); }
@@ -301,18 +303,28 @@ function HelpDialog() {
   );
 }
 
+let importSeq = 0;
 async function handleImport(file: File, confirmDrop = false) {
   const st = useStore.getState();
   // A file dropped by accident must not silently replace unsaved work (the file picker is
   // an explicit choice and does not ask; a stray drag onto the canvas is not).
   if (confirmDrop && st.dirty && !confirm(`Open “${file.name}” and discard unsaved changes to “${st.doc.name}”?`)) return;
+  // Concurrent imports (a slow .btw picked first, a .json second) must land in pick order,
+  // and an import must never discard edits made while it was decoding.
+  const seq = ++importSeq;
+  const docAtStart = useStore.getState().doc;
   try {
     const res = await importFile(file);
+    if (seq !== importSeq) return; // a newer import superseded this one
+    if (useStore.getState().doc !== docAtStart) {
+      st.toast(`Import of ${file.name} discarded: the label changed while it was being read.`, 'error');
+      return;
+    }
     if (res.doc) st.openDocument(res.doc);
     if (res.records) st.setRecords(res.records);
     st.toast(res.note, 'success');
   } catch (e) {
-    st.toast(`Could not import ${file.name}: ${(e as Error).message}`, 'error');
+    if (seq === importSeq) st.toast(`Could not import ${file.name}: ${(e as Error).message}`, 'error');
   }
 }
 
@@ -331,6 +343,7 @@ function TopBar() {
   const fileRef = useRef<HTMLInputElement>(null);
   const [menu, setMenu] = useState<null | 'file' | 'export'>(null);
   const [nameDraft, setNameDraft] = useState<string | null>(null); // committed on blur/Enter, like CommitTextField
+  const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
     if (!menu) return;
@@ -348,12 +361,15 @@ function TopBar() {
   }, [menu]);
 
   const doExport = async (f: RenderFormat) => {
+    if (exporting) return;
     setMenu(null);
+    setExporting(true);
     const st = s();
     try {
       await exportDocument(st.doc, f, { ...(st.doc.defaults ?? {}), ...(st.records[st.activeRecord] ?? {}) }, 300, st.records.map((r) => ({ ...(st.doc.defaults ?? {}), ...r })));
       st.toast(`Exported ${f.toUpperCase()}`, 'success');
     } catch (e) { st.toast(`Export failed: ${(e as Error).message}`, 'error'); }
+    finally { setExporting(false); }
   };
 
   return (
@@ -405,11 +421,11 @@ function TopBar() {
       </select>
       <IconButton icon={theme === 'dark' ? 'sun' : 'moon'} label="Toggle dark mode" onClick={() => s().set({ theme: theme === 'dark' ? 'light' : 'dark', pluginTheme: null })} />
       <div class="menu-wrap">
-        <button class="btn" onClick={() => setMenu(menu === 'export' ? null : 'export')} aria-expanded={menu === 'export'} aria-haspopup="menu"><Icon name="download" size={15} /> {t('Export')}</button>
+        <button class="btn" disabled={exporting} onClick={() => setMenu(menu === 'export' ? null : 'export')} aria-expanded={menu === 'export'} aria-haspopup="menu"><Icon name="download" size={15} /> {exporting ? 'Exporting…' : t('Export')}</button>
         {menu === 'export' && (
           <div class="menu right" role="menu" onPointerDown={(e) => e.stopPropagation()}>
             {EXPORT_FORMATS.map(({ format, hint }) => (
-              <button key={format} role="menuitem" onClick={() => void doExport(format)}>{format.toUpperCase()}<kbd>{hint}</kbd></button>
+              <button key={format} role="menuitem" disabled={exporting} onClick={() => void doExport(format)}>{format.toUpperCase()}<kbd>{hint}</kbd></button>
             ))}
           </div>
         )}
@@ -519,6 +535,11 @@ function useLiveUpdates() {
           if (res.status === 401 || res.status === 403) fatal = true; // retrying without credentials will never succeed (a token fix bumps authVersion and restarts us)
           throw new Error(`events HTTP ${res.status}`);
         }
+        // The stream carries only future changes: catch up on saves made while disconnected.
+        void api<{ rev: number }>(`/api/documents/${encodeURIComponent(id)}`).then((r) => {
+          const st = useStore.getState();
+          if (st.remote && r.rev > st.remote.rev) st.set({ staleRev: Math.max(st.staleRev ?? 0, r.rev) });
+        }).catch(() => undefined);
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = '';

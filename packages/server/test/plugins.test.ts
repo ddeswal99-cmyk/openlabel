@@ -274,7 +274,7 @@ describe('plugins with core code (Phase 2: custom object types, symbols, GS1 AIs
     expect(tspl.statusCode, tspl.body).toBe(200);
     expect(tspl.rawPayload.toString('latin1')).toMatch(/BITMAP \d+,\d+,\d+,\d+,0,/);
     const epl = await s.call('POST', '/api/print', { document: doc, format: 'epl', transport: 'file', path: 'x.epl' });
-    expect(epl.statusCode).toBe(502); // print refusals share the print-failure status
+    expect(epl.statusCode).toBe(422); // print refusals are client errors (422), printer outages are 502
     expect(epl.json().error).toMatch(/'QC seal' \(Seal from Inspection seal\) cannot be printed as EPL/);
     const saved = await s.call('POST', '/api/documents', { document: doc });
     expect(saved.statusCode, saved.body).toBe(200);
@@ -290,7 +290,7 @@ describe('plugins with core code (Phase 2: custom object types, symbols, GS1 AIs
     for (const s2 of [server(s.dataDir), server(s.dataDir, { plugins: false })]) {
       expect((await s2.call('GET', '/api/plugins/contributions')).json().objectTypes).toEqual([]);
       const r = await s2.call('POST', '/api/print', { documentId: 'seal-doc', format: 'pdf', transport: 'file', path: 'x.pdf' });
-      expect(r.statusCode).toBe(502);
+      expect(r.statusCode).toBe(422);
       expect(r.json().error).toContain("QC seal (object type 'openlabel.inspection-seal:seal') needs plugin openlabel.inspection-seal ^1.0.0, which is not installed or enabled");
       expect(r.json().error).toContain("symbol 'openlabel.inspection-seal:inspected'");
       const exp = await s2.call('POST', '/api/render', { documentId: 'seal-doc', format: 'pdf' });

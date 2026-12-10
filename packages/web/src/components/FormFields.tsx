@@ -88,6 +88,10 @@ interface SerialPortLike {
 
 /** Read a weight from a serial scale (Web Serial: Chrome/Edge). The value stays editable by hand. */
 export function ScaleField({ value, onChange, unit }: { value: string; onChange: (v: string) => void; unit?: string }) {
+  // A reading takes ~2.5 s to arrive; applying it must go through the LATEST onChange
+  // (whose closure sees current sibling values), not the one captured when Read was clicked.
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
   const [busy, setBusy] = useState(false);
   const [qzBusy, setQzBusy] = useState(false);
   const [info, setInfo] = useState('');
@@ -116,7 +120,7 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
       const reading = lastStableReading(text);
       if (!reading) setInfo('No weight received. Check cable, baud rate and that the scale streams data.');
       else {
-        onChange(String(reading.value));
+        onChangeRef.current(String(reading.value));
         setInfo(`${reading.value} ${reading.unit}${reading.stable ? '' : ' (unstable)'}`);
       }
     } catch (e) { setInfo(`Scale: ${(e as Error).message}`); }
@@ -131,7 +135,7 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
       const reading = lastStableReading(text);
       if (!reading) setInfo(`No weight received via QZ Tray (${port}). Check cable, baud rate and that the scale streams data.`);
       else {
-        onChange(String(reading.value));
+        onChangeRef.current(String(reading.value));
         setInfo(`${reading.value} ${reading.unit}${reading.stable ? '' : ' (unstable)'} · via QZ Tray ${port}`);
       }
     } catch (e) { setInfo(`QZ scale: ${(e as Error).message}`); }

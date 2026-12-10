@@ -13,7 +13,7 @@ import {
 } from '@openlabel/core';
 import {
   addFontDir, decryptDocument, encryptDocument, fontFamilyOf, hasPermission, hashPassword, listFonts, listSystemPrinters,
-  parseDelimited, printLabel, probePrinter, recordsForDocument, renderBatch, startSocketTrigger, verifyPassword, watchFileDrop,
+  isPrintRefusal, parseDelimited, printLabel, probePrinter, recordsForDocument, renderBatch, startSocketTrigger, verifyPassword, watchFileDrop,
   type PrintFormat, type PrinterTarget, type PrintJobRecord, type Role,
 } from '@openlabel/core/node';
 import { isBTW, parseBTW, parseBTXML, scanBlobs, scanStrings, summarize } from '@openlabel/btw';
@@ -153,6 +153,8 @@ export function buildServer(options: ServerOptions = {}) {
   const watchers = new Map<string, FSWatcher>();
   let socketServer: NetServer | undefined;
   let socketPort: number | undefined;
+  /** Options the running socket trigger was started with (to restore it if a same-port replacement fails). */
+  let socketTriggerOpts: { port: number; host: string; documentId?: string; format?: PrintFormat; target?: PrinterTarget } | undefined;
 
   // --- auth: only /api is protected; the static UI is public --------------------
   app.decorateRequest('role', 'viewer');
@@ -339,6 +341,9 @@ export function buildServer(options: ServerOptions = {}) {
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       store.auditLog().record({ user, action: 'print-failed', documentId: doc.id, detail: message.slice(0, 300) });
+      // Client-caused refusals (bad document/target) are 422s, not printer outages:
+      // no onError automations, alert mail or plugin failure events for a bad request.
+      if (isPrintRefusal(e)) throw new HttpError(422, message);
       for (const a of pendingActions(doc, 'onError', records[0] ?? {})) await runAction(doc, a, { ...(records[0] ?? {}), error: message }, user);
       if (alertEmail && mailer.enabled) {
         void mailer.send({ to: alertEmail, subject: `OpenLabel print failed: ${doc.name}`, text: `${message}\n\nDocument: ${doc.id}\nUser: ${user ?? 'unknown'}` }).catch(() => undefined);
@@ -400,7 +405,8 @@ export function buildServer(options: ServerOptions = {}) {
 
   // --- plugins (Phase 1: declarative) -----------------------------------------------------------
   // Changes are written immediately and take effect after a restart (POST /api/server/restart).
-  app.get('/api/plugins', async () => {
+  app.get('/api/plugins', async (req) => {
+    need(req, 'operator');
     // One scan per request: restartRequired's getter rescans (and rehashes) every plugin.
     const list = plugins.list();
     return { safeMode: plugins.safeMode, restartRequired: list.some((p) => p.pending), canRestart: !!options.restart, plugins: list };
@@ -495,7 +501,8 @@ export function buildServer(options: ServerOptions = {}) {
   });
   app.get('/api/actions', async () => AUTOMATION_ACTIONS);
   app.get('/api/connections', async (req) => { need(req, 'operator'); return connections.list(); });
-  app.get('/api/printers', async () => {
+  app.get('/api/printers', async (req) => {
+    need(req, 'operator');
     const system = await listSystemPrinters();
     return { system, cups: system, platform: process.platform };
   });
@@ -515,7 +522,8 @@ export function buildServer(options: ServerOptions = {}) {
     doc.objects = doc.objects.map((o) => (o.id === 'title' ? { ...o, text: 'OpenLabel test' } : o));
     return doPrint({ document: doc, format: body.format ?? 'zpl', transport: body.transport ?? 'tcp', host: body.host, port: body.port, printer: body.printer, record: { sku: 'TEST-0001' } }, req.user);
   });
-  app.get('/api/stats', async () => {
+  app.get('/api/stats', async (req) => {
+    need(req, 'operator');
     const m = process.memoryUsage();
     return { rssMB: +(m.rss / 1048576).toFixed(1), heapMB: +(m.heapUsed / 1048576).toFixed(1), uptimeS: Math.round(process.uptime()) };
   });
@@ -708,8 +716,10 @@ export function buildServer(options: ServerOptions = {}) {
     const stored = (req.body as { stored?: import('./store.js').StoredDocument }).stored;
     if (!stored?.id || !stored.document) throw new HttpError(400, 'stored document is required');
     assertDocument(stored.document);
-    store.putSynced({ ...stored, status: stored.status ?? 'draft', signatures: stored.signatures ?? [], revisions: stored.revisions ?? [] }, req.user);
-    return { ok: true, id: stored.id };
+    const saved = store.putSynced({ ...stored, status: stored.status ?? 'draft', signatures: stored.signatures ?? [], revisions: stored.revisions ?? [] }, req.user);
+    // Report honestly when a tombstone kept the document deleted, so the pusher does
+    // not record it as pushed (and re-push it on every sync).
+    return { ok: saved, id: stored.id, ...(saved ? {} : { keptDeleted: true }) };
   });
   app.post('/api/sync', async (req) => {
     need(req, 'admin');
@@ -843,7 +853,7 @@ export function buildServer(options: ServerOptions = {}) {
 
   // --- printing -----------------------------------------------------------------------------
   app.post('/api/print', async (req) => { need(req, 'operator'); return doPrint(req.body as PrintBody, req.user); });
-  app.get('/api/reprints', async (req) => store.printHistory().list(Number((req.query as { limit?: string }).limit ?? 50)));
+  app.get('/api/reprints', async (req) => { need(req, 'operator'); return store.printHistory().list(Number((req.query as { limit?: string }).limit ?? 50)); });
   app.post('/api/reprints/:id', async (req) => {
     need(req, 'operator');
     const job = store.printHistory().find((req.params as { id: string }).id);
@@ -866,17 +876,50 @@ export function buildServer(options: ServerOptions = {}) {
       return false;
     }
   };
+  /** Trigger prints still running, so shutdown can drain them instead of abandoning them mid-job. */
+  const inflightPrints = new Set<Promise<boolean>>();
+  const trackPrint = (p: Promise<boolean>): void => {
+    inflightPrints.add(p);
+    void p.then(() => inflightPrints.delete(p), () => inflightPrints.delete(p));
+  };
   /** Established socket-trigger clients per server, so stop/restart can destroy them
    *  (server.close() alone leaves live connections printing through the old app). */
   const socketClientSets = new Map<NetServer, Set<Socket>>();
-  const closeSocketServer = (srv: NetServer | undefined): void => {
+  const closeSocketServer = async (srv: NetServer | undefined): Promise<void> => {
     if (!srv) return;
     const set = socketClientSets.get(srv);
     if (set) {
       for (const s of set) s.destroy();
       socketClientSets.delete(srv);
     }
-    srv.close();
+    // Await the close callback (bounded): rebinding the same port immediately after
+    // an unawaited close() can race the listen handle release (EADDRINUSE).
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2000);
+      timer.unref?.();
+      srv.close(() => { clearTimeout(timer); resolve(); });
+    });
+  };
+  type SocketOpts = NonNullable<typeof socketTriggerOpts>;
+  const launchSocket = async (o: SocketOpts): Promise<{ srv: NetServer; clients: Set<Socket> }> => {
+    const clients = new Set<Socket>();
+    const srv = await startSocketTrigger({
+      port: o.port,
+      host: o.host,
+      onConnection: (s) => { clients.add(s); s.on('close', () => clients.delete(s)); },
+      onLine: async (line) => {
+        try {
+          const msg = JSON.parse(line) as Record<string, unknown> | Record<string, unknown>[];
+          const records = Array.isArray(msg) ? msg : (msg.records as Record<string, unknown>[] | undefined) ?? [msg];
+          const docId = !Array.isArray(msg) && typeof msg.documentId === 'string' ? msg.documentId : o.documentId;
+          if (!docId) return 'ERR no documentId';
+          return await triggerPrint({ documentId: docId, format: o.format, target: o.target }, records, 'socket') ? 'OK' : 'ERR print failed';
+        } catch (e) {
+          return `ERR ${e instanceof Error ? e.message : String(e)}`;
+        }
+      },
+    });
+    return { srv, clients };
   };
 
   app.post('/api/watch/start', async (req) => {
@@ -898,7 +941,7 @@ export function buildServer(options: ServerOptions = {}) {
         const records = path.toLowerCase().endsWith('.json')
           ? ((p) => (Array.isArray(p) ? p : [p]))(JSON.parse(text))
           : parseDelimited(text, ',');
-        void triggerPrint(body, records, `file-drop:${id}`);
+        trackPrint(triggerPrint(body, records, `file-drop:${id}`));
       },
     }));
     return { id, directory };
@@ -921,46 +964,45 @@ export function buildServer(options: ServerOptions = {}) {
     // Each line: a JSON record, a JSON array of records, or {"documentId":…, "records":[…]}
     // Bind the new trigger BEFORE closing the old one so a failed replacement (port in
     // use) does not destroy a working trigger — except when replacing on the SAME port:
-    // the old server still owns it, so it must close first or the bind always fails.
+    // the old server still owns it, so it must close (awaited) first or the bind always
+    // fails; if that rebind then fails, restore the previous trigger on the same port.
+    const opts: SocketOpts = { port: body.port, host: body.host ?? '127.0.0.1', documentId: body.documentId, format: body.format, target: body.target };
+    const samePortPrev = socketServer && socketPort === body.port ? socketTriggerOpts : undefined;
     if (socketServer && socketPort === body.port) {
-      closeSocketServer(socketServer);
+      await closeSocketServer(socketServer);
       socketServer = undefined;
       socketPort = undefined;
+      socketTriggerOpts = undefined;
     }
-    const clients = new Set<Socket>();
-    let next: NetServer;
+    let launched: Awaited<ReturnType<typeof launchSocket>>;
     try {
-      next = await startSocketTrigger({
-        port: body.port,
-        host: body.host ?? '127.0.0.1',
-        onConnection: (s) => { clients.add(s); s.on('close', () => clients.delete(s)); },
-        onLine: async (line) => {
-          try {
-            const msg = JSON.parse(line) as Record<string, unknown> | Record<string, unknown>[];
-            const records = Array.isArray(msg) ? msg : (msg.records as Record<string, unknown>[] | undefined) ?? [msg];
-            const docId = !Array.isArray(msg) && typeof msg.documentId === 'string' ? msg.documentId : body.documentId;
-            if (!docId) return 'ERR no documentId';
-            return await triggerPrint({ ...body, documentId: docId }, records, 'socket') ? 'OK' : 'ERR print failed';
-          } catch (e) {
-            return `ERR ${e instanceof Error ? e.message : String(e)}`;
-          }
-        },
-      });
+      launched = await launchSocket(opts);
     } catch (e) {
+      if (samePortPrev) {
+        try {
+          const back = await launchSocket(samePortPrev);
+          socketServer = back.srv;
+          socketPort = samePortPrev.port;
+          socketTriggerOpts = samePortPrev;
+          socketClientSets.set(back.srv, back.clients);
+        } catch { /* the restore failed too; surface the original error */ }
+      }
       throw new HttpError(400, `Could not listen on port ${body.port}: ${(e as Error).message}`);
     }
     const prev = socketServer;
-    socketServer = next;
+    socketServer = launched.srv;
     socketPort = body.port;
-    socketClientSets.set(next, clients);
-    closeSocketServer(prev);
+    socketTriggerOpts = opts;
+    socketClientSets.set(launched.srv, launched.clients);
+    await closeSocketServer(prev);
     return { port: body.port };
   });
   app.post('/api/socket/stop', async (req) => {
     need(req, 'admin');
-    closeSocketServer(socketServer);
+    await closeSocketServer(socketServer);
     socketServer = undefined;
     socketPort = undefined;
+    socketTriggerOpts = undefined;
     return { stopped: true };
   });
 
@@ -990,11 +1032,18 @@ export function buildServer(options: ServerOptions = {}) {
   app.addHook('onClose', async () => {
     store.off('change', onStoreChange);
     await plugins.dispose();
-    monitors.stopAll();
+    await monitors.stopAll();
     for (const w of watchers.values()) w.close();
-    closeSocketServer(socketServer);
+    // Drain file-drop prints still in flight (bounded) so a restart does not abandon
+    // a job halfway through the old store's print.
+    await Promise.race([
+      Promise.allSettled([...inflightPrints]),
+      new Promise((r) => setTimeout(r, 5000)),
+    ]);
+    await closeSocketServer(socketServer);
     socketServer = undefined;
     socketPort = undefined;
+    socketTriggerOpts = undefined;
     await Promise.all([connections.close(), mailer.close()]);
   });
 

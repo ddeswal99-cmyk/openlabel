@@ -160,6 +160,8 @@ function applySecurity(qz: QzTrayApi, s: QzSettings): void {
 
 let connectPromise: Promise<QzTrayApi> | undefined;
 let connectKey = '';
+/** Bumped by disconnectQz: an attempt started before a disconnect must not resurrect the connection when it settles. */
+let connectGen = 0;
 let appliedSecurityKey = '';
 const securityKey = (s: QzSettings) => JSON.stringify([s.certMode, s.certPem, s.certUrl, s.signMode, s.privateKeyPem, s.signUrl, s.algorithm, s.host]);
 
@@ -176,12 +178,19 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
   const qz = await loadQz();
   const key = securityKey(s);
   while (connectPromise && connectKey !== key) await connectPromise.catch(() => undefined);
-  if (connectPromise) return connectPromise;
+  if (connectPromise) {
+    const joined = connectPromise;
+    const genAtJoin = connectGen;
+    const qz = await joined;
+    if (genAtJoin !== connectGen) throw new Error('QZ connection cancelled (disconnected)');
+    return qz;
+  }
   if (qz.websocket.isActive() && key === appliedSecurityKey) return qz;
   // Assign the shared promise synchronously (before any await) so concurrent callers —
   // e.g. version + printer-list fired together — join this attempt instead of racing it.
   connectKey = key;
-  connectPromise = (async () => {
+  const gen = ++connectGen;
+  const attempt = (async () => {
     if (qz.websocket.isActive()) {
       await qz.websocket.disconnect().catch(() => undefined);
       appliedSecurityKey = '';
@@ -214,11 +223,17 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
     }
     return qz;
   })();
+  connectPromise = attempt;
   try {
-    return await connectPromise;
+    const qz = await attempt;
+    if (gen !== connectGen) { // disconnectQz raced us: tear down what we just brought up
+      await qz.websocket.disconnect().catch(() => undefined);
+      appliedSecurityKey = '';
+      throw new Error('QZ connection cancelled (disconnected)');
+    }
+    return qz;
   } finally {
-    connectPromise = undefined;
-    connectKey = '';
+    if (connectPromise === attempt) { connectPromise = undefined; connectKey = ''; }
   }
 }
 
@@ -229,6 +244,9 @@ export function launchQzTray(): void {
 
 /** Disconnect from QZ Tray (the next print/connect will re-establish with current settings). */
 export async function disconnectQz(): Promise<void> {
+  connectGen++; // invalidate any in-flight attempt so its completion cannot reconnect
+  connectPromise = undefined;
+  connectKey = '';
   const qz = await loadQz().catch(() => undefined);
   appliedSecurityKey = '';
   // Unconditional: disconnect() also handles the CONNECTING state, which isActive() misses.
@@ -423,7 +441,16 @@ export async function qzTestPrint(settings: QzSettings, printer: string): Promis
  * Read a serial scale through QZ Tray (for browsers without Web Serial): opens the first
  * serial port at the configured baud rate, collects streamed output for a few seconds.
  */
-export async function readScaleViaQz(settings: QzSettings, baudRate: number, collectMs = 2500): Promise<{ port: string; text: string }> {
+let scaleReadChain: Promise<unknown> = Promise.resolve();
+
+/** Serialized: concurrent scale reads share the one serial callback slot and port. */
+export function readScaleViaQz(settings: QzSettings, baudRate: number, collectMs = 2500): Promise<{ port: string; text: string }> {
+  const run = scaleReadChain.then(() => readScaleViaQzOnce(settings, baudRate, collectMs), () => readScaleViaQzOnce(settings, baudRate, collectMs));
+  scaleReadChain = run.catch(() => undefined);
+  return run;
+}
+
+async function readScaleViaQzOnce(settings: QzSettings, baudRate: number, collectMs = 2500): Promise<{ port: string; text: string }> {
   const qz = await ensureQzConnected(settings);
   const ports = await qz.serial.findPorts();
   if (!ports?.length) throw new Error('QZ Tray found no serial ports (is the scale connected? On Linux the user needs the dialout group)');

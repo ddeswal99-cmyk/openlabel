@@ -242,9 +242,16 @@ export class ServerPluginHost {
         // the same route (re-registering a handler updates it), and disposing the later
         // batch restores the earlier one instead of losing the route or failing to mount.
         const stacks = new Map<string, PluginRoute[]>();
+        // Normalise the stack key the way find-my-way sees routes: a renamed param
+        // (/x/:id → /x/:orderId) or a trailing slash is the SAME route to the router,
+        // so re-registering either must override rather than fail the mount as a duplicate.
+        const routeKey = (r: PluginRoute): string => {
+          const p = (r.path.replace(/\/+$/, '') || '/').split('/').map((s) => (s.startsWith(':') ? ':' : s)).join('/');
+          return `${r.method} ${p}`;
+        };
         for (const batch of routeBatches.values()) {
           for (const r of batch) {
-            const key = `${r.method} ${r.path}`;
+            const key = routeKey(r);
             const stack = stacks.get(key) ?? [];
             stack.push(r);
             stacks.set(key, stack);

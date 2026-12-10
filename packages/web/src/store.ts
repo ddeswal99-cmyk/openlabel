@@ -82,6 +82,7 @@ const AUTOSAVE_KEY = 'openlabel:autosave';
 
 const AUTOSAVE_BACKUP_KEY = 'openlabel:autosave:unreadable';
 const REMOTE_KEY = 'openlabel:remote';
+const SAVED_SNAPSHOT_KEY = 'openlabel:saved-snapshot';
 
 /** JSON fingerprint for dirty-by-equality checks (null when unserializable). */
 const docKey = (d: LabelDocument): string | null => { try { return JSON.stringify(d); } catch { return null; } };
@@ -140,7 +141,7 @@ export const useStore = create<State>((set, get) => {
   const apply = (next: LabelDocument, key?: string) => set((s) => {
     const doc = syncRequires(next);
     if (doc === s.doc) return {};
-    if (s.txn) return { doc, dirty: true };
+    if (s.txn) return { doc, dirty: isDirty(doc) };
     // A no-op edit (identical values, missing object id, alignment that changes
     // nothing) must not spend an undo step, clear redo, or dirty the document.
     if (docKey(doc) !== null && docKey(doc) === docKey(s.doc)) return {};
@@ -150,7 +151,7 @@ export const useStore = create<State>((set, get) => {
     const history = merge
       ? [...s.history.slice(0, -1), { ...last!, at: now }]
       : [...s.history, { doc: s.doc, key, at: now }].slice(-HISTORY_LIMIT);
-    return { doc, history, future: [], dirty: true };
+    return { doc, history, future: [], dirty: isDirty(doc) };
   });
   const mapObjects = (fn: (o: LabelObject) => LabelObject) => ({ ...get().doc, objects: get().doc.objects.map(fn) });
   /** Keep an embedded (inline) data source in step with edits made in the Data tab, so they survive save/reopen. */
@@ -160,7 +161,14 @@ export const useStore = create<State>((set, get) => {
     doc.data?.kind === 'inline' && Array.isArray(doc.data.records) ? (doc.data.records.length ? doc.data.records : [{}]) : undefined;
 
   const restored = restore();
-  savedSnapshot = restored.hadAutosave ? null : docKey(restored.doc);
+  // A restored autosave is clean only when it still equals the last saved/opened
+  // snapshot (persisted on save/open): otherwise every reopen after a clean save
+  // would show unsaved changes forever, until the next save.
+  const restoredKey = docKey(restored.doc);
+  const persistedSnap = readLocal(SAVED_SNAPSHOT_KEY);
+  savedSnapshot = restored.hadAutosave
+    ? (persistedSnap && persistedSnap === restoredKey ? persistedSnap : null)
+    : restoredKey;
   return {
     doc: restored.doc,
     selected: [],
@@ -179,7 +187,7 @@ export const useStore = create<State>((set, get) => {
     activeRecord: 0,
     history: [],
     future: [],
-    dirty: restored.hadAutosave === true,
+    dirty: savedSnapshot === null ? restored.hadAutosave === true : restoredKey !== savedSnapshot,
     toasts: restored.warning ? [{ id: ++toastSeq, kind: 'error', text: restored.warning }] : [],
     dialog: null,
     plugins: emptyContributions(),
@@ -360,12 +368,17 @@ export const useStore = create<State>((set, get) => {
       // to the library (markSaved moves the baseline); the persisted remote revision is
       // cleared here and re-set by the library opener.
       savedSnapshot = docKey(doc);
+      if (savedSnapshot) writeLocal(SAVED_SNAPSHOT_KEY, savedSnapshot); else removeLocal(SAVED_SNAPSHOT_KEY);
       removeLocal(REMOTE_KEY);
       const inline = inlineRecords(doc) ?? [{ ...(doc.defaults ?? {}) }];
       set({ doc, history: [], future: [], txn: null, editorFor: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
       if (label) get().toast(label, 'success');
     },
-    markSaved: () => { savedSnapshot = docKey(get().doc); set({ dirty: false }); },
+    markSaved: () => {
+      savedSnapshot = docKey(get().doc);
+      if (savedSnapshot) writeLocal(SAVED_SNAPSHOT_KEY, savedSnapshot); else removeLocal(SAVED_SNAPSHOT_KEY);
+      set({ dirty: false });
+    },
   };
 });
 
@@ -386,8 +399,8 @@ useStore.subscribe((s, prev) => {
   }, 600);
 });
 
-/** Load the server's plugin contributions; a server without plugins (or older) leaves them empty. */
-export async function loadPluginContributions(): Promise<void> {
+/** Load the server's plugin contributions; resolves true only when they actually loaded. */
+export async function loadPluginContributions(): Promise<boolean> {
   try {
     const c = await api<DeclarativeContributions>('/api/plugins/contributions');
     // An older server sends fewer kinds: fill in the rest. Theme entries are normalized
@@ -395,8 +408,10 @@ export async function loadPluginContributions(): Promise<void> {
     if (c && Array.isArray(c.stockPresets)) {
       const themes = (c.themes ?? []).map((th) => ({ ...th, colors: th.colors && typeof th.colors === 'object' ? th.colors : {} }));
       useStore.getState().set({ plugins: { ...emptyContributions(), ...c, themes } });
+      return true;
     }
-  } catch { /* offline, older server or no access: built-ins only */ }
+    return false;
+  } catch { /* offline, older server or no access: built-ins only */ return false; }
 }
 
 let reloading = false;
@@ -429,10 +444,12 @@ if (typeof window !== 'undefined') {
     if (e.key !== AUTOSAVE_KEY || !e.newValue) return;
     const st = useStore.getState();
     if (!st.dirty) return;
-    if (!readLocal(AUTOSAVE_BACKUP_KEY)) writeLocal(AUTOSAVE_BACKUP_KEY, JSON.stringify(st.doc));
+    const kept = !readLocal(AUTOSAVE_BACKUP_KEY) && writeLocal(AUTOSAVE_BACKUP_KEY, JSON.stringify(st.doc));
     if (Date.now() - lastStorageWarn > 10_000) {
       lastStorageWarn = Date.now();
-      st.toast('Another designer tab autosaved over this document. Your unsaved copy was kept in local storage under “openlabel:autosave:unreadable”.', 'error');
+      st.toast(kept
+        ? 'Another designer tab autosaved over this document. Your unsaved copy was kept in local storage under “openlabel:autosave:unreadable”.'
+        : 'Another designer tab autosaved over this document. The backup slot was already occupied, so this tab’s unsaved copy was NOT backed up — save or download it now.', 'error');
     }
   });
 }

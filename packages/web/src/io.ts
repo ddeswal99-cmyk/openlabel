@@ -211,7 +211,7 @@ export async function exportDocument(doc: LabelDocument, format: RenderFormat, r
   if (format === 'bmp' || format === 'tiff' || format === 'pbm') {
     const img = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
     const raster = { width: img.width, height: img.height, rgba: new Uint8Array(img.data.buffer) };
-    const bytes = format === 'bmp' ? encodeBMP(raster) : format === 'tiff' ? encodeTIFF(raster, dpi) : encodePBM(raster);
+    const bytes = format === 'bmp' ? encodeBMP(raster, dpi) : format === 'tiff' ? encodeTIFF(raster, dpi) : encodePBM(raster);
     const type = format === 'bmp' ? 'image/bmp' : format === 'tiff' ? 'image/tiff' : 'image/x-portable-bitmap';
     return download(new Blob([bytes as BlobPart], { type }), `${base}.${format}`);
   }
@@ -261,6 +261,7 @@ export async function importFile(file: File): Promise<{ doc?: LabelDocument; rec
       }
     }
     const rawBounds = x1 < 0 ? { x: 0, y: 0, width: mask.width, height: mask.height } : { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 };
+    mask.close();
     const preview = await decode(info.preview.data);
     // The mask and preview need not share dimensions: clamp the crop to the preview.
     const bx = Math.min(rawBounds.x, preview.width), by = Math.min(rawBounds.y, preview.height);
@@ -269,6 +270,7 @@ export async function importFile(file: File): Promise<{ doc?: LabelDocument; rec
       : { x: bx, y: by, width: Math.min(rawBounds.width, preview.width - bx), height: Math.min(rawBounds.height, preview.height - by) };
     const { canvas: out } = makeCanvas(bounds.width, bounds.height);
     out.getContext('2d')!.drawImage(preview, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height);
+    preview.close();
     const cropped = await canvasToBytes(out);
     const doc = assertDocument(btw.importBTW(info, file.name.replace(/\.btw$/i, ''), { bounds, crop: () => cropped }));
     return { doc, note: `Imported ${file.name}. Recovered objects are hidden in the “recovered” layer.` };

@@ -161,8 +161,10 @@ function DataSourcePanel({ source }: { source?: DataSource }) {
       <TextField label="Filter (e.g. {qty} > 0 && {country} == US)" value={ds.filter ?? ''} onChange={(v) => up({ filter: v || undefined })} mono wide />
       {ds.kind !== 'inline' && (
         <button class="btn" onClick={async () => {
+          const docAtStart = s().doc;
           try {
-            const res = await api<{ count: number; records: Record<string, unknown>[] }>('/api/data/query', { document: s().doc });
+            const res = await api<{ count: number; records: Record<string, unknown>[] }>('/api/data/query', { document: docAtStart });
+            if (s().doc !== docAtStart) return; // switched labels mid-query: these records belong to the old one
             s().setRecords(res.records);
             s().toast(`Loaded ${res.count} record(s)`, 'success');
           } catch (e) { s().toast(`Data source failed: ${(e as Error).message}`, 'error'); }
@@ -222,7 +224,7 @@ function FormPanel() {
       ))}
       {!!formFields.length && (
         <div class="form-run">
-          <FormFields form={{ ...(form ?? {}), fields: formFields }} values={values} errors={errors} onChange={(name, v) => { const next = { ...values, [name]: v }; draftFormValues = { docId: doc.id, values: next }; setValues(next); }} />
+          <FormFields form={{ ...(form ?? {}), fields: formFields }} values={values} errors={errors} onChange={(name, v) => setValues((prev) => { const next = { ...prev, [name]: v }; draftFormValues = { docId: doc.id, values: next }; return next; })} />
           <button class="btn primary" onClick={() => {
             const errs = validateForm(form!, values);
             setErrors(Object.fromEntries(errs.map((e) => [e.field, e.message])));

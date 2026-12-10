@@ -205,6 +205,7 @@ export function PrintDialog() {
   const [scope, setScope] = useState<'current' | 'all' | 'source'>('current');
   const [system, setSystem] = useState<{ names: string[]; platform: string }>({ names: [], platform: 'linux' });
   const [busy, setBusy] = useState(false);
+  const [testBusy, setTestBusy] = useState(false);
   const [password, setPassword] = useState('');
   const [needPassword, setNeedPassword] = useState(false);
   const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
@@ -216,7 +217,10 @@ export function PrintDialog() {
   const updQz = (p: Partial<QzSettings>) => {
     setQzSettings((prev) => { const next = { ...prev, ...p }; saveQzSettings(next); return next; });
   };
-  const up = (p: Partial<typeof cfg>) => setCfg({ ...cfg, ...p });
+  // Any config edit invalidates an in-flight printer check (its answer names the old host/port).
+  const up = (p: Partial<typeof cfg>) => { checkSeq.current++; setCfg((prev) => ({ ...prev, ...p })); };
+  /** Fill in a learned default printer without overwriting one the user picked meanwhile. */
+  const setDefaultPrinter = (name?: string) => { if (name) setCfg((prev) => (prev.printer ? prev : { ...prev, printer: name })); };
   const sysTransport: Transport = system.platform === 'win32' ? 'windows' : 'cups';
   const active: Transport = cfg.transport === 'cups' || cfg.transport === 'windows' ? sysTransport : cfg.transport;
 
@@ -239,6 +243,7 @@ export function PrintDialog() {
   };
 
   const connectQz = async () => {
+    if (qzBusy) return;
     setQzBusy(true);
     setQzStatus('Connecting… (click Allow in QZ Tray if prompted)');
     try {
@@ -252,7 +257,7 @@ export function PrintDialog() {
       try {
         const list = await listQzPrinters(qzSettings);
         setQzPrinters(list.names);
-        if (!cfg.printer && list.defaultPrinter) up({ printer: list.defaultPrinter });
+        setDefaultPrinter(list.defaultPrinter);
         setQzStatus(`Connected · QZ Tray ${version}${list.names.length ? ` · ${list.names.length} printer(s)` : ' · no printers found'}`);
       } catch (e) {
         setQzStatus(`Connected · QZ Tray ${version} — printer list failed (${(e as Error).message}). Click Allow in QZ Tray if prompted, then Connect again.`);
@@ -276,7 +281,7 @@ export function PrintDialog() {
   const refreshQzList = () => {
     void listQzPrinters(qzSettings).then((l) => {
       setQzPrinters(l.names);
-      if (!cfg.printer && l.defaultPrinter) up({ printer: l.defaultPrinter });
+      setDefaultPrinter(l.defaultPrinter);
     }).catch(() => undefined);
   };
 
@@ -297,7 +302,7 @@ export function PrintDialog() {
       const merged = recs.map((r) => ({ ...(st.doc.defaults ?? {}), ...r }));
       const result = await printViaQz({ doc: st.doc, format: cfg.format, printer: cfg.printer, copies, dpi: cfg.dpi, records: merged, settings: qzSettings });
       mergeQzPrinter(result.printer);
-      if (!cfg.printer) { up({ printer: result.printer }); writeLocal('openlabel:print', JSON.stringify({ ...cfg, printer: result.printer })); }
+      setDefaultPrinter(result.printer);
       st.toast(`Printed ${result.labels} label(s) → QZ Tray: ${result.printer}`, 'success');
       st.set({ dialog: null });
     } catch (e) {
@@ -335,10 +340,12 @@ export function PrintDialog() {
     } finally { setBusy(false); }
   };
 
-  const close = () => s().set({ dialog: null });
+  // Closing while a job runs does not cancel it (the request continues), and a reopened
+  // dialog could submit a second job — so the dialog stays put until the job settles.
+  const close = () => { if (!busy) s().set({ dialog: null }); };
   return (
     <Modal title={t('Print')} onClose={close} footer={<>
-      <button class="btn" onClick={close}>{t('Cancel')}</button>
+      <button class="btn" disabled={busy} onClick={close}>{t('Cancel')}</button>
       <button class="btn primary" disabled={busy || (active === 'tcp' && !cfg.host)} onClick={submit}><Icon name="print" size={15} /> {busy ? '…' : t('Print')}</button>
     </>}>
       <div class="seg wide" role="group" aria-label={t('Printer')}>
@@ -372,9 +379,12 @@ export function PrintDialog() {
           <TextField label="Backup printers if this one fails (host:port, comma separated)" value={cfg.backup} onChange={(v) => up({ backup: v })} wide />
           <div class="btn-row">
             <button class="btn small" disabled={!cfg.host} onClick={checkPrinter}>Check printer</button>
-            <button class="btn small" disabled={!cfg.host} onClick={async () => {
+            <button class="btn small" disabled={!cfg.host || testBusy} onClick={async () => {
+              if (testBusy) return;
+              setTestBusy(true);
               try { await api('/api/printers/test', { host: cfg.host, port: cfg.port, format: cfg.format === 'pdf' || cfg.format === 'png' ? 'zpl' : cfg.format }); s().toast('Test label sent', 'success'); }
               catch (e) { s().toast(`Test failed: ${(e as Error).message}`, 'error'); }
+              finally { setTestBusy(false); }
             }}>Print test label</button>
             {check && <span class={check.ok ? 'ok-text' : 'warn'} role="status">{check.ok ? '● ' : '▲ '}{check.text}</span>}
           </div>
@@ -408,7 +418,7 @@ export function PrintDialog() {
               try {
                 const name = await qzTestPrint(qzSettings, cfg.printer);
                 mergeQzPrinter(name);
-                if (!cfg.printer) up({ printer: name });
+                setDefaultPrinter(name);
                 refreshQzList();
                 s().toast(`Test label sent → ${name}`, 'success');
               }
@@ -417,20 +427,22 @@ export function PrintDialog() {
             }}>Print test label</button>
             <button class="btn small" disabled={qzBusy} onClick={async () => {
               if (qzBusy) return;
+              const seq = ++checkSeq.current;
               setQzBusy(true);
               setCheck(null);
               try {
                 const res = await getQzPrinterStatus(qzSettings, cfg.printer);
+                if (checkSeq.current !== seq) return; // config edited (or a newer check started) meanwhile
                 setCheck({ ok: !/unavailable/i.test(res.text), text: res.text });
                 // A working status call proves the connection/trust — refresh the list so
                 // the dropdown catches up even if the first connect attempt raced the prompt.
                 if (res.printerName) {
                   mergeQzPrinter(res.printerName);
-                  if (!cfg.printer) up({ printer: res.printerName });
+                  setDefaultPrinter(res.printerName);
                 }
                 refreshQzList();
               }
-              catch (e) { setCheck({ ok: false, text: (e as Error).message }); }
+              catch (e) { if (checkSeq.current === seq) setCheck({ ok: false, text: (e as Error).message }); }
               finally { setQzBusy(false); }
             }}>Check printer status</button>
             <span class={check ? (check.ok ? 'ok-text' : 'warn') : 'hint'} role="status">{check ? `${check.ok ? '● ' : '▲ '}${check.text}` : qzStatus}</span>
@@ -509,7 +521,13 @@ export function LibraryDialog() {
   const [signing, setSigning] = useState<{ id: string; action: string } | null>(null);
   const [reason, setReason] = useState('');
   const [conflict, setConflict] = useState<number | null>(null);
-  const load = () => api<ListedDoc[]>('/api/documents').then((d) => { setDocs(d); setError(''); }).catch((e) => setError((e as Error).message));
+  const loadSeq = useRef(0);
+  const load = () => {
+    const seq = ++loadSeq.current;
+    return api<ListedDoc[]>('/api/documents')
+      .then((d) => { if (loadSeq.current === seq) { setDocs(d); setError(''); } })
+      .catch((e) => { if (loadSeq.current === seq) setError((e as Error).message); });
+  };
   useEffect(() => { void load(); }, []);
   const [saveBusy, setSaveBusy] = useState(false);
   const [signBusy, setSignBusy] = useState(false);
@@ -530,8 +548,14 @@ export function LibraryDialog() {
         try { baseRev = (await api<{ rev: number }>(`/api/documents/${encodeURIComponent(st.doc.id)}`)).rev; } catch { /* not stored yet */ }
       }
       const r = await api<{ rev: number; status: string }>('/api/documents', { document: st.doc, note: 'saved from designer', baseRev, force });
-      s().set({ remote: { id: st.doc.id, rev: r.rev }, staleRev: null });
-      s().markSaved();
+      // The dialog may have closed and another label opened (or this one been edited)
+      // while the save was in flight: only the exact document that was saved may be
+      // marked clean / pointed at the new revision — never whatever is open now.
+      const live = s();
+      if (live.doc.id === st.doc.id) {
+        live.set({ remote: { id: st.doc.id, rev: r.rev }, staleRev: null });
+        if (live.doc === st.doc) live.markSaved();
+      }
       setConflict(null);
       s().toast(`Saved to library (revision ${r.rev})${r.status !== 'draft' ? ` · ${r.status}` : ''}`, 'success');
       void load();
@@ -707,7 +731,9 @@ export function PluginsDialog() {
   const pluginTheme = useStore((st) => st.pluginTheme);
   const [state, setState] = useState<PluginsState | null>(null);
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<string[]>([]);
+  const beginBusy = (id: string) => setBusyIds((p) => (p.includes(id) ? p : [...p, id]));
+  const endBusy = (id: string) => setBusyIds((p) => p.filter((x) => x !== id));
   const [replace, setReplace] = useState<{ name: string; content: string; label: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [panel, setPanel] = useState<{ id: string; kind: 'settings' | 'log' } | null>(null);
@@ -719,7 +745,7 @@ export function PluginsDialog() {
   useEffect(() => { void load(); }, []);
 
   const install = async (name: string, content: string, replaceExisting = false) => {
-    setBusy('install');
+    beginBusy('install');
     try {
       const info = await api<PluginRow>('/api/plugins/install', { name, content, replace: replaceExisting });
       s().toast(`${info.displayName} ${info.version} ${replaceExisting ? 'updated' : 'installed'} — restart the server to load it`, 'success');
@@ -729,18 +755,21 @@ export function PluginsDialog() {
       if (e instanceof ApiError && e.code === 'PLUGIN_EXISTS') {
         setReplace({ name, content, label: `${e.message}. Replace it with version ${String(e.data?.incoming ?? '?')}?` });
       } else s().toast(`Install failed: ${(e as Error).message}`, 'error');
-    } finally { setBusy(null); }
+    } finally { endBusy('install'); }
   };
   const onFile = async (file: File | undefined) => {
     if (!file) return;
     if (file.size > 20 * 1024 * 1024) { s().toast('Plugin file is larger than 20 MB', 'error'); return; }
+    beginBusy('install'); // cover the (up to 20 MB) read too, not just the POST after it
     try { await install(file.name, await readAsBase64(file)); } catch (e) { s().toast((e as Error).message, 'error'); }
+    finally { endBusy('install'); }
   };
   const act = async (id: string, path: string, body: unknown, done: string) => {
-    setBusy(id);
+    if (busyIds.includes(id)) return;
+    beginBusy(id);
     try { await api(path, body); s().toast(done, 'success'); setConfirmRemove(null); await load(); }
     catch (e) { s().toast((e as Error).message, 'error'); }
-    finally { setBusy(null); }
+    finally { endBusy(id); }
   };
   const restart = async () => {
     setRestarting(true);
@@ -764,8 +793,8 @@ export function PluginsDialog() {
           <Icon name="undo" size={15} /> {restarting ? 'Restarting…' : 'Restart server'}
         </button>
       )}
-      <button class="btn primary" disabled={!!busy || restarting} onClick={() => fileRef.current?.click()}>
-        <Icon name="upload" size={15} /> {busy === 'install' ? 'Installing…' : 'Install plugin…'}
+      <button class="btn primary" disabled={busyIds.length > 0 || restarting} onClick={() => fileRef.current?.click()}>
+        <Icon name="upload" size={15} /> {busyIds.includes('install') ? 'Installing…' : 'Install plugin…'}
       </button>
     </>}>
       <input ref={fileRef} type="file" accept=".zip,.olplugin,.json,application/zip,application/json" hidden onChange={(e) => {
@@ -790,7 +819,7 @@ export function PluginsDialog() {
         <div class="callout warn-box" role="alert">
           {replace.label}
           <div class="btn-row">
-            <button class="btn small primary" disabled={!!busy} onClick={() => void install(replace.name, replace.content, true)}>Replace</button>
+            <button class="btn small primary" disabled={busyIds.length > 0} onClick={() => void install(replace.name, replace.content, true)}>Replace</button>
             <button class="btn small" onClick={() => setReplace(null)}>{t('Cancel')}</button>
           </div>
         </div>
@@ -820,7 +849,7 @@ export function PluginsDialog() {
               {p.pending !== 'remove' && (
                 <div class="btn-row">
                   {p.status !== 'error' && (
-                    <button class="btn small" disabled={busy === p.id || restarting} onClick={() => void act(p.id, '/api/plugins/enable', { id: p.id, enabled: p.status === 'disabled' }, `${p.displayName} ${p.status === 'disabled' ? 'enabled' : 'disabled'} — restart to apply`)}>
+                    <button class="btn small" disabled={busyIds.includes(p.id) || restarting} onClick={() => void act(p.id, '/api/plugins/enable', { id: p.id, enabled: p.status === 'disabled' }, `${p.displayName} ${p.status === 'disabled' ? 'enabled' : 'disabled'} — restart to apply`)}>
                       {p.status === 'disabled' ? 'Enable' : 'Disable'}
                     </button>
                   )}
@@ -828,7 +857,7 @@ export function PluginsDialog() {
                   <button class={`btn small${panel?.id === p.id && panel.kind === 'log' ? ' active' : ''}`} onClick={() => togglePanel(p.id, 'log')}>Log</button>
                   {confirmRemove === p.id ? (
                     <>
-                      <button class="btn small danger" disabled={busy === p.id || restarting} onClick={() => void act(p.id, '/api/plugins/uninstall', { id: p.id }, `${p.displayName} removed — restart to unload`)}>Confirm uninstall</button>
+                      <button class="btn small danger" disabled={busyIds.includes(p.id) || restarting} onClick={() => void act(p.id, '/api/plugins/uninstall', { id: p.id }, `${p.displayName} removed — restart to unload`)}>Confirm uninstall</button>
                       <button class="btn small" onClick={() => setConfirmRemove(null)}>{t('Cancel')}</button>
                     </>
                   ) : <button class="btn small" disabled={restarting} onClick={() => setConfirmRemove(p.id)}><Icon name="trash" size={14} /> Uninstall</button>}
