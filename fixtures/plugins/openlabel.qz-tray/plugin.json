@@ -1,0 +1,26 @@
+{
+  "$schema": "../../../packages/plugin-api/plugin.schema.json",
+  "id": "openlabel.qz-tray",
+  "version": "1.0.0",
+  "displayName": "QZ Tray printing",
+  "description": "Print from the browser through the local QZ Tray app (USB/system printers, serial scales) and sign QZ requests with a server-held key. Adds a QZ Tray transport to the Print dialog; configure the signing certificate/key under Settings.",
+  "publisher": "openlabel",
+  "license": "LGPL-2.1-only",
+  "engines": { "openlabel": ">=0.3.0 <1.0.0" },
+  "apiVersion": 1,
+  "main": { "core": "web.mjs", "server": "server.mjs" },
+  "activationEvents": ["onStartup"],
+  "permissions": ["server.routes"],
+  "contributes": {
+    "printTransports": [
+      { "id": "qz", "label": "QZ Tray" }
+    ]
+  },
+  "configuration": {
+    "title": "QZ Tray signing",
+    "properties": {
+      "certificate": { "type": "string", "format": "multiline", "maxLength": 10000, "description": "Public certificate PEM served to browsers at /cert for setCertificatePromise (generate a pair at qz.io/docs/generate-certificate). Leave empty to serve none.", "order": 1 },
+      "privateKey": { "type": "string", "secret": true, "format": "multiline", "description": "RSA private key PEM used by /sign. Write-only: stored 0600 and never shown again. The key never leaves the server.", "order": 2 }
+    }
+  }
+}

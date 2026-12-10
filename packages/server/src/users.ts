@@ -17,7 +17,7 @@ export type { Role };
 export type { DeclarativeContributions };
 
 /** Feature switches an admin can turn on/off per user. Enforced server-side (see index.ts). */
-export const FEATURE_KEYS = ['plugins', 'printing', 'export', 'data', 'library', 'qz'] as const;
+export const FEATURE_KEYS = ['plugins', 'printing', 'export', 'data', 'library'] as const;
 export type FeatureKey = (typeof FEATURE_KEYS)[number];
 export type UserFeatures = Record<FeatureKey, boolean>;
 
@@ -27,12 +27,11 @@ export const FEATURE_LABELS: Record<FeatureKey, string> = {
   export: 'Export (PNG/PDF/etc. renders)',
   data: 'Data sources (database/REST queries)',
   library: 'Library (save documents and templates)',
-  qz: 'QZ Tray signing',
 };
 
 /** Everyone gets everything except plugins, which run code in the browser: opt-in by an admin. */
-export const DEFAULT_FEATURES: UserFeatures = { plugins: false, printing: true, export: true, data: true, library: true, qz: true };
-export const ALL_FEATURES: UserFeatures = { plugins: true, printing: true, export: true, data: true, library: true, qz: true };
+export const DEFAULT_FEATURES: UserFeatures = { plugins: false, printing: true, export: true, data: true, library: true };
+export const ALL_FEATURES: UserFeatures = { plugins: true, printing: true, export: true, data: true, library: true };
 
 export type UserStatus = 'active' | 'disabled' | 'pending';
 export type SignupMode = 'open' | 'approval' | 'off';

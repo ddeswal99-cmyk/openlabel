@@ -289,30 +289,35 @@ REPRINT ON|OFF`, `SPEED` (in/s) and `DENSITY` (darkness, clamped to 0–15); ZPL
 TSPL/TSPL2 jobs are CRLF-framed with a terminated final `PRINT` line (like TSC's own drivers emit):
 line-oriented TSC firmware can silently ignore LF-only jobs — the spooler accepts them but nothing prints.
 
-### QZ Tray (browser printing)
+### QZ Tray (browser printing, via plugin)
 
-The designer's Print dialog also offers **QZ Tray** ([qz.io](https://qz.io)): the label is rendered in
-the browser and sent to the local QZ Tray app over `ws://localhost:8182` (or your configured host),
-which prints to printers attached to the user's computer. Printer languages go out as raw
-`command/base64`; PDF/PNG go out as pixel jobs scaled to the label size. The dialog can connect,
-list printers (with the system default), print a test label, read live printer status
-(`printers.startListening`/`getStatus`), retry on a backup printer, spool each label separately
-(ZPL/TSPL) and force raw output; the form page's "Read scale" fields can also read a serial scale
-through QZ Tray. Because rendering happens in the browser, server `beforePrint`/`afterPrint`
-automations and the document print password do not run on this path (QZ printing is refused for
+QZ Tray printing is **not built into the core app**: it ships as the `openlabel.qz-tray`
+plugin (see `fixtures/plugins/openlabel.qz-tray/`). Install it from the Plugins dialog (or
+`openlabel plugin install`) and it adds a **QZ Tray** transport to the Print dialog
+([qz.io](https://qz.io)): the label is rendered in the browser and sent to the local QZ Tray
+app over `ws://localhost:8182` (or your configured host), which prints to printers attached to
+the user's computer. Printer languages go out as raw `command/base64`; PDF/PNG go out as pixel
+jobs scaled to the label size. The dialog can connect, list printers (with the system default),
+print a test label, read live printer status, retry on a backup printer, spool each label
+separately (ZPL/TSPL) and force raw output; form scale fields can also read a serial scale
+through QZ. Because rendering happens in the browser, server `beforePrint`/`afterPrint`
+automations and the document print password do not run on this path (the transport refuses
 password-protected labels).
 
-Silent printing needs signing (QZ prompts per call otherwise). In Print → QZ Tray → *certificate &
-signing* you can paste a certificate PEM, fetch one from a URL (e.g. `/api/qz/cert`), pick the
-Flask-app/QZ **demo certificate + key** preset (the published demo pair — dev only), or download the
-configured certificate as `digital-certificate.txt`. Signatures are SHA-512 with RSA by default
-(SHA-256/SHA-1 selectable): either sign in the browser with a pasted private key (dev only — the key
-is stored in that browser's local storage) or, recommended, have a signing server sign. The OpenLabel
-server can be that signer: set `OPENLABEL_QZ_PRIVATE_KEY_PATH` (and optionally
-`OPENLABEL_QZ_CERTIFICATE_PATH`) and use sign mode *Signing server* with URL `/api/qz/sign` and
-certificate URL `/api/qz/cert`. Both endpoints require an operator token except on loopback, like
-the rest of the API; the private key never leaves the server. QZ Tray must trust the certificate
-(its Site Manager / `override.crt`) for prompt-free printing.
+Silent printing needs signing (QZ prompts per call otherwise). In Print → QZ Tray →
+*certificate & signing* you can paste a certificate PEM, fetch one from a URL, pick the
+Flask-app/QZ **demo certificate + key** preset (the published demo pair — dev only), or download
+the configured certificate as `digital-certificate.txt`. Signatures are SHA-512 with RSA by
+default (SHA-256/SHA-1 selectable): either sign in the browser with a pasted private key (dev
+only — stored in that browser) or have this plugin's server entry sign — set its `certificate`
+and `privateKey` settings under Plugins → QZ Tray printing → Settings, then use sign mode
+*Signing server* (defaults to `/api/plugins/openlabel.qz-tray/sign`, certificate at
+`/api/plugins/openlabel.qz-tray/cert`). Both routes require the operator role, like the rest of
+the plugin API; users without the `plugins` feature cannot use them. The private key is
+write-only in the plugin settings store (0600) and never leaves the server. QZ Tray must trust
+the certificate (its Site Manager / `override.crt`) for prompt-free printing. Per-browser QZ
+settings from the former built-in integration carry over (`openlabel:qz` in localStorage; old
+`/api/qz/*` URLs migrate to the plugin routes).
 
 Reprints (`POST /api/reprints/:id`) are exact: they reuse the job's records (including fields computed
 by `beforePrint`, which does not run again), its serial numbers and the time it was first printed for

@@ -10,8 +10,8 @@ import { DisposableStore, type DeclarativeContributions } from '@openlabel/plugi
 import { registerGs1Ais } from './gs1.js';
 import { registerSymbols } from './shapes.js';
 import {
-  defineObjectType, getObjectType, markPluginLoaded, setObjectTypeRenderer,
-  type Disposable, type ObjectTypeRenderer, type PropertySchema,
+  defineObjectType, getObjectType, markPluginLoaded, registerPrintTransport, setObjectTypeRenderer,
+  type Disposable, type ObjectTypeRenderer, type PrintTransportDef, type PropertySchema,
 } from './registry.js';
 
 /** One plugin's core-relevant contributions (as served by `/api/plugins/contributions`). */
@@ -49,6 +49,10 @@ export interface CorePluginContext {
   readonly objectTypes: {
     /** Attach the renderer for an object type declared in plugin.json (`contributes.objectTypes[].id`). */
     register(localId: string, renderer: ObjectTypeRenderer): Disposable;
+  };
+  readonly transports: {
+    /** Register a browser print transport declared in plugin.json (`contributes.transports[].id`). */
+    register(localId: string, def: PrintTransportDef): Disposable;
   };
 }
 
@@ -121,6 +125,9 @@ export class CorePluginHost {
               if (!declared.has(type)) throw new Error(`object type "${localId}" is not declared in contributes.objectTypes`);
               return store.add(setObjectTypeRenderer(type, renderer));
             },
+          },
+          transports: {
+            register: (localId, def) => store.add(registerPrintTransport(data.id, localId, def)),
           },
         };
         await withTimeout(Promise.resolve(module.activate(ctx)), timeoutMs, `Activating ${data.id}`);

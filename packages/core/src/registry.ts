@@ -325,8 +325,66 @@ export async function ensurePluginsFor(doc: LabelDocument): Promise<MissingPlugi
 /** Display name of a loaded plugin, or its id. */
 export const pluginName = (id: string): string => loaded.get(id)?.name ?? id;
 
+// ------------------------------------------------------------------ print transports ----------
+
+/** Byte builders a host supplies to a print transport at print time (browser exporters). */
+export interface TransportRender {
+  printerBytes(doc: LabelDocument, format: 'zpl' | 'epl' | 'tspl' | 'tspl2', record: Record<string, unknown>, records?: Record<string, unknown>[], dpi?: number, copies?: number): Promise<Uint8Array>;
+  pdfBytes(doc: LabelDocument, record: Record<string, unknown>, records?: Record<string, unknown>[], dpi?: number): Promise<Uint8Array>;
+  pngBytes(doc: LabelDocument, record: Record<string, unknown>, records?: Record<string, unknown>[], dpi?: number): Promise<Uint8Array>;
+}
+
+export interface PrintTransportJob {
+  doc: LabelDocument;
+  format: 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
+  printer: string;
+  copies: number;
+  dpi: number;
+  /** Records with document defaults already merged by the caller. */
+  records: Record<string, unknown>[];
+  render: TransportRender;
+}
+
+/** Host hooks a transport's settings panel receives from the print dialog. */
+export interface TransportPanelHost {
+  /** The printer name currently in the dialog's printer field. */
+  printer: string;
+  /** Write the printer field (e.g. a learned default from the transport's own listing). */
+  setPrinter(name: string): void;
+  toast(text: string, kind?: 'info' | 'success' | 'error'): void;
+}
+
+/** The code half of a plugin print transport (registered by the plugin's browser entry). */
+export interface PrintTransportDef {
+  label: string;
+  print(job: PrintTransportJob): Promise<{ labels: number; printer: string }>;
+  /** Build the transport's settings UI inside the dialog-provided element; return a cleanup. */
+  mountSettings?(el: HTMLElement, host: TransportPanelHost): (() => void) | void;
+  /** Optional serial-scale bridge (browsers without Web Serial). */
+  readScale?(baudRate: number, collectMs?: number): Promise<{ port: string; text: string }>;
+}
+
+export interface RegisteredTransport extends PrintTransportDef { id: string; pluginId: string }
+
+const transports = new Map<string, RegisteredTransport>();
+
+/** Register a plugin print transport under its qualified `<pluginId>:<localId>` id. */
+export function registerPrintTransport(pluginId: string, localId: string, def: PrintTransportDef): Disposable {
+  const id = `${pluginId}:${localId}`;
+  const existing = transports.get(id);
+  if (existing && existing.pluginId !== pluginId) throw new Error(`Print transport "${id}" is already registered by ${existing.pluginId}`);
+  const entry: RegisteredTransport = { ...def, id, pluginId };
+  transports.set(id, entry);
+  registryChanged();
+  return toDisposable(() => { if (transports.get(id) === entry) { transports.delete(id); registryChanged(); } });
+}
+
+export const getPrintTransport = (id: string): RegisteredTransport | undefined => transports.get(id);
+export const registeredTransports = (): RegisteredTransport[] => [...transports.values()];
+
 /** @internal Test helper: drop every plugin registration. */
 export function resetRegistries(): void {
+  transports.clear();
   objectTypes.clear();
   loaded.clear();
   loadingPlugins.clear();

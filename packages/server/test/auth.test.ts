@@ -240,10 +240,10 @@ describe('roles, features and administration', () => {
   it('a partial features patch merges onto current switches (never resets them to defaults)', async () => {
     const app = server();
     const admin = await login(app, 'admin', ADMIN_PW);
-    const made = await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'partial', password: 'partial-password', role: 'operator', features: { plugins: true, export: false, data: false, qz: false } } });
+    const made = await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'partial', password: 'partial-password', role: 'operator', features: { plugins: true, export: false, data: false, library: false } } });
     const id = made.json().user.id;
     const patched = await app.inject({ method: 'PATCH', url: `/api/users/${id}`, headers: asSession(admin), payload: { features: { printing: false } } });
-    expect(patched.json().user.features).toEqual({ plugins: true, printing: false, export: false, data: false, library: true, qz: false });
+    expect(patched.json().user.features).toEqual({ plugins: true, printing: false, export: false, data: false, library: false });
     // And the printing gate covers the reprint history list too.
     const partial = await login(app, 'partial', 'partial-password');
     const reprints = await app.inject({ url: '/api/reprints', headers: asSession(partial) });

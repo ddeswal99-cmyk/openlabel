@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPrivateKey, createSign, randomBytes, timingSafeEqual, type KeyObject } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Server as NetServer, Socket } from 'node:net';
 import {
   AUTOMATION_ACTIONS, STOCK_PRESETS, SYMBOLOGIES, TEMPLATE_LIBRARY, assertDocument, encodeGS1, interpolate, lintDocument, parseGS1, parseTMX,
@@ -49,15 +49,6 @@ export interface ServerOptions {
   connections?: Record<string, string>;
   /** Hostnames REST data sources may call. Empty = REST sources disabled. */
   allowHosts?: string[];
-  /**
-   * QZ Tray signing: PEM contents or file paths for the private key that signs QZ
-   * requests at /api/qz/sign (env OPENLABEL_QZ_PRIVATE_KEY_PATH /
-   * OPENLABEL_QZ_CERTIFICATE_PATH). The key never leaves the server.
-   */
-  qzPrivateKey?: string;
-  qzPrivateKeyPath?: string;
-  qzCertificate?: string;
-  qzCertificatePath?: string;
   logger?: boolean;
   /** Load plugins from <dataDir>/plugins (default: on unless OPENLABEL_PLUGINS=off). Off = safe mode. */
   plugins?: boolean;
@@ -189,20 +180,6 @@ export function buildServer(options: ServerOptions = {}) {
   mkdirSync(fontsDir, { recursive: true });
   addFontDir(fontsDir);
   const loadOpts = { sandbox: dataDir, allowHosts: options.allowHosts ?? [], sql: (c: string, q: string) => connections.select(c, q) };
-  // QZ Tray signing material (optional): PEM contents win over env-configured file paths.
-  const readPemFile = (inline: string | undefined, path: string | undefined, label: string): string | undefined => {
-    if (inline) return inline;
-    if (!path) return undefined;
-    try { return readFileSync(path, 'utf8'); }
-    catch (e) { console.warn(`OpenLabel: could not read QZ ${label} at ${path} (${e instanceof Error ? e.message : String(e)}); QZ signing disabled`); return undefined; }
-  };
-  const qzCertificate = readPemFile(options.qzCertificate, options.qzCertificatePath ?? process.env.OPENLABEL_QZ_CERTIFICATE_PATH, 'certificate');
-  let qzKey: KeyObject | undefined;
-  const qzKeyPem = readPemFile(options.qzPrivateKey, options.qzPrivateKeyPath ?? process.env.OPENLABEL_QZ_PRIVATE_KEY_PATH, 'private key');
-  if (qzKeyPem) {
-    try { qzKey = createPrivateKey(qzKeyPem); }
-    catch (e) { console.warn(`OpenLabel: invalid QZ private key (${e instanceof Error ? e.message : String(e)}); QZ signing disabled`); }
-  }
   const plugins = new PluginManager(dataDir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, options.plugins ?? process.env.OPENLABEL_PLUGINS !== 'off');
   /** Changes on every (re)start: lets a browser tell that an in-process restart finished. */
   const bootId = randomBytes(6).toString('hex');
@@ -1172,35 +1149,6 @@ export function buildServer(options: ServerOptions = {}) {
     const records = await loadRecords(docFrom(req.body as PrintBody));
     return { count: records.length, records: records.slice(0, 1000) };
   });
-
-  // --- QZ Tray signing (optional) --------------------------------------------------------------
-  // Public certificate for the browser's setCertificatePromise, and RSA signatures over the
-  // hex digest QZ Tray hands out — the same contract as QZ's sample signing servers.
-  app.get('/api/qz/cert', async (req, reply) => {
-    need(req, 'operator');
-    needFeature(req, 'qz');
-    if (!qzCertificate) throw new HttpError(404, 'No QZ certificate configured (set OPENLABEL_QZ_CERTIFICATE_PATH)');
-    return reply.type('text/plain; charset=utf-8').send(qzCertificate);
-  });
-  const qzSign = async (req: FastifyRequest, reply: FastifyReply) => {
-    need(req, 'operator');
-    needFeature(req, 'qz');
-    if (!qzKey) throw new HttpError(503, 'QZ signing is not configured (set OPENLABEL_QZ_PRIVATE_KEY_PATH)');
-    const source = (req.method === 'GET' ? req.query : req.body) as Record<string, unknown> | undefined;
-    const request = typeof source?.request === 'string' ? source.request : typeof source?.data === 'string' ? source.data : '';
-    const alg = typeof source?.alg === 'string' ? source.alg.toUpperCase() : 'SHA512';
-    const digestHexLength: Record<string, number> = { SHA1: 40, SHA256: 64, SHA512: 128 };
-    const expected = digestHexLength[alg];
-    if (!expected) throw new HttpError(400, `Unsupported alg '${alg}' (use SHA1, SHA256 or SHA512)`);
-    if (!new RegExp(`^[0-9a-fA-F]{${expected}}$`).test(request)) {
-      throw new HttpError(400, `request must be a ${expected}-character hex ${alg} digest`);
-    }
-    const signer = createSign(`RSA-${alg}`);
-    signer.update(request);
-    return reply.type('text/plain; charset=utf-8').send(signer.sign(qzKey, 'base64'));
-  };
-  app.get('/api/qz/sign', qzSign);
-  app.post('/api/qz/sign', qzSign);
 
   // --- printing -----------------------------------------------------------------------------
   app.post('/api/print', async (req) => {

@@ -124,6 +124,7 @@ and version named — nothing is silently left off a label.
 | `symbols` | `label`, `d` (SVG path data on a 24×24 grid), optional `solid` | Added to the Symbol picker as `<plugin id>:<id>`. Path data only (no markup). |
 | `gs1Ais` | `ai` (2–4 digits), `name`, `length` (fixed) or `max` (variable), optional `numeric` | For AIs the built-in table lacks; used when encoding/parsing GS1 data (FNC1 placement). A built-in AI or one another plugin defines is refused. |
 | `objectTypes` | `label`, `width`/`height` (default size, mm), optional `icon` (24×24 path), `properties`, `print` | Needs `main.core`. Appears in the tool rail; the inspector is generated from `properties`. |
+| `printTransports` | `label` | Needs `main.core`. Adds a transport tab to the Print dialog; the browser entry registers the handler (see below). |
 
 `properties` maps a name to `{ type: "string" | "number" | "integer" | "boolean", label?,
 default?, enum?, minimum?, maximum?, maxLength?, format?: "color" | "multiline" }` — used for the
@@ -158,6 +159,19 @@ export function deactivate() {}
 placeholders for the current record), `ink(color)` (applies white-on-black invert), `esc(v)`,
 `num(n)`. `ctx` also has `pluginId`, `version`, `host`, `logger` and `subscriptions`; everything
 registered through `ctx` is removed when the plugin is disabled or the server restarts.
+
+**Print transports (browser only).** In the designer, `ctx.transports.register(localId, def)`
+registers a print transport declared in `contributes.printTransports` — the tab appears in the
+Print dialog (and saved print configs can name it as `<pluginId>:<localId>`). Guard with
+`if (ctx.host.runtime !== 'browser') return;` — the same file is activated by the server/CLI
+core hosts. `def.print(job)` receives `{ doc, format, printer, copies, dpi, records, render }`
+(records already merged with document defaults) and returns `{ labels, printer }`;
+`job.render.printerBytes(doc, format, record, records, dpi, copies)` / `pdfBytes` / `pngBytes`
+are the designer's own exporters. `def.mountSettings(el, host)` may build settings UI into a
+dialog-provided element (`host.printer` reads live, `host.setPrinter(name)`, `host.toast(...)`;
+return a cleanup). An optional `def.readScale(baudRate, collectMs)` lets form scale fields use
+the transport as a serial bridge where Web Serial is unavailable. See
+`fixtures/plugins/openlabel.qz-tray/` for a complete transport + signing-server plugin.
 
 The server runs `activate` when it starts (5 s limit); a plugin that throws is shown as an error
 and rolled back while the rest keep working. The designer downloads the entry from

@@ -312,6 +312,22 @@
             }
           }
         },
+        "printTransports": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              }
+            }
+          }
+        },
         "printerLanguages": {
           "type": "array",
           "maxItems": 200,

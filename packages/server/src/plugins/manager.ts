@@ -309,7 +309,7 @@ export class PluginManager {
     const c = this.contributions;
     return {
       ...c,
-      objectTypes: c.objectTypes.filter(ok), symbols: c.symbols.filter(ok), gs1Ais: c.gs1Ais.filter(ok),
+      objectTypes: c.objectTypes.filter(ok), symbols: c.symbols.filter(ok), gs1Ais: c.gs1Ais.filter(ok), printTransports: c.printTransports.filter(ok),
       coreModules: [...this.loaded.values()]
         .filter((l) => l.manifest.main?.core && this.core.isActive(l.manifest.id))
         .map((l) => ({

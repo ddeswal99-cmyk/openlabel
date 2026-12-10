@@ -127,6 +127,9 @@ export const PRINT_LANGUAGES = ['zpl', 'epl', 'tspl', 'tspl2'] as const;
  * A custom object type (needs `main.core`, which registers its renderer). Everything the
  * designer shows before the code loads — tool, default size, inspector fields — is declared here.
  */
+/** A browser print transport the plugin provides (its `main.core` code registers the handler). */
+export interface PluginTransport { id: string; label: string }
+
 export interface PluginObjectType {
   id: string; label: string; icon?: string; width: number; height: number;
   properties?: Record<string, PluginProperty>;
@@ -136,6 +139,12 @@ export interface PluginObjectType {
 /** Properties every object has; a plugin property must not shadow them. */
 const RESERVED_PROPS = new Set(['id', 'type', 'name', 'x', 'y', 'width', 'height', 'unit', 'rotation', 'visible', 'locked', 'layer', 'side', 'hideIfEmpty', 'invert', 'conditions', 'rules']);
 const PROP_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,39}$/;
+
+function transportErrors(tr: Record<string, unknown>, where: string): string[] {
+  const e: string[] = [];
+  if (!str(tr.label, 40)) e.push(`${where}.label is required (at most 40 characters)`);
+  return e;
+}
 
 function symbolErrors(s: Record<string, unknown>, where: string): string[] {
   const e: string[] = [];
@@ -203,7 +212,7 @@ function objectTypeErrors(o: Record<string, unknown>, where: string): string[] {
 
 const CHECKS = {
   stockPresets: stockErrors, templates: templateErrors, phrases: phraseErrors, themes: themeErrors,
-  symbols: symbolErrors, gs1Ais: gs1AiErrors, objectTypes: objectTypeErrors,
+  symbols: symbolErrors, gs1Ais: gs1AiErrors, objectTypes: objectTypeErrors, printTransports: transportErrors,
 } as const;
 export type DeclarativePoint = keyof typeof CHECKS;
 export const DECLARATIVE_POINTS = Object.keys(CHECKS) as DeclarativePoint[];
@@ -232,11 +241,13 @@ export interface DeclarativeContributions {
   gs1Ais: (PluginGs1Ai & { pluginId: string; pluginVersion: string })[];
   /** Object types with qualified `type` (`<pluginId>:<id>`); their renderers come from the plugin's core entry. */
   objectTypes: (Omit<PluginObjectType, 'id'> & { type: string; pluginId: string; pluginVersion: string; pluginName: string; properties: Record<string, PluginProperty>; print: NonNullable<PluginObjectType['print']> })[];
+  /** Print transports with qualified ids; the handler itself is registered by the plugin's code. */
+  printTransports: (PluginTransport & { pluginId: string; pluginVersion: string })[];
   /** Core code entries the browser loads on demand (filled in by the server with a URL). */
   coreModules: { pluginId: string; version: string; name: string; url: string }[];
 }
 
-export const emptyContributions = (): DeclarativeContributions => ({ stockPresets: [], templates: [], phrases: [], themes: [], symbols: [], gs1Ais: [], objectTypes: [], coreModules: [] });
+export const emptyContributions = (): DeclarativeContributions => ({ stockPresets: [], templates: [], phrases: [], themes: [], symbols: [], gs1Ais: [], objectTypes: [], printTransports: [], coreModules: [] });
 
 /** Collect (already validated) declarative contributions of one plugin, qualifying ids. */
 export function collectDeclarative(manifest: PluginManifest, into: DeclarativeContributions = emptyContributions()): DeclarativeContributions {
@@ -251,6 +262,7 @@ export function collectDeclarative(manifest: PluginManifest, into: DeclarativeCo
   const pv = { pluginId: manifest.id, pluginVersion: manifest.version };
   for (const s of (c.symbols ?? []) as unknown as PluginSymbol[]) into.symbols.push({ id: q(s.id), label: s.label, d: s.d, ...(s.solid ? { solid: true } : {}), ...pv });
   for (const a of (c.gs1Ais ?? []) as unknown as PluginGs1Ai[]) into.gs1Ais.push({ ...a, ...pv });
+  for (const tr of (c.printTransports ?? []) as unknown as PluginTransport[]) into.printTransports.push({ id: q(tr.id), label: tr.label, ...pv });
   for (const o of (c.objectTypes ?? []) as unknown as PluginObjectType[]) {
     into.objectTypes.push({
       type: q(o.id), label: o.label, ...(o.icon ? { icon: o.icon } : {}), width: o.width, height: o.height,
@@ -264,7 +276,7 @@ export function collectDeclarative(manifest: PluginManifest, into: DeclarativeCo
 export function contributionSummary(manifest: PluginManifest): string[] {
   const names: Record<string, [string, string]> = {
     stockPresets: ['stock preset', 'stock presets'], templates: ['template', 'templates'], phrases: ['translation', 'translations'],
-    themes: ['theme', 'themes'], symbols: ['symbol', 'symbols'], gs1Ais: ['GS1 AI', 'GS1 AIs'], objectTypes: ['object type', 'object types'],
+    themes: ['theme', 'themes'], symbols: ['symbol', 'symbols'], gs1Ais: ['GS1 AI', 'GS1 AIs'], objectTypes: ['object type', 'object types'], printTransports: ['print transport', 'print transports'],
   };
   return Object.entries(manifest.contributes ?? {})
     .filter(([, l]) => Array.isArray(l) && l.length)
