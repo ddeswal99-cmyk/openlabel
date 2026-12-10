@@ -6,7 +6,7 @@ import {
 import { api, useStore, type Tab } from '../store';
 import { COMMON_FONTS, fetchServerFonts, uploadFont, type ServerFont } from '../fonts';
 import { useT } from '../i18n';
-import { ColorField, Field, Icon, IconButton, NumberField, Select, TextField, Toggle } from '../ui';
+import { ColorField, CommitTextField, Field, Icon, IconButton, NumberField, Select, TextField, Toggle } from '../ui';
 
 const FAMILIES: Record<string, string> = { linear: 'Linear', stacked: 'Stacked', '2d': '2D', postal: 'Postal' };
 
@@ -121,7 +121,7 @@ function PagePanel() {
     <>
       <section>
         <h3>{t('Document')}</h3>
-        <TextField label={t('Name')} value={doc.name} onChange={(v) => patchDoc({ name: v }, 'name')} wide />
+        <CommitTextField label={t('Name')} value={doc.name} allowEmpty={false} onChange={(v) => patchDoc({ name: v }, 'name')} wide />
       </section>
       <section>
         <h3>{t('Label size')}</h3>
@@ -162,7 +162,7 @@ function PagePanel() {
       </section>
       <section>
         <h3>{t('Printing')}</h3>
-        <Toggle label={t('Two-sided (front and back)')} checked={p.sides === 2} onChange={(v) => patchPage({ sides: v ? 2 : 1 })} />
+        <Toggle label={t('Two-sided (front and back)')} checked={p.sides === 2} onChange={(v) => { patchPage({ sides: v ? 2 : 1 }); if (!v) useStore.getState().set({ side: 'front' }); }} />
         <Toggle label={t('White on black')} checked={!!p.invert} onChange={(v) => patchPage({ invert: v })} />
       </section>
       <section>

@@ -119,6 +119,34 @@ export function TextField({ label, value, onChange, multiline, placeholder, wide
   return <Field label={label} wide={wide}>{multiline ? <textarea rows={3} {...props} /> : <input {...props} />}</Field>;
 }
 
+/**
+ * Text input that edits locally and commits on blur/Enter — for fields where every
+ * keystroke would otherwise spend history entries (and can transiently hold invalid
+ * values). Empty text reverts instead of committing when `allowEmpty` is false.
+ */
+export function CommitTextField({ label, value, onChange, wide, placeholder, allowEmpty = true }: {
+  label: string; value: string; onChange: (v: string) => void; wide?: boolean; placeholder?: string; allowEmpty?: boolean;
+}) {
+  const [text, setText] = useState(value);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => { if (!focused) setText(value); }, [value, focused]);
+  const commit = () => {
+    if (!allowEmpty && !text.trim()) { setText(value); return; }
+    if (text !== value) onChange(text);
+  };
+  return (
+    <Field label={label} wide={wide}>
+      <input
+        value={text} placeholder={placeholder}
+        onInput={(e) => setText((e.target as HTMLInputElement).value)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); commit(); }}
+        onKeyDown={(e) => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur(); }}
+      />
+    </Field>
+  );
+}
+
 export function Select<T extends string>({ label, value, options, onChange }: {
   label: string; value: T; options: (T | [T, string])[]; onChange: (v: T) => void;
 }) {

@@ -48,6 +48,7 @@ export async function loadServerFonts(families?: Iterable<string>, force = false
 }
 
 export async function uploadFont(file: File): Promise<string> {
+  if (file.size > 20 * 1024 * 1024) throw new Error('Font file is larger than 20 MB');
   const bytes = new Uint8Array(await file.arrayBuffer());
   let bin = '';
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));

@@ -299,6 +299,9 @@ export const useStore = create<State>((set, get) => {
 // Autosave the working document so a crash or closed tab never loses work.
 let autosaveTimer: ReturnType<typeof setTimeout> | undefined;
 let autosaveWarned = false;
+// Toasts seeded at startup (the autosave-restore warning) get the same auto-dismiss as
+// toasts raised later — otherwise that warning would sit on screen forever.
+for (const t of useStore.getState().toasts) setTimeout(() => useStore.getState().dismiss(t.id), 7000);
 useStore.subscribe((s, prev) => {
   if (s.doc === prev.doc) return;
   clearTimeout(autosaveTimer);

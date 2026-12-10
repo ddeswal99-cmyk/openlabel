@@ -89,6 +89,7 @@ function Designer() {
   const splitKey = (e: KeyboardEvent) => {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
     e.preventDefault();
+    e.stopPropagation(); // the designer would otherwise also nudge the selection
     const w = Math.min(560, Math.max(260, inspW + (e.key === 'ArrowLeft' ? 16 : -16)));
     setInspW(w);
     writeLocal('openlabel:inspw', String(w));
@@ -262,6 +263,7 @@ function TopBar() {
   const s = useStore.getState;
   const fileRef = useRef<HTMLInputElement>(null);
   const [menu, setMenu] = useState<null | 'file' | 'export'>(null);
+  const [nameDraft, setNameDraft] = useState<string | null>(null); // committed on blur/Enter, like CommitTextField
 
   useEffect(() => {
     if (!menu) return;
@@ -317,9 +319,15 @@ function TopBar() {
       </div>
       <div class="doc-title" title={docName}>
         <input
-          class="doc-name" value={docName} aria-label="Document name" spellcheck={false}
-          style={{ width: `${Math.max(6, docName.length + 1)}ch` }}
-          onInput={(e) => s().patchDoc({ name: (e.target as HTMLInputElement).value }, 'name')}
+          class="doc-name" value={nameDraft ?? docName} aria-label="Document name" spellcheck={false}
+          style={{ width: `${Math.max(6, (nameDraft ?? docName).length + 1)}ch` }}
+          onFocus={() => setNameDraft(docName)}
+          onInput={(e) => setNameDraft((e.target as HTMLInputElement).value)}
+          onBlur={() => {
+            if (nameDraft !== null && nameDraft.trim() && nameDraft !== docName) s().patchDoc({ name: nameDraft }, 'name');
+            setNameDraft(null);
+          }}
+          onKeyDown={(e) => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur(); }}
         />
         {dirty && <span class="dot" title="Unsaved changes" />}
       </div>
