@@ -19,11 +19,11 @@ every feature BarTender advertises now has a row, including the ones we do not b
 | 1.3 | Step-by-step document wizards | S–E | ✅ New-label wizard: 21 stock presets (rolls, A4 and Letter sheets with margins/gaps) × 21 templates |
 | 1.4 | 100+ linear & 2D barcode symbologies | S–E | ✅ 55 curated (linear, stacked, 2D, postal, GS1) + any BWIPP encoder name |
 | 1.5 | 50+ shapes and 100+ line-style combinations | S–E | 🟡 16 shapes (incl. star, hexagon, arrow, heart), 4 dash styles, 3 line caps, opacity, plus 26 symbols; not 50+ |
-| 1.6 | Versatile font support (TrueType, printer fonts, font manager) | S–E | ✅ Font manager: upload .ttf/.otf, real family names read from the file, used identically by the designer and the server; system fonts limited to common label families (upload others) |
+| 1.6 | Versatile font support (TrueType, printer fonts, font manager) | S–E | ✅ Font manager: upload .ttf/.otf/.ttc to the server or load a font file locally in the browser, real family names read from the file, used identically by the designer and the server. Printer-resident fonts (Zebra ^A 0/A–H, TSC 0–8, EPL 1–5, incl. TSC .FNT/.EFT emulations) are picker choices drawn approximately on canvas and emitted natively by the ZPL/TSPL/EPL generators (whole-step bitmap magnification; TSPL2-only and uppercase-only fonts refused where they cannot print) |
 | 1.7 | Text formatting & transformation | S–E | ✅ align, bold/italic/underline, color, transform, wrap, shrink-to-fit |
 | 1.8 | Graphic & image support for 70+ formats | S–E | 🟡 PNG, JPEG, GIF, WebP, SVG (what browsers and the renderer decode); not 70+ |
 | 1.9 | Symbols & symbol fonts | S–E | 🟡 26 built-in vector symbols (hazard, handling, recycling, WEEE…); symbol fonts work by uploading the font, no glyph picker |
-| 1.10 | Tables and grids | S–E | ✅ `table` object (header, borders, bindings) |
+| 1.10 | Tables and grids | S–E | ✅ `table` object (header, borders, bindings); double-click a cell on the canvas to edit it in place, click to select it and style just that cell (align, vertical align, font/size, colour, fill, padding) or apply that style to its row/column; per-column widths and per-row heights by weight, table-wide align/vertical/bold/italic defaults — in SVG/PDF/PNG and natively in ZPL/TSPL/EPL (EPL refuses non-left cell alignment) |
 | 1.11 | White-on-black (inverted) printing | S–E | ✅ `invert` on page or object |
 | 1.12 | Two-sided template printing | S–E | ✅ `side: front/back` |
 | 1.13 | Embedded template revision logging | S–E | ✅ Last 50 saves recorded in `metadata.revisions` of the document, plus the last 25 full revisions on the server |

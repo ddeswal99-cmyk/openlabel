@@ -179,6 +179,22 @@ export interface ImageObject extends BaseObject {
   filters?: ImageFilters;
 }
 
+/** Per-cell overrides for a table (keyed "row,column" in TableObject.cellStyles). */
+export interface TableCellStyle {
+  align?: Align;
+  verticalAlign?: VAlign;
+  fontSize?: number;
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+  /** Text colour (_plotter/printers are monochrome; SVG/PDF render it faithfully). */
+  color?: string;
+  /** Cell background fill (''/undefined = table default). */
+  fill?: string;
+  /** Inner padding in mm (falls back to the table padding). */
+  padding?: number;
+}
+
 export interface TableObject extends BaseObject {
   type: 'table';
   columns: number;
@@ -186,6 +202,16 @@ export interface TableObject extends BaseObject {
   cells: string[][];
   fontFamily?: string;
   fontSize?: number;
+  align?: Align;
+  verticalAlign?: VAlign;
+  bold?: boolean;
+  italic?: boolean;
+  /** Relative column widths (positive weights, one per column; missing/short = equal). */
+  columnWidths?: number[];
+  /** Relative row heights (positive weights, one per template row; missing/short = equal). */
+  rowHeights?: number[];
+  /** Per-cell style overrides keyed "row,column" (0-based template indices). */
+  cellStyles?: Record<string, TableCellStyle>;
   border?: string;
   borderWidth?: number;
   /** Body text colour. */

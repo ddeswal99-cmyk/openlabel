@@ -137,12 +137,37 @@ export function bitmapToTsplBitmap(bm: Bitmap1, x: number, y: number, invert = f
 }
 
 /**
- * Rotate a 1-bit bitmap by a multiple of 90° clockwise (SVG/screen direction, y down).
- * Non-cardinal angles return the bitmap unchanged — printer paths refuse those rotations.
+ * Rotate a 1-bit bitmap clockwise (SVG/screen direction, y down) about its centre.
+ * Cardinal angles use an exact index mapping; arbitrary angles use nearest-neighbour
+ * sampling into the rotated bounding box (how a rotated object rasterises for a
+ * 1-bit thermal printer — printer paths allow those rotations only for bitmap objects).
  */
 export function rotateBitmap1(bm: Bitmap1, deg: number): Bitmap1 {
   const r = ((Math.round(deg) % 360) + 360) % 360;
-  if (r === 0 || r % 90 !== 0) return bm;
+  if (r === 0) return bm;
+  if (r % 90 !== 0) {
+    const th = (deg * Math.PI) / 180;
+    const cos = Math.cos(th), sin = Math.sin(th);
+    const width = Math.max(1, Math.ceil(bm.width * Math.abs(cos) + bm.height * Math.abs(sin)));
+    const height = Math.max(1, Math.ceil(bm.width * Math.abs(sin) + bm.height * Math.abs(cos)));
+    const srcRow = Math.ceil(bm.width / 8);
+    const at = (x: number, y: number) => (x < 0 || y < 0 || x >= bm.width || y >= bm.height)
+      ? 0 : (bm.bytes[y * srcRow + (x >> 3)]! >> (7 - (x & 7))) & 1;
+    const scx = (bm.width - 1) / 2, scy = (bm.height - 1) / 2;
+    const tcx = (width - 1) / 2, tcy = (height - 1) / 2;
+    const rowBytes = Math.ceil(width / 8);
+    const bytes = new Uint8Array(rowBytes * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        // Inverse of the clockwise forward map (dx,dy) -> (dx cos − dy sin, dx sin + dy cos).
+        const dx = x - tcx, dy = y - tcy;
+        const sx = Math.round(scx + dx * cos + dy * sin);
+        const sy = Math.round(scy - dx * sin + dy * cos);
+        if (at(sx, sy)) bytes[y * rowBytes + (x >> 3)]! |= 0x80 >> (x & 7);
+      }
+    }
+    return { width, height, bytes };
+  }
   const srcRow = Math.ceil(bm.width / 8);
   const at = (x: number, y: number) => (bm.bytes[y * srcRow + (x >> 3)]! >> (7 - (x & 7))) & 1;
   const width = r === 180 ? bm.width : bm.height;

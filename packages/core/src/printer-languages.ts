@@ -20,6 +20,8 @@ import { getAi } from './gs1.js';
 import { getObjectType, gs1PluginOwner, isBuiltinObjectType, isKnownObjectType, loadedPluginVersion, missingPlugins, pluginIdOf, pluginName } from './registry.js';
 import { getSymbol } from './shapes.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
+import { columnSpans, resolveTableCell, rowSpans, type ResolvedTableCell } from './table.js';
+import { printerFontFor } from './printer-fonts.js';
 import { bitmapToEplGW, bitmapToTsplBitmap, bitmapToZplGF } from './encoders.js';
 
 /** Objects no printer language can draw natively; rasterised to bitmaps by the caller. */
@@ -257,6 +259,23 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
         gaps.push(`${name} (${s.label}) rotation is not supported by ${format.toUpperCase()} MAXICODE`);
       }
     }
+    if (o.type === 'text') {
+      const pf = printerFontFor(o.fontFamily);
+      if (pf) {
+        const pfText = applyTextTransform(interpolate(o.text, ctx), o.transform);
+        if (pf.tspl2Only && format === 'tspl') gaps.push(`${name} uses ${pf.family}, which needs TSPL2 firmware (TSPL v1 has no such font)`);
+        if (pf.uppercaseOnly && format !== 'epl' && /[a-z]/.test(pfText.replace(/\{[^}]*\}/g, ''))) gaps.push(`${name} uses ${pf.family}, an uppercase-only font — lowercase letters cannot be printed in it`);
+      }
+    }
+    if (o.type === 'table') {
+      outer2: for (let r = 0; r < o.rows; r++) for (let c = 0; c < o.columns; c++) {
+        const pf = printerFontFor(resolveTableCell(o, r, c).fontFamily);
+        if (!pf) continue;
+        if (pf.tspl2Only && format === 'tspl') { gaps.push(`${name} cell R${r + 1}C${c + 1} uses ${pf.family}, which needs TSPL2 firmware (TSPL v1 has no such font)`); break outer2; }
+        const raw = o.cells?.[r]?.[c] ?? '';
+        if (pf.uppercaseOnly && format !== 'epl' && /[a-z]/.test(raw.replace(/\{[^}]*\}/g, ''))) { gaps.push(`${name} cell R${r + 1}C${c + 1} uses ${pf.family}, an uppercase-only font — lowercase letters cannot be printed in it`); break outer2; }
+      }
+    }
     if (o.type === 'text' && format === 'epl') {
       // EPL's A command anchors text at its top-left; there is no justification or
       // word-wrap command, so aligned/wrapped text would print in the wrong place.
@@ -277,8 +296,14 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
     if (o.type === 'shape' && (o.shape === 'rect' || o.shape === 'ellipse' || o.shape === 'line') && o.lineStyle && o.lineStyle !== 'solid' && o.stroke !== 'none' && !(needsBitmapFor(o, format) && (options.bitmaps as Record<string, unknown> | undefined)?.[o.id])) {
       gaps.push(`${name} (${o.lineStyle} outline) cannot be drawn by ${format.toUpperCase()}; preset shapes are rasterised with their dashing`);
     }
-    if (o.type === 'shape' && o.shape === 'line' && format === 'zpl' && (o.x2 !== undefined || o.y2 !== undefined)) {
+    if (o.type === 'shape' && o.shape === 'line' && format === 'zpl' && (o.x2 !== undefined || o.y2 !== undefined) && !(zplLineEndpoint(o) && ((o.rotation ?? 0) % 360 + 360) % 360 === 0)) {
       gaps.push(`${name} (line to a custom endpoint) cannot be drawn by ZPL; ^GD only connects box corners`);
+    }
+    if (o.type === 'table' && format === 'epl') {
+      // EPL A-text anchors at its top-left: only left-aligned cells can be placed faithfully.
+      outer: for (let r = 0; r < o.rows; r++) for (let c = 0; c < o.columns; c++) {
+        if (resolveTableCell(o, r, c).align !== 'left') { gaps.push(`${name} (cell alignment) cannot be reproduced by EPL; use ZPL, TSPL2, PDF or PNG`); break outer; }
+      }
     }
     if (o.type === 'shape' && o.shape === 'line' && format !== 'zpl' && o.stroke !== 'none' && (o.x2 !== undefined || o.y2 !== undefined) && ((o.rotation ?? 0) % 360 + 360) % 360 !== 0) {
       gaps.push(`${name} (rotated line to a custom endpoint) cannot be reproduced by ${format.toUpperCase()}`);
@@ -298,7 +323,7 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
       }
     }
     if (needsBitmapFor(o, format) && !bitmapsSupported) gaps.push(`${name} (${o.type}${o.type === 'shape' ? ` ${o.shape}` : ''}) needs a bitmap, which ${format.toUpperCase()} output does not include`);
-    if (typeof o.rotation === 'number' && o.rotation % 90 !== 0) gaps.push(`${name} has rotation ${o.rotation}°; ${format.toUpperCase()} supports only multiples of 90°`);
+    if (typeof o.rotation === 'number' && o.rotation % 90 !== 0 && !(bitmapsSupported && needsBitmapFor(o, format))) gaps.push(`${name} has rotation ${o.rotation}°; ${format.toUpperCase()} supports only multiples of 90° (bitmap objects are rasterised rotated)`);
   }
   return gaps;
 }
@@ -314,6 +339,44 @@ const geo = (o: LabelObject, dpi: number) => ({
   x: dots(toMm(o.x, o.unit), dpi), y: dots(toMm(o.y, o.unit), dpi),
   w: dots(toMm(o.width, o.unit), dpi), h: dots(toMm(o.height, o.unit), dpi),
 });
+
+/** ZPL ^GD orientation when the line's endpoints are its box corners, else undefined. */
+function zplLineEndpoint(o: LabelObject): 'R' | 'L' | undefined {
+  if (o.type !== 'shape' || o.shape !== 'line' || (o.x2 === undefined && o.y2 === undefined)) return undefined;
+  const x = toMm(o.x, o.unit), y = toMm(o.y, o.unit);
+  const x2 = o.x2 !== undefined ? toMm(o.x2, o.unit) : x + toMm(o.width, o.unit);
+  const y2 = o.y2 !== undefined ? toMm(o.y2, o.unit) : y + toMm(o.height, o.unit);
+  const w = toMm(o.width, o.unit), h = toMm(o.height, o.unit);
+  const corners = Math.abs(Math.abs(x2 - x) - w) < 0.01 && Math.abs(Math.abs(y2 - y) - h) < 0.01;
+  if (!corners) return undefined;
+  return (x2 - x) * (y2 - y) >= 0 ? 'R' : 'L';
+}
+
+interface TableDrawRow { source: number; y: number; h: number }
+/** Drawing rows of a table in dots relative to the box top: template rows by weight, then
+ *  (for repeat=records) one row per record at the last template row's height. */
+function tableDrawRows(o: import('./types.js').TableObject, h: number, repeatCount: number | null): TableDrawRow[] {
+  const spans = rowSpans(o);
+  const rows: TableDrawRow[] = [];
+  const dot = (i: number) => Math.round(spans[i]![0] * h);
+  const heightOf = (i: number) => Math.max(1, Math.round(spans[i]![1] * h) - dot(i));
+  const tpl = o.rows - 1;
+  if (!repeatCount) return spans.map((_, r) => ({ source: r, y: dot(r), h: heightOf(r) }));
+  for (let r = 0; r < tpl; r++) rows.push({ source: r, y: dot(r), h: heightOf(r) });
+  const lastH = heightOf(tpl);
+  for (let k = 0; k < repeatCount; k++) rows.push({ source: tpl, y: dot(tpl) + k * lastH, h: lastH });
+  return rows;
+}
+/** Column rects in dots relative to the box left (cumulative rounding tiles exactly). */
+function tableCols(o: import('./types.js').TableObject, w: number): { x: number; w: number }[] {
+  return columnSpans(o).map(([a, b]) => ({ x: Math.round(a * w), w: Math.max(1, Math.round(b * w) - Math.round(a * w)) }));
+}
+/** Vertical start (dots from the cell top) of a text block of `blockH` in a cell of `ch`. */
+function cellTextY(va: ResolvedTableCell['verticalAlign'], ch: number, blockH: number, pad: number): number {
+  if (va === 'top') return pad;
+  if (va === 'bottom') return Math.max(0, ch - pad - blockH);
+  return Math.max(0, Math.round((ch - blockH) / 2));
+}
 
 /**
  * Native linear-barcode placement matching the designer: the canvas scales the encoded
@@ -354,6 +417,13 @@ export function bitmapPadDots(o: LabelObject, dpi: number): number {
 
 /** Top-left for a rasterised object: cardinal rotations keep the box centre, swapping w/h at 90°/270°. */
 function bitmapAt(o: LabelObject, x: number, y: number, w: number, h: number, dpi = 203, bm?: Bitmap1, allowNegative = false): [number, number] {
+  const r = ((o.rotation ?? 0) % 360 + 360) % 360;
+  if (r % 90 !== 0 && bm) {
+    // Arbitrary rotation: the bitmap is the rotated bounding box (pad included), centred
+    // on the object's centre — place by centre, not by the unrotated box corner.
+    const bx = Math.round(x + w / 2 - bm.width / 2), by = Math.round(y + h / 2 - bm.height / 2);
+    return allowNegative ? [bx, by] : [Math.max(0, bx), Math.max(0, by)];
+  }
   const [bx, by] = rotBox(o, x, y, w, h);
   const pad = bm?.pad ?? 0;
   // ZPL accepts a negative ^FO origin (the printer clips), so a padded bitmap at the
@@ -370,6 +440,32 @@ function applyTextTransform(s: string, mode: TextObject['transform']): string {
     case 'sentence': return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
     default: return s;
   }
+}
+
+/** `^A<id><rot>,h,w` for a font family at wanted height `fh` dots: a chosen bitmap font
+ *  snaps to a whole multiple (1-10x) of its matrix; the scalable font 0 (and any font the
+ *  language has no resident equivalent for) takes the exact size. */
+function zplFontStr(family: string | undefined, fh: number, rot: string): string {
+  const def = printerFontFor(family);
+  if (def?.zplId && def.zplId !== '0' && def.zplBase) {
+    const mag = Math.min(10, Math.max(1, Math.round(fh / def.zplBase[0])));
+    return `^A${def.zplId}${rot},${def.zplBase[0] * mag},${def.zplBase[1] * mag}`;
+  }
+  return `^A0${rot},${fh},${fh}`;
+}
+
+/** TSPL font selection: resident/emulated font id + magnification + resulting glyph height
+ *  in dots. Font "0" is sized in points (its mult params are points, not multipliers).
+ *  Without a printer font this is the established default: font "3" at want/24. */
+function tsplFontSel(family: string | undefined, wantDots: number, sizePt: number): { id: string; mult: number; glyphH: number } {
+  const def = printerFontFor(family);
+  if (def?.tsplId === '0') return { id: '0', mult: Math.max(1, Math.round(sizePt)), glyphH: Math.max(1, wantDots) };
+  if (def?.tsplId && def.tsplBaseH) {
+    const mult = Math.min(10, Math.max(1, Math.round(wantDots / def.tsplBaseH)));
+    return { id: def.tsplId, mult, glyphH: def.tsplBaseH * mult };
+  }
+  const mult = Math.max(1, Math.min(10, Math.round(wantDots / 24)));
+  return { id: '3', mult, glyphH: 24 * mult };
 }
 
 /** Extra top offset so a text block anchors like the SVG renderer (verticalAlign defaults to middle there). */
@@ -639,9 +735,9 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
           if (o.wrap || just !== 'L' || lines > 1) {
             const maxLines = o.wrap ? Math.max(lines, Math.floor(h / pitch)) : lines;
             const lineSpace = Math.round(fh * (lh - 1));
-            out.push(`^FO${x},${y + dy}${reverse}^A0${zplRot(o.rotation)},${fh},${fh}^FB${w},${maxLines},${lineSpace},${just},0^FH^FD${textLines.map((l) => zplText(l)).join('\\&')}^FS`);
+            out.push(`^FO${x},${y + dy}${reverse}${zplFontStr(o.fontFamily, fh, zplRot(o.rotation))}^FB${w},${maxLines},${lineSpace},${just},0^FH^FD${textLines.map((l) => zplText(l)).join('\\&')}^FS`);
           } else {
-            out.push(`^FO${x},${y + dy}${reverse}^A0${zplRot(o.rotation)},${fh},${fh}^FH^FD${zplText(textLines[0] ?? '')}^FS`);
+            out.push(`^FO${x},${y + dy}${reverse}${zplFontStr(o.fontFamily, fh, zplRot(o.rotation))}^FH^FD${zplText(textLines[0] ?? '')}^FS`);
           }
           break;
         }
@@ -668,33 +764,51 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
           if (o.shape === 'rect') out.push(`^FO${rx},${ry}${reverse}^GB${rw},${rh},${fillAll ? Math.min(rw, rh) : t},B,${rIdx}^FS`);
           else if (o.shape === 'ellipse') out.push(`^FO${rx},${ry}${reverse}^GE${rw},${rh},${fillAll ? Math.min(rw, rh) : t},B^FS`);
           else if (o.shape === 'line') {
+            const gd = zplLineEndpoint(o) ?? 'R';
             if (rw <= t) out.push(`^FO${rx},${ry}${reverse}^GB${t},${Math.max(t, rh)},${t}^FS`);
             else if (rh <= t) out.push(`^FO${rx},${ry}${reverse}^GB${Math.max(t, rw)},${t},${t}^FS`);
             // ^GD orientation R connects top-left to bottom-right (the SVG slope); L is the mirror.
-            else out.push(`^FO${rx},${ry}${reverse}^GD${rw},${rh},${t},B,R^FS`);
+            // A custom endpoint may start at any corner: the field origin is the bbox top-left.
+            else {
+              const ex = o.x2 !== undefined ? dx + dots(toMm(o.x2, o.unit), dpi) : x + w;
+              const ey = o.y2 !== undefined ? dy + dots(toMm(o.y2, o.unit), dpi) : y + h;
+              const hasCustom = o.x2 !== undefined || o.y2 !== undefined;
+              out.push(`^FO${hasCustom ? Math.min(rx, ex) : rx},${hasCustom ? Math.min(ry, ey) : ry}${reverse}^GD${rw},${rh},${t},B,${gd}^FS`);
+            }
           } else out.push(`^FO${rx},${ry}${reverse}^GB${rw},${rh},${t}^FS`);
           break;
         }
         case 'table': {
           const t = Math.max(1, dots(o.borderWidth ?? 0.2, dpi));
-          const pad = dots(o.padding ?? 1, dpi);
-          const fh = dots(((o.fontSize ?? 8) * 25.4) / 72, dpi);
           const repeat = o.repeat === 'records' && ctx.records?.length ? ctx.records.slice(0, o.maxRows ?? 200) : null;
           const tpl = o.rows - 1;
-          for (let r = 0; r < (repeat ? tpl + repeat.length : o.rows); r++) {
-            const inRepeat = !!repeat && r >= tpl;
-            const rowCtx = inRepeat ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat![r - tpl]! }, index: r - tpl } : ctx;
-            // Cumulative rounding: cells tile the full box width/height exactly.
-            const cy = y + Math.round((r * h) / o.rows), ch = Math.max(1, Math.round(((r + 1) * h) / o.rows) - Math.round((r * h) / o.rows));
-            const isHeader = !!o.header && r === 0;
+          const drawRows = tableDrawRows(o, h, repeat ? repeat.length : null);
+          const cols = tableCols(o, w);
+          drawRows.forEach((row, ri) => {
+            const inRepeat = !!repeat && ri >= tpl;
+            const rowCtx = inRepeat ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat![ri - tpl]! }, index: ri - tpl } : ctx;
+            const cy = y + row.y, ch = row.h;
             for (let c = 0; c < o.columns; c++) {
-              const cx = x + Math.round((c * w) / o.columns), cw = Math.max(1, Math.round(((c + 1) * w) / o.columns) - Math.round((c * w) / o.columns));
-              if (isHeader && o.headerFill) out.push(`^FO${cx},${cy}^GB${cw},${ch},${ch}^FS`);
+              const cell = resolveTableCell(o, row.source, c);
+              const cx = x + cols[c]!.x, cw = cols[c]!.w;
+              if (cell.fill) out.push(`^FO${cx},${cy}^GB${cw},${ch},${ch}^FS`);
               out.push(`^FO${cx},${cy}^GB${cw + t},${ch + t},${t}^FS`);
-              const v = interpolate(o.cells?.[inRepeat ? tpl : r]?.[c] ?? '', rowCtx);
-              if (v) out.push(`^FO${cx + pad},${cy + Math.max(0, Math.round((ch - fh) / 2))}${isHeader && o.headerFill ? '^FR' : reverse}^A0N,${fh},${fh}^FH^FD${zplText(v)}^FS`);
+              const v = interpolate(o.cells?.[row.source]?.[c] ?? '', rowCtx);
+              if (!v) continue;
+              const fh = dots((cell.fontSize * 25.4) / 72, dpi);
+              const pad = dots(cell.padding ?? o.padding ?? 1, dpi);
+              const lines = v.split(/\r?\n/);
+              const pitch = Math.max(1, Math.round(fh * 1.2));
+              const ty = cy + cellTextY(cell.verticalAlign, ch, lines.length * pitch, pad);
+              const rev = cell.fill ? '^FR' : reverse;
+              const just = cell.align === 'center' ? 'C' : cell.align === 'right' ? 'R' : 'L';
+              lines.forEach((line, li) => {
+                const fx = just === 'L' ? cx + pad : cx;
+                const fw = Math.max(1, just === 'L' ? cw - pad : cw);
+                out.push(`^FO${fx},${ty + li * pitch}${rev}${zplFontStr(cell.fontFamily, fh, 'N')}^FB${fw},1,0,${just},0^FH^FD${zplText(line)}^FS`);
+              });
             }
-          }
+          });
           break;
         }
         default: break;
@@ -753,7 +867,7 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
       if (o.type === 'text') {
         // White-on-black = reverse flag.
         const want = dots(((o.fontSize ?? 10) * 25.4) / 72, dpi);
-        const font = eplFont(o.fontSize ?? 10, dpi);
+        const font = printerFontFor(o.fontFamily)?.eplId ?? eplFont(o.fontSize ?? 10, dpi);
         const reverse = (pageInvert !== !!o.invert) ? 'R' : 'N';
         const pitch = Math.round(want * (o.lineHeight ?? 1.2));
         const lines = applyTextTransform(interpolate(o.text, ctx), o.transform).split(/\r?\n/);
@@ -804,27 +918,36 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         else if (fillAll) out.push(shapeInvert ? `LW${rx},${ry},${rw},${rh}` : `LO${rx},${ry},${rw},${rh}`);
         else out.push(`X${rx},${ry},${t},${rx + rw},${ry + rh}`);
       } else if (o.type === 'table') {
-        // One `X` box per cell, text centred in the cell — mirrors the ZPL table layout.
+        // One `X` box per cell, text in the cell — mirrors the ZPL table layout.
+        // (EPL text only anchors top-left; non-left alignment is refused in printerLanguageGaps.)
         const t = Math.max(1, dots(o.borderWidth ?? 0.2, dpi));
-        const pad = dots(o.padding ?? 1, dpi);
-        const want = dots(((o.fontSize ?? 8) * 25.4) / 72, dpi);
-        const font = eplFont(o.fontSize ?? 8, dpi);
         const reverse = (pageInvert !== !!o.invert) ? 'R' : 'N';
         const repeat = o.repeat === 'records' && ctx.records?.length ? ctx.records.slice(0, o.maxRows ?? 200) : null;
         const tpl = o.rows - 1;
-        for (let row = 0; row < (repeat ? tpl + repeat.length : o.rows); row++) {
-          const inRepeat = !!repeat && row >= tpl;
-          const rowCtx = inRepeat ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat![row - tpl]! }, index: row - tpl } : ctx;
-          const cy = y + Math.round((row * h) / o.rows), ch = Math.max(1, Math.round(((row + 1) * h) / o.rows) - Math.round((row * h) / o.rows));
-          const isHeader = !!o.header && row === 0;
+        const drawRows = tableDrawRows(o, h, repeat ? repeat.length : null);
+        const cols = tableCols(o, w);
+        drawRows.forEach((row, ri) => {
+          const inRepeat = !!repeat && ri >= tpl;
+          const rowCtx = inRepeat ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat![ri - tpl]! }, index: ri - tpl } : ctx;
+          const cy = y + row.y, ch = row.h;
           for (let c = 0; c < o.columns; c++) {
-            const cx = x + Math.round((c * w) / o.columns), cw = Math.max(1, Math.round(((c + 1) * w) / o.columns) - Math.round((c * w) / o.columns));
-            if (isHeader && o.headerFill) out.push(`LO${cx},${cy},${cw},${ch}`);
+            const cell = resolveTableCell(o, row.source, c);
+            const cx = x + cols[c]!.x, cw = cols[c]!.w;
+            if (cell.fill) out.push(`LO${cx},${cy},${cw},${ch}`);
             out.push(`X${cx},${cy},${t},${cx + cw + t},${cy + ch + t}`);
-            const v = interpolate(o.cells?.[inRepeat ? tpl : row]?.[c] ?? '', rowCtx);
-            if (v) out.push(`A${cx + pad},${cy + Math.max(0, Math.round((ch - want) / 2))},0,${font},1,1,${isHeader && o.headerFill ? 'R' : reverse},${eplQuote(v)}`);
+            const v = interpolate(o.cells?.[row.source]?.[c] ?? '', rowCtx);
+            if (!v) continue;
+            const want = dots((cell.fontSize * 25.4) / 72, dpi);
+            const font = printerFontFor(cell.fontFamily)?.eplId ?? eplFont(cell.fontSize, dpi);
+            const pad = dots(cell.padding ?? o.padding ?? 1, dpi);
+            const lines = v.split(/\r?\n/);
+            const pitch = Math.max(1, Math.round(want * 1.2));
+            const ty = cy + cellTextY(cell.verticalAlign, ch, lines.length * pitch, pad);
+            lines.forEach((line, li) => {
+              out.push(`A${cx + pad},${ty + li * pitch},0,${font},1,1,${cell.fill ? 'R' : reverse},${eplQuote(line)}`);
+            });
           }
-        }
+        });
       }
     }
   }
@@ -895,15 +1018,15 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
       if (bm) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, bm); out.push(bitmapToTsplBitmap(bm, bx, by, !!o.invert)); continue; }
       if (o.type === 'text') {
         const want = dots(((o.fontSize ?? 10) * 25.4) / 72, dpi);
-        const m = Math.max(1, Math.min(10, Math.round(want / 24)));
+        const sel = tsplFontSel(o.fontFamily, want, o.fontSize ?? 10);
         const lh = o.lineHeight ?? 1.2;
         const text = applyTextTransform(interpolate(o.text, ctx), o.transform);
         if (o.wrap || o.shrinkToFit) {
           // BLOCK wraps inside the box: [space,]align,]fit — space is extra dots between lines.
-          const space = Math.round(24 * m * (lh - 1));
+          const space = Math.round(sel.glyphH * (lh - 1));
           const align = o.align === 'center' ? 2 : o.align === 'right' ? 3 : 1;
           const content = utf8ByteString(`"${text.split(/\r?\n/).map(tsplEscape).join('\\[L]')}"`);
-          out.push(`BLOCK ${x},${y},${w},${h},"3",${rot},${m},${m},${space},${align},${o.shrinkToFit ? 1 : 0},${content}`);
+          out.push(`BLOCK ${x},${y},${w},${h},"${sel.id}",${rot},${sel.mult},${sel.mult},${space},${align},${o.shrinkToFit ? 1 : 0},${content}`);
         } else {
           // TEXT alignment (manual: 1 left, 2 centre, 3 right) anchors on the reference point,
           // so centre/right anchor on the box centre/right edge. Skipped at 90°/270°.
@@ -911,11 +1034,11 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
           const righted = rot % 180 === 0 && o.align === 'right';
           const tx = centred ? x + Math.round(w / 2) : righted ? x + w : x;
           const suffix = centred ? ',2' : righted ? ',3' : '';
-          const pitch = Math.round(24 * m * lh);
+          const pitch = Math.round(sel.glyphH * lh);
           const textLines = text.split(/\r?\n/);
-          const dy = rot % 180 === 0 ? textBlockDy(o, (textLines.length - 1) * pitch + 24 * m, h) : 0;
+          const dy = rot % 180 === 0 ? textBlockDy(o, (textLines.length - 1) * pitch + sel.glyphH, h) : 0;
           textLines.forEach((line, i) => {
-            out.push(`TEXT ${tx},${y + dy + i * pitch},"3",${rot},${m},${m}${suffix},${tsplQuote(line)}`);
+            out.push(`TEXT ${tx},${y + dy + i * pitch},"${sel.id}",${rot},${sel.mult},${sel.mult}${suffix},${tsplQuote(line)}`);
           });
         }
         if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
@@ -994,27 +1117,38 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
       } else if (o.type === 'table') {
         // One `BOX` per cell with its text — mirrors the ZPL table layout.
         const t = Math.max(1, dots(o.borderWidth ?? 0.2, dpi));
-        const pad = dots(o.padding ?? 1, dpi);
-        const want = dots(((o.fontSize ?? 8) * 25.4) / 72, dpi);
-        const m = Math.max(1, Math.min(10, Math.round(want / 24)));
         const repeat = o.repeat === 'records' && ctx.records?.length ? ctx.records.slice(0, o.maxRows ?? 200) : null;
         const tpl = o.rows - 1;
-        for (let row = 0; row < (repeat ? tpl + repeat.length : o.rows); row++) {
-          const inRepeat = !!repeat && row >= tpl;
-          const rowCtx = inRepeat ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat![row - tpl]! }, index: row - tpl } : ctx;
-          const cy = y + Math.round((row * h) / o.rows), ch = Math.max(1, Math.round(((row + 1) * h) / o.rows) - Math.round((row * h) / o.rows));
-          const isHeader = !!o.header && row === 0;
+        const drawRows = tableDrawRows(o, h, repeat ? repeat.length : null);
+        const cols = tableCols(o, w);
+        drawRows.forEach((row, ri) => {
+          const inRepeat = !!repeat && ri >= tpl;
+          const rowCtx = inRepeat ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat![ri - tpl]! }, index: ri - tpl } : ctx;
+          const cy = y + row.y, ch = row.h;
           for (let c = 0; c < o.columns; c++) {
-            const cx = x + Math.round((c * w) / o.columns), cw = Math.max(1, Math.round(((c + 1) * w) / o.columns) - Math.round((c * w) / o.columns));
+            const cell = resolveTableCell(o, row.source, c);
+            const cx = x + cols[c]!.x, cw = cols[c]!.w;
             // No BAR fill first: TEXT draws black glyphs, then REVERSE flips the finished
             // cell (glyphs included) to white-on-black. Filling first would flip the
             // glyphs back to white-on-white and the header would print blank.
             out.push(`BOX ${cx},${cy},${cx + cw + t},${cy + ch + t},${t}`);
-            const v = interpolate(o.cells?.[inRepeat ? tpl : row]?.[c] ?? '', rowCtx);
-            if (v) out.push(`TEXT ${cx + pad},${cy + Math.max(0, Math.round((ch - want) / 2))},"3",0,${m},${m},${tsplQuote(v)}`);
-            if (isHeader && o.headerFill) out.push(`REVERSE ${cx},${cy},${cw},${ch}`);
+            const v = interpolate(o.cells?.[row.source]?.[c] ?? '', rowCtx);
+            if (v) {
+              const want = dots((cell.fontSize * 25.4) / 72, dpi);
+              const sel = tsplFontSel(cell.fontFamily, want, cell.fontSize);
+              const pad = dots(cell.padding ?? o.padding ?? 1, dpi);
+              const lines = v.split(/\r?\n/);
+              const pitch = Math.round(sel.glyphH * 1.2);
+              const ty = cy + cellTextY(cell.verticalAlign, ch, lines.length * pitch, pad);
+              const tx = cell.align === 'center' ? cx + Math.round(cw / 2) : cell.align === 'right' ? cx + cw - pad : cx + pad;
+              const suffix = cell.align === 'center' ? ',2' : cell.align === 'right' ? ',3' : '';
+              lines.forEach((line, li) => {
+                out.push(`TEXT ${tx},${ty + li * pitch},"${sel.id}",0,${sel.mult},${sel.mult}${suffix},${tsplQuote(line)}`);
+              });
+            }
+            if (cell.fill) out.push(`REVERSE ${cx},${cy},${cw},${ch}`);
           }
-        }
+        });
       }
     }
   }

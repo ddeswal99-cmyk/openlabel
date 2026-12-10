@@ -10,6 +10,8 @@ import { resolveSymbology } from './symbologies.js';
 import { applyInvert, parseColor } from './colors.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { getObjectType, loadedPluginVersion, pluginIdOf, type ObjectRenderEnv } from './registry.js';
+import { columnSpans, resolveTableCell, rowSpans } from './table.js';
+import { canvasFontFamily } from './printer-fonts.js';
 
 const esc = (s: string): string => String(s ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -108,7 +110,7 @@ function textNode(o: TextObject, b: Box, s: Scale, ctx: InterpolateContext, page
   const spans = lines.map((line, i) =>
     `<tspan x="${num(x)}" y="${num(y0 + i * lh)}">${esc(line)}</tspan>`).join('');
   const attrs = [
-    `fill="${fill}"`, `font-family="${esc(o.fontFamily ?? 'Arial, Helvetica, sans-serif')}"`,
+    `fill="${fill}"`, `font-family="${esc(o.fontFamily ? canvasFontFamily(o.fontFamily) : 'Arial, Helvetica, sans-serif')}"`,
     `font-size="${num(sizePx)}"`, `font-weight="${o.bold ? 700 : 400}"`,
     o.italic ? 'font-style="italic"' : '', `text-anchor="${anchor}"`,
     o.underline ? 'text-decoration="underline"' : '',
@@ -353,34 +355,52 @@ function contrastText(bg: string): string {
 }
 
 function tableNode(o: TableObject, b: Box, s: Scale, ctx: InterpolateContext, pageInvert: boolean): string {
-  const cw = b.w / o.columns;
-  const ch = b.h / o.rows;
+  // Column widths / row heights are relative weights (see table.ts); repeated rows keep the
+  // last template row's height and continue below the box, as before.
+  const cols = columnSpans(o);
+  const rows = rowSpans(o);
+  const templateRow = o.rows - 1;
   // A repeating table draws the last template row once per record.
   const repeat = o.repeat === 'records' && ctx.records?.length ? ctx.records.slice(0, o.maxRows ?? 200) : null;
-  const templateRow = o.rows - 1;
   const totalRows = repeat ? templateRow + repeat.length : o.rows;
-  const pad = s.mm(o.padding ?? 1);
+  const lastRowH = rows[templateRow] ? (rows[templateRow]![1] - rows[templateRow]![0]) * b.h : b.h / Math.max(1, o.rows);
   const invert = pageInvert !== !!o.invert;
   const border = applyInvert(o.border, invert);
-  const bodyColor = applyInvert(o.color, invert);
-  const headerFill = o.headerFill ? applyInvert(o.headerFill, invert) : 'none';
-  const headerColor = o.headerColor ? applyInvert(o.headerColor, invert)
-    : headerFill !== 'none' ? contrastText(headerFill) : bodyColor;
-  const fs = s.pt(o.fontSize ?? 8);
   const bw = s.mm(o.borderWidth ?? 0.2);
   const out: string[] = [];
+  const rowY = (r: number): [number, number] => {
+    if (r < rows.length) return [b.y + rows[r]![0] * b.h, (rows[r]![1] - rows[r]![0]) * b.h];
+    const y = b.y + b.h + (r - rows.length) * lastRowH;
+    return [y, lastRowH];
+  };
   for (let r = 0; r < totalRows; r++) {
-    const isHeader = !!o.header && r === 0;
     const rowCtx: InterpolateContext = repeat && r >= templateRow
       ? { ...ctx, record: { ...(ctx.defaults ?? {}), ...repeat[r - templateRow]! }, index: r - templateRow }
       : ctx;
     const source = repeat && r >= templateRow ? templateRow : r;
+    const [y, ch] = rowY(r);
     for (let c = 0; c < o.columns; c++) {
-      const x = b.x + c * cw;
-      const y = b.y + r * ch;
-      out.push(`<rect x="${num(x)}" y="${num(y)}" width="${num(cw)}" height="${num(ch)}" fill="${isHeader ? headerFill : 'none'}" stroke="${border}" stroke-width="${num(bw)}"/>`);
+      const cell = resolveTableCell(o, source, c);
+      const x = b.x + cols[c]![0] * b.w;
+      const cw = (cols[c]![1] - cols[c]![0]) * b.w;
+      const fill = cell.fill ? applyInvert(cell.fill, invert) : 'none';
+      out.push(`<rect x="${num(x)}" y="${num(y)}" width="${num(cw)}" height="${num(ch)}" fill="${fill}" stroke="${border}" stroke-width="${num(bw)}"/>`);
       const value = interpolate(o.cells?.[source]?.[c] ?? '', rowCtx);
-      if (value) out.push(`<text x="${num(x + pad)}" y="${num(y + ch / 2 + fs * 0.35)}" font-size="${num(fs)}" font-family="${esc(o.fontFamily ?? 'Arial')}" fill="${isHeader ? headerColor : bodyColor}" font-weight="${isHeader ? 700 : 400}">${esc(value)}</text>`);
+      if (!value) continue;
+      const fs = s.pt(cell.fontSize);
+      const pad = s.mm(cell.padding ?? o.padding ?? 1);
+      const textColor = cell.color ? applyInvert(cell.color, invert)
+        : fill !== 'none' ? contrastText(fill) : applyInvert(o.color, invert);
+      const anchor = cell.align === 'center' ? 'middle' : cell.align === 'right' ? 'end' : 'start';
+      const tx = anchor === 'middle' ? x + cw / 2 : anchor === 'end' ? x + cw - pad : x + pad;
+      const lines = value.split(/\r?\n/);
+      const lh = fs * 1.2;
+      const span = (lines.length - 1) * lh;
+      const ty = cell.verticalAlign === 'top' ? y + pad + fs * 0.8
+        : cell.verticalAlign === 'bottom' ? y + ch - pad - span
+          : y + ch / 2 + fs * 0.35 - span / 2;
+      const tspans = lines.map((line, i) => `<tspan x="${num(tx)}" y="${num(ty + i * lh)}">${esc(line)}</tspan>`).join('');
+      out.push(`<text font-size="${num(fs)}" font-family="${esc(canvasFontFamily(cell.fontFamily))}" fill="${textColor}" font-weight="${cell.bold ? 700 : 400}"${cell.italic ? ' font-style="italic"' : ''} text-anchor="${anchor}">${tspans}</text>`);
     }
   }
   return out.join('');

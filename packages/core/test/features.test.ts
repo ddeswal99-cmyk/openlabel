@@ -67,7 +67,7 @@ describe('repeating (database-sourced) tables', () => {
   it('draws one row per record under the header', () => {
     const records = [{ sku: 'A', qty: 1 }, { sku: 'B', qty: 2 }, { sku: 'C', qty: 3 }];
     const svg = renderSVG(docWith(table), { record: records[0], records });
-    for (const v of ['SKU', 'A', 'B', 'C']) expect(svg).toContain(`>${v}</text>`);
+    for (const v of ['SKU', 'A', 'B', 'C']) expect(svg).toContain(`>${v}</tspan>`);
     expect(svg.match(/<rect /g)!.length).toBeGreaterThanOrEqual(1 + 4 * 2); // background + (1 header + 3 rows) × 2 cols
   });
   it('is emitted per record in ZPL too', () => {

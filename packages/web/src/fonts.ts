@@ -1,9 +1,21 @@
+import { PRINTER_FONTS } from '@openlabel/core';
 import { api, storedToken, useStore } from './store';
 
 export interface ServerFont { family: string; custom: boolean; file?: string }
 
-/** Families offered in the font picker, in addition to whatever the server reports. */
-export const COMMON_FONTS = ['Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans', 'Noto Sans', 'Roboto', 'Courier New', 'Liberation Mono', 'DejaVu Sans Mono', 'Times New Roman', 'Liberation Serif', 'Verdana', 'Georgia'];
+/** Families offered in the font picker, in addition to whatever the server reports.
+ *  These are suggestions only — the picker accepts any family name, and a font installed
+ *  on the user's machine (or uploaded to the server) renders in the designer. */
+export const COMMON_FONTS = [
+  'Arial', 'Arial Narrow', 'Helvetica', 'Helvetica Neue', 'Inter', 'Roboto', 'Roboto Condensed',
+  'Open Sans', 'Lato', 'Montserrat', 'Ubuntu', 'Segoe UI', 'Calibri', 'Aptos', 'Verdana', 'Tahoma',
+  'Trebuchet MS', 'Liberation Sans', 'Liberation Sans Narrow', 'DejaVu Sans', 'Noto Sans', 'Fira Sans',
+  'Courier New', 'Consolas', 'Menlo', 'Monaco', 'Liberation Mono', 'DejaVu Sans Mono', 'Noto Sans Mono',
+  'Times New Roman', 'Georgia', 'Cambria', 'Liberation Serif', 'DejaVu Serif', 'Noto Serif',
+  // Printer-resident fonts (firmware): drawn approximately on canvas, emitted natively
+  // by the ZPL/TSPL/EPL generators (see packages/core/src/printer-fonts.ts).
+  ...PRINTER_FONTS.map((f) => f.family),
+];
 
 let loaded = new Set<string>();
 const faces = new Map<string, FontFace>();
@@ -74,6 +86,61 @@ export async function loadServerFonts(families?: Iterable<string>, force = false
   const fonts = await fetchServerFonts(force);
   await ensureFontFaces(families);
   return fonts;
+}
+
+/** Read the family name (name ID 16, else 1) from a TTF/OTF/TTC buffer (WOFF has its
+ *  name table compressed — the caller falls back to the file name for those). */
+export function fontFamilyOfBytes(data: Uint8Array): string | undefined {
+  try {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const tag = (o: number) => String.fromCharCode(data[o]!, data[o + 1]!, data[o + 2]!, data[o + 3]!);
+    let base = 0;
+    if (data.length > 12 && tag(0) === 'ttcf') base = dv.getUint32(12);
+    if (!['\x00\x01\x00\x00', 'OTTO', 'true', 'typ1'].includes(tag(base))) return undefined;
+    const tables = dv.getUint16(base + 4);
+    for (let i = 0; i < tables; i++) {
+      const rec = base + 12 + i * 16;
+      if (tag(rec) !== 'name') continue;
+      const off = dv.getUint32(rec + 8);
+      const count = dv.getUint16(off + 2), strings = off + dv.getUint16(off + 4);
+      let best: { id: number; text: string } | undefined;
+      for (let n = 0; n < count; n++) {
+        const r = off + 6 + n * 12;
+        const platform = dv.getUint16(r), id = dv.getUint16(r + 6), len = dv.getUint16(r + 8), so = dv.getUint16(r + 10);
+        if (id !== 1 && id !== 16) continue;
+        const raw = data.subarray(strings + so, strings + so + len);
+        const text = platform === 3 || platform === 0 ? new TextDecoder('utf-16be').decode(raw) : new TextDecoder('latin1').decode(raw);
+        if (!text) continue;
+        if (!best || (id === 16 && best.id === 1) || (id === best.id && platform === 3)) best = { id, text };
+      }
+      return best?.text;
+    }
+  } catch { /* malformed font */ }
+  return undefined;
+}
+
+const localFaceUrls = new Map<string, string>();
+
+/**
+ * Load a font file from the user's own computer into THIS browser only (no upload):
+ * any format the browser's FontFace supports (TTF/OTF/WOFF/WOFF2/TTC). The document
+ * stores the family name; upload the same file to the server (the picker's upload
+ * button) if other people/printers must render it identically.
+ */
+export async function loadLocalFont(file: File): Promise<string> {
+  if (file.size > 20 * 1024 * 1024) throw new Error('Font file is larger than 20 MB');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const family = fontFamilyOfBytes(bytes) ?? file.name.replace(/\.(ttf|otf|ttc|woff2?)$/i, '').replace(/[-_]+/g, ' ').trim() ?? 'Local font';
+  if (!family) throw new Error(`Could not read a family name from ${file.name}`);
+  const url = URL.createObjectURL(file);
+  const face = new FontFace(family, `url(${url})`);
+  const loadedFace = await face.load();
+  document.fonts.add(loadedFace);
+  const prior = localFaceUrls.get(family);
+  if (prior) URL.revokeObjectURL(prior);
+  localFaceUrls.set(family, url);
+  useStore.getState().toast(`Font “${family}” loaded in this browser (upload it to the server to share it)`, 'success');
+  return family;
 }
 
 export async function uploadFont(file: File): Promise<string> {

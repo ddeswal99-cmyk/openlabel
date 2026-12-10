@@ -991,10 +991,10 @@ export function buildServer(options: ServerOptions = {}) {
 
   // --- fonts ----------------------------------------------------------------------------------
   app.get('/api/fonts', async () => listFonts(fontsDir).map(({ family, custom, file }) => ({ family, custom, ...(custom ? { file: file.split(/[\\/]/).pop() } : {}) })));
-  app.get('/api/fonts/files', async () => readdirSync(fontsDir).filter((f) => /\.(ttf|otf)$/i.test(f)));
+  app.get('/api/fonts/files', async () => readdirSync(fontsDir).filter((f) => /\.(ttf|otf|ttc)$/i.test(f)));
   app.get('/api/fonts/file/:name', async (req, reply) => {
     const name = (req.params as { name: string }).name;
-    if (!/^[\w. -]+\.(ttf|otf)$/i.test(name)) throw new HttpError(400, 'Invalid font file name');
+    if (!/^[\w. -]+\.(ttf|otf|ttc)$/i.test(name)) throw new HttpError(400, 'Invalid font file name');
     const file = join(fontsDir, name);
     if (!existsSync(file)) throw new HttpError(404, 'Font not found');
     return reply.type('font/ttf').header('cache-control', 'public, max-age=3600').send(readFileSync(file));
@@ -1006,7 +1006,7 @@ export function buildServer(options: ServerOptions = {}) {
       throw new HttpError(400, 'name and content (base64) are required');
     }
     const name = body.name.replace(/[^\w. -]/g, '_');
-    if (!/\.(ttf|otf)$/i.test(name)) throw new HttpError(400, 'Only .ttf and .otf fonts are supported');
+    if (!/\.(ttf|otf|ttc)$/i.test(name)) throw new HttpError(400, 'Only .ttf, .otf and .ttc fonts are supported');
     const bytes = Buffer.from(body.content, 'base64');
     if (bytes.length > 12 * 1024 * 1024) throw new HttpError(413, 'Font is larger than 12 MB');
     const family = fontFamilyOf(bytes);
@@ -1024,7 +1024,7 @@ export function buildServer(options: ServerOptions = {}) {
   app.delete('/api/fonts/:name', async (req) => {
     need(req, 'admin');
     const name = (req.params as { name: string }).name;
-    if (!/^[\w. -]+\.(ttf|otf)$/i.test(name)) throw new HttpError(400, 'Invalid font file name');
+    if (!/^[\w. -]+\.(ttf|otf|ttc)$/i.test(name)) throw new HttpError(400, 'Invalid font file name');
     rmSync(join(fontsDir, name), { force: true });
     addFontDir(fontsDir);
     return { deleted: name };

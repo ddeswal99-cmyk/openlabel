@@ -65,7 +65,18 @@ describe('rotated bitmap objects', () => {
     expect(centroid(rotateBitmap1(bm, 90))[0]).toBeGreaterThan(12); // -> top-right
     expect(centroid(rotateBitmap1(bm, 180))).toEqual([13.5, 13.5]); // -> bottom-right
     expect(centroid(rotateBitmap1(bm, 270))[1]).toBeGreaterThan(12); // -> bottom-left
-    expect(rotateBitmap1(bm, 45)).toBe(bm);
+  });
+  it('rotateBitmap1 rotates arbitrary angles into the rotated bounding box', () => {
+    const bytes = new Uint8Array(32);
+    for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) bytes[y * 2 + (x >> 3)]! |= 0x80 >> (x & 7);
+    const bm: Bitmap1 = { width: 16, height: 16, bytes }; // block at top-left
+    const r45 = rotateBitmap1(bm, 45);
+    expect(r45).not.toBe(bm);
+    expect([r45.width, r45.height]).toEqual([23, 23]); // ceil(16*cos45 + 16*sin45)
+    const [cx, cy] = centroid(r45);
+    expect(cx).toBeCloseTo(11, 0); // top-left corner swings clockwise to top-centre
+    expect(cy).toBeLessThan(5);
+    expect(rotateBitmap1(bm, 360)).toBe(bm);
   });
   it('a 90° symbol is rasterised rotated and placed centre-preserved', async () => {
     const d = withObjects([{ id: 'sy', type: 'symbol', name: 'W', x: 5, y: 5, width: 20, height: 10, unit: 'mm', symbol: 'warning', rotation: 90 }]);

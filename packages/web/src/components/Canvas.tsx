@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
-  contextFor, effectiveObjects, isBuiltinObjectType, isObjectVisible, newId, MAX_DIMENSION_MM, toMm,
-  type InterpolateContext, type LabelDocument, type LabelObject, type Unit,
+  columnSpans, contextFor, effectiveObjects, isBuiltinObjectType, isObjectVisible, newId, MAX_DIMENSION_MM, rowSpans, toMm,
+  type InterpolateContext, type LabelDocument, type LabelObject, type ShapeObject, type TableObject, type Unit,
 } from '@openlabel/core';
 import { useStore } from '../store';
 import { ContextMenu, IconButton, type CtxMenuItem } from '../ui';
@@ -64,9 +64,41 @@ type Handle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 type Gesture =
   | { kind: 'move'; pid: number; x0: number; y0: number; start: Record<string, { x: number; y: number; w: number; h: number }> }
   | { kind: 'resize'; pid: number; id: string; handle: Handle; x0: number; y0: number; box: { x: number; y: number; w: number; h: number } }
+  | { kind: 'rotate'; pid: number; id: string; cx: number; cy: number; startAngle: number; startRot: number }
+  | { kind: 'endpoint'; pid: number; id: string; which: 'start' | 'end'; cx: number; cy: number; rot: number }
   | { kind: 'marquee'; pid: number; x0: number; y0: number; x1: number; y1: number }
   | { kind: 'create'; pid: number; tool: ToolId; x0: number; y0: number; x1: number; y1: number }
   | { kind: 'pan'; pid: number; x0: number; y0: number; sl: number; st: number };
+
+const norm360 = (deg: number) => ((Math.round(deg * 10) / 10) % 360 + 360) % 360;
+
+/** A line's rendered endpoints in mm (absolute page coords), mirroring render.ts:
+ *  explicit x2/y2 win; a thin box is a rule through its centre; otherwise box corners. */
+function lineEndpointsMm(o: ShapeObject): { x1: number; y1: number; x2: number; y2: number } {
+  const x = mmOf(o.x, o.unit), y = mmOf(o.y, o.unit);
+  const w = mmOf(o.width, o.unit), h = mmOf(o.height, o.unit);
+  let x1 = x, y1 = y;
+  let x2 = o.x2 !== undefined ? mmOf(o.x2, o.unit) : x + w;
+  let y2 = o.y2 !== undefined ? mmOf(o.y2, o.unit) : y + h;
+  if (o.x2 === undefined && o.y2 === undefined) {
+    const thin = Math.max((o.strokeWidth ?? 0.3) * 3, 1.5);
+    if (h <= thin) { y1 = y2 = y + h / 2; }
+    else if (w <= thin) { x1 = x2 = x + w / 2; }
+  }
+  return { x1, y1, x2, y2 };
+}
+
+/** Hit-layer box (mm) for an object: a line with explicit endpoints hits its endpoint
+ *  bounding box (padded so a perfectly horizontal/vertical line stays grabbable). */
+function displayBoxMm(o: LabelObject): { x: number; y: number; w: number; h: number } {
+  if (o.type === 'shape' && o.shape === 'line' && (o.x2 !== undefined || o.y2 !== undefined)) {
+    const ep = lineEndpointsMm(o);
+    const pad = 1.5;
+    const x = Math.min(ep.x1, ep.x2) - pad, y = Math.min(ep.y1, ep.y2) - pad;
+    return { x, y, w: Math.abs(ep.x2 - ep.x1) + 2 * pad, h: Math.abs(ep.y2 - ep.y1) + 2 * pad };
+  }
+  return { x: mmOf(o.x, o.unit), y: mmOf(o.y, o.unit), w: mmOf(o.width, o.unit), h: mmOf(o.height, o.unit) };
+}
 
 interface Mods { altKey: boolean; shiftKey: boolean }
 interface Pt { x: number; y: number }
@@ -79,6 +111,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const snap = useStore((s) => s.snap);
   const showGrid = useStore((s) => s.showGrid);
   const side = useStore((s) => s.side);
+  const selectedCell = useStore((s) => s.tableCell);
   const record = useStore((s) => s.records[s.activeRecord]);
   const records = useStore((s) => s.records);
   const st = useStore.getState;
@@ -108,6 +141,11 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const [quickEdit, setQuickEdit] = useState<{ id: string } | null>(null);
   const [quickText, setQuickText] = useState('');
   const quickCancelRef = useRef(false);
+  const [cellEdit, setCellEdit] = useState<{ id: string; r: number; c: number } | null>(null);
+  const [cellText, setCellText] = useState('');
+  const cellCancelRef = useRef(false);
+  /** Cell under the pointer when a table drag/click starts: a click (no drag) selects it. */
+  const pendingCellRef = useRef<{ id: string; r: number; c: number } | null>(null);
   const clipLen = useStore((s) => s.clipboard.length);
 
   // Design surface = label cell. On single-label pages the margins are inside the page
@@ -294,43 +332,90 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
         // Keep at least a sliver of the object on the page so it stays grabbable.
         const cx = Math.min(pageW - 5, Math.max(-start.w + 5, snapX ? snapV(start.x + dx, mods) : Math.round((start.x + dx) * 100) / 100));
         const cy = Math.min(pageH - 5, Math.max(-start.h + 5, snapY ? snapV(start.y + dy, mods) : Math.round((start.y + dy) * 100) / 100));
-        patches[id] = { x: fromMm(cx, o.unit), y: fromMm(cy, o.unit) };
+        const patch: Partial<LabelObject> & { x2?: number; y2?: number } = { x: fromMm(cx, o.unit), y: fromMm(cy, o.unit) };
+        // A line's endpoint is absolute page geometry: it moves with the box.
+        if (o.type === 'shape' && o.shape === 'line') {
+          if (o.x2 !== undefined) patch.x2 = +(o.x2 + (patch.x! - o.x)).toFixed(4);
+          if (o.y2 !== undefined) patch.y2 = +(o.y2 + (patch.y! - o.y)).toFixed(4);
+        }
+        patches[id] = patch;
       }
       s.updateObjects(patches);
     } else if (g.kind === 'resize') {
       const o = s.doc.objects.find((x) => x.id === g.id);
       if (!o) return;
       const { box, handle } = g;
-      let { x, y, w, h } = box;
       const dxPage = p.x - g.x0, dyPage = p.y - g.y0;
       // Handles live in the object's rotated frame: convert the pointer delta into that
-      // frame so dragging the visual "east" handle of a 90° object resizes along its width.
+      // frame so dragging the visual "east" handle of a rotated object resizes along its width.
       const th = (((o.rotation ?? 0) % 360) * Math.PI) / 180;
       const cos = Math.cos(th), sin = Math.sin(th);
       const dx = dxPage * cos + dyPage * sin;
       const dy = -dxPage * sin + dyPage * cos;
-      if (handle.includes('e')) w = snapV(box.x + box.w + dx, mods) - x;
-      if (handle.includes('s')) h = snapV(box.y + box.h + dy, mods) - y;
-      if (handle.includes('w')) { x = snapV(box.x + dx, mods); w = box.x + box.w - x; }
-      if (handle.includes('n')) { y = snapV(box.y + dy, mods); h = box.y + box.h - y; }
+      // Work on the LOCAL (unrotated) box edges, then place the result by its centre:
+      // the centre moves by the rotated local shift, and the stored top-left is the new
+      // centre minus the new half-size. At 0° this is exactly the old edge arithmetic.
+      let lx = box.x, ly = box.y, lw = box.w, lh = box.h;
+      if (handle.includes('e')) lw = snapV(box.x + box.w + dx, mods) - lx;
+      if (handle.includes('s')) lh = snapV(box.y + box.h + dy, mods) - ly;
+      if (handle.includes('w')) { lx = snapV(box.x + dx, mods); lw = box.x + box.w - lx; }
+      if (handle.includes('n')) { ly = snapV(box.y + dy, mods); lh = box.y + box.h - ly; }
       // Shift keeps the aspect ratio (useful for 2D barcodes and images).
-      if (mods.shiftKey && box.w > 0 && box.h > 0 && w > 0 && h > 0) {
+      if (mods.shiftKey && box.w > 0 && box.h > 0 && lw > 0 && lh > 0) {
         const ratio = box.w / box.h;
-        if (Math.abs(w / box.w) > Math.abs(h / box.h)) h = w / ratio; else w = h * ratio;
+        if (Math.abs(lw / box.w) > Math.abs(lh / box.h)) lh = lw / ratio; else lw = lh * ratio;
+        if (handle.includes('w')) lx = box.x + box.w - lw;
+        if (handle.includes('n')) ly = box.y + box.h - lh;
       }
       const min = 0.5;
-      // Clamp keeping the ANCHOR edge fixed: east/south handles keep the west/north
-      // edge, west/north handles keep the east/south edge (no sliver following the pointer).
-      let fx = x, fy = y, fw = w, fh = h;
-      if (handle.includes('e')) fw = Math.max(min, w);
-      if (handle.includes('w')) { fw = Math.max(min, w); fx = box.x + box.w - fw; }
-      if (handle.includes('s')) fh = Math.max(min, h);
-      if (handle.includes('n')) { fh = Math.max(min, h); fy = box.y + box.h - fh; }
+      // Clamp keeping the ANCHOR edge fixed in the local frame.
+      if (handle.includes('w')) { lw = Math.max(min, lw); lx = box.x + box.w - lw; }
+      else if (handle.includes('e')) lw = Math.max(min, lw);
+      if (handle.includes('n')) { lh = Math.max(min, lh); ly = box.y + box.h - lh; }
+      else if (handle.includes('s')) lh = Math.max(min, lh);
+      const dcx = (lx + lw / 2) - (box.x + box.w / 2);
+      const dcy = (ly + lh / 2) - (box.y + box.h / 2);
+      const ccx = box.x + box.w / 2 + (dcx * cos - dcy * sin);
+      const ccy = box.y + box.h / 2 + (dcx * sin + dcy * cos);
       s.updateObject(o.id, {
-        x: fromMm(fx, o.unit), y: fromMm(fy, o.unit),
-        width: fromMm(Math.min(MAX_DIMENSION_MM, fw), o.unit),
-        height: fromMm(Math.min(MAX_DIMENSION_MM, fh), o.unit),
+        x: fromMm(ccx - lw / 2, o.unit), y: fromMm(ccy - lh / 2, o.unit),
+        width: fromMm(Math.min(MAX_DIMENSION_MM, lw), o.unit),
+        height: fromMm(Math.min(MAX_DIMENSION_MM, lh), o.unit),
       });
+    } else if (g.kind === 'rotate') {
+      const o = s.doc.objects.find((x) => x.id === g.id);
+      if (!o) return;
+      const ang = (Math.atan2(p.y - g.cy, p.x - g.cx) * 180) / Math.PI;
+      let delta = ang - g.startAngle;
+      delta = ((delta + 540) % 360) - 180;
+      let rot = g.startRot + delta;
+      if (mods.shiftKey) rot = Math.round(rot / 15) * 15; // Shift: 15° steps
+      else if (!mods.altKey) {
+        for (const c of [0, 90, 180, 270, 360]) if (Math.abs(rot - c) <= 2.5) { rot = c; break; }
+      }
+      s.updateObject(g.id, { rotation: norm360(rot) });
+    } else if (g.kind === 'endpoint') {
+      const o = s.doc.objects.find((x) => x.id === g.id);
+      if (!o || o.type !== 'shape') return;
+      // Pointer (page mm) -> the object's unrotated frame: inverse-rotate about its centre.
+      let lx = p.x, ly = p.y;
+      if (g.rot) {
+        const th = (g.rot * Math.PI) / 180;
+        const cos = Math.cos(th), sin = Math.sin(th);
+        const dx = p.x - g.cx, dy = p.y - g.cy;
+        lx = g.cx + dx * cos + dy * sin;
+        ly = g.cy - dx * sin + dy * cos;
+      }
+      lx = Math.min(pageW, Math.max(0, lx));
+      ly = Math.min(pageH, Math.max(0, ly));
+      const ux = fromMm(lx, o.unit), uy = fromMm(ly, o.unit);
+      const ex2 = o.x2 !== undefined ? o.x2 : o.x + o.width;
+      const ey2 = o.y2 !== undefined ? o.y2 : o.y + o.height;
+      if (g.which === 'start') {
+        s.updateObject(o.id, { x: ux, y: uy, width: Math.abs(ex2 - ux), height: Math.abs(ey2 - uy) });
+      } else {
+        s.updateObject(o.id, { x2: ux, y2: uy, width: Math.abs(ux - o.x), height: Math.abs(uy - o.y) });
+      }
     }
   };
 
@@ -339,7 +424,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const pend = pendingRef.current;
     const g = gestureRef.current;
     pendingRef.current = null;
-    if (pend && g && (g.kind === 'move' || g.kind === 'resize')) { applyDrag(g, pend.p, pend.mods); dragAppliedRef.current = true; }
+    if (pend && g && (g.kind === 'move' || g.kind === 'resize' || g.kind === 'rotate' || g.kind === 'endpoint')) { applyDrag(g, pend.p, pend.mods); dragAppliedRef.current = true; }
   };
 
   /** Capture can throw for a pointer the browser doesn't consider active (synthetic pens, some headless setups): the gesture must still start — events keep bubbling to the host. */
@@ -379,6 +464,50 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     setGesture({ kind: 'resize', pid: e.pointerId, id: o.id, handle, x0: p.x, y0: p.y, box: { x: mmOf(o.x, o.unit), y: mmOf(o.y, o.unit), w: mmOf(o.width, o.unit), h: mmOf(o.height, o.unit) } });
   };
 
+  const onRotateDown = (e: PointerEvent, o: LabelObject) => {
+    if (gestureRef.current || spaceRef.current || e.button !== 0 || tool !== 'select') return;
+    e.stopPropagation();
+    const p = toPage(e);
+    const cx = mmOf(o.x, o.unit) + mmOf(o.width, o.unit) / 2;
+    const cy = mmOf(o.y, o.unit) + mmOf(o.height, o.unit) / 2;
+    st().begin();
+    capturePointer(e);
+    dragAppliedRef.current = false;
+    setGesture({ kind: 'rotate', pid: e.pointerId, id: o.id, cx, cy, startAngle: (Math.atan2(p.y - cy, p.x - cx) * 180) / Math.PI, startRot: o.rotation ?? 0 });
+  };
+
+  const onEndpointDown = (e: PointerEvent, o: ShapeObject, which: 'start' | 'end') => {
+    if (gestureRef.current || spaceRef.current || e.button !== 0 || tool !== 'select') return;
+    e.stopPropagation();
+    const s = st();
+    const cx = mmOf(o.x, o.unit) + mmOf(o.width, o.unit) / 2;
+    const cy = mmOf(o.y, o.unit) + mmOf(o.height, o.unit) / 2;
+    s.begin();
+    capturePointer(e);
+    dragAppliedRef.current = false;
+    // A plain (box-corner) line materialises its rendered endpoints on first drag, so
+    // endpoints are explicit absolute geometry from here on (undo restores the box form).
+    if (o.x2 === undefined || o.y2 === undefined) {
+      const ep = lineEndpointsMm(o);
+      s.updateObject(o.id, {
+        x: fromMm(ep.x1, o.unit), y: fromMm(ep.y1, o.unit),
+        x2: fromMm(ep.x2, o.unit), y2: fromMm(ep.y2, o.unit),
+        width: fromMm(Math.abs(ep.x2 - ep.x1), o.unit), height: fromMm(Math.abs(ep.y2 - ep.y1), o.unit),
+      });
+    }
+    setGesture({ kind: 'endpoint', pid: e.pointerId, id: o.id, which, cx, cy, rot: o.rotation ?? 0 });
+  };
+
+  /** Rotate every selected (unlocked) object by `deg` (context menu / keyboard). */
+  const rotateSelection = (deg: number) => {
+    const s = st();
+    const patches: Record<string, Partial<LabelObject>> = {};
+    for (const o of s.doc.objects) {
+      if (s.selected.includes(o.id) && !o.locked) patches[o.id] = { rotation: deg === 0 ? 0 : norm360((o.rotation ?? 0) + deg) };
+    }
+    s.updateObjects(patches);
+  };
+
   const onBackgroundDown = (e: PointerEvent) => {
     if (gestureRef.current) return; // a second pointer must not hijack the running gesture
     if (spaceRef.current || e.button === 1) {
@@ -393,7 +522,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const p = toPage(e);
     capturePointer(e);
     if (tool !== 'select') { setGesture({ kind: 'create', pid: e.pointerId, tool, x0: p.x, y0: p.y, x1: p.x, y1: p.y }); return; }
-    if (!e.shiftKey) st().select(null);
+    if (!e.shiftKey) { st().select(null); st().set({ tableCell: null }); }
     setGesture({ kind: 'marquee', pid: e.pointerId, x0: p.x, y0: p.y, x1: p.x, y1: p.y });
   };
 
@@ -409,7 +538,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       return;
     }
     const p = toPage(e);
-    if (g.kind === 'move' || g.kind === 'resize') {
+    if (g.kind === 'move' || g.kind === 'resize' || g.kind === 'rotate' || g.kind === 'endpoint') {
       // Coalesce to animation frames: pointermove can fire far faster than the frame rate,
       // and each step re-renders the canvas. The final position is flushed on pointer-up.
       pendingRef.current = { p, mods: { altKey: e.altKey, shiftKey: e.shiftKey } };
@@ -431,16 +560,24 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     cancelPending();
     const s = st();
     const mods: Mods = { altKey: e.altKey, shiftKey: e.shiftKey };
-    if (g.kind === 'move' || g.kind === 'resize') {
+    if (g.kind === 'move' || g.kind === 'resize' || g.kind === 'rotate' || g.kind === 'endpoint') {
       const end = toPage(e);
       // A plain click (no real movement) must not spend an undo step on identical geometry.
       // But if a frame already applied an intermediate offset, the final point must land
       // even when it is back at the origin — otherwise that offset is committed as-is.
-      const moved = Math.abs(end.x - g.x0) > 0.001 || Math.abs(end.y - g.y0) > 0.001;
+      // (Rotate/endpoint gestures have no x0/y0: any applied frame means the drag happened.)
+      const moved = (g.kind === 'move' || g.kind === 'resize')
+        ? Math.abs(end.x - g.x0) > 0.001 || Math.abs(end.y - g.y0) > 0.001
+        : dragAppliedRef.current;
       if (moved || dragAppliedRef.current) applyDrag(g, end, mods); // land exactly where the pointer was released
       setGuides({});
       s.commit();
+      // A click (no drag) on a table cell selects that cell for the inspector.
+      if (g.kind === 'move' && !moved && !dragAppliedRef.current && pendingCellRef.current) {
+        s.set({ tableCell: pendingCellRef.current });
+      }
     }
+    pendingCellRef.current = null;
     if (g.kind === 'marquee') {
       // Use the release point itself: the last pointermove may not have re-rendered yet.
       const end = toPage(e);
@@ -462,6 +599,27 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       const def = findTool(g.tool);
       if (!def?.create) { setGesture(null); setTool('select'); return; }
       const endRaw = toPage(e);
+      if (g.tool === 'line') {
+        // Free-form line: from the drag start to the drag end, any angle and length.
+        // Stored as a start point plus absolute end point (x2/y2); width/height follow.
+        const clampPage = (v: number, max: number) => Math.min(max, Math.max(0, v));
+        const sx = clampPage(snapV(g.x0, mods), pageW), sy = clampPage(snapV(g.y0, mods), pageH);
+        const dragged = Math.abs(endRaw.x - g.x0) > 0.5 || Math.abs(endRaw.y - g.y0) > 0.5;
+        const ex = dragged ? clampPage(snapV(Math.min(pageW, Math.max(0, endRaw.x)), mods), pageW) : Math.min(pageW, sx + 40);
+        const ey = dragged ? clampPage(snapV(Math.min(pageH, Math.max(0, endRaw.y)), mods), pageH) : sy;
+        const obj = def.create(newId());
+        Object.assign(obj, {
+          x: fromMm(sx, obj.unit), y: fromMm(sy, obj.unit),
+          x2: fromMm(ex, obj.unit), y2: fromMm(ey, obj.unit),
+          width: fromMm(Math.abs(ex - sx), obj.unit), height: fromMm(Math.abs(ey - sy), obj.unit),
+        });
+        if (doc.page.sides === 2 && side === 'back') (obj as LabelObject & { side?: string }).side = 'back';
+        s.addObject(obj);
+        setTool('select');
+        dragAppliedRef.current = false;
+        setGesture(null);
+        return;
+      }
       // Clamp to the label: a drag ending outside the page (pointer capture delivers it)
       // must not create an object hanging off the edge.
       const end = { x: Math.min(pageW, Math.max(0, endRaw.x)), y: Math.min(pageH, Math.max(0, endRaw.y)) };
@@ -493,7 +651,8 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     flushPending();
     cancelPending();
     setGuides({});
-    if (g.kind === 'move' || g.kind === 'resize') st().commit();
+    if (g.kind === 'move' || g.kind === 'resize' || g.kind === 'rotate' || g.kind === 'endpoint') st().commit();
+    pendingCellRef.current = null;
     setGesture(null);
   };
 
@@ -514,13 +673,14 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       e.preventDefault();
       cancelPending();
       setGuides({});
-      if (g.kind === 'move' || g.kind === 'resize') st().cancelTxn();
+      if (g.kind === 'move' || g.kind === 'resize' || g.kind === 'rotate' || g.kind === 'endpoint') st().cancelTxn();
+      pendingCellRef.current = null;
       dragAppliedRef.current = false;
       setGesture(null);
     };
     const onCancelEvent = () => {
       const g = gestureRef.current;
-      if (!g || (g.kind !== 'move' && g.kind !== 'resize')) return;
+      if (!g || (g.kind !== 'move' && g.kind !== 'resize' && g.kind !== 'rotate' && g.kind !== 'endpoint')) return;
       cancelPending();
       setGuides({});
       st().cancelTxn();
@@ -549,6 +709,27 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     else if (o?.type === 'barcode') st().updateObject(id, { data: quickText });
   };
   const cancelQuick = () => { quickCancelRef.current = true; setQuickEdit(null); };
+
+  const openCellEdit = (o: TableObject, r: number, c: number) => {
+    cellCancelRef.current = false;
+    st().set({ tableCell: { id: o.id, r, c } });
+    setCellText(o.cells?.[r]?.[c] ?? '');
+    setCellEdit({ id: o.id, r, c });
+  };
+  const commitCellEdit = () => {
+    const ed = cellEdit;
+    setCellEdit(null);
+    if (!ed || cellCancelRef.current) return;
+    const o = st().doc.objects.find((x) => x.id === ed.id);
+    if (o?.type !== 'table') return;
+    if ((o.cells?.[ed.r]?.[ed.c] ?? '') === cellText) return;
+    const cells = (o.cells ?? []).map((row) => (Array.isArray(row) ? [...row] : []));
+    const target = (cells[ed.r] ??= []);
+    while (target.length < ed.c) target.push('');
+    target[ed.c] = cellText;
+    st().updateObject(o.id, { cells }, `cell:${o.id}:${ed.r}:${ed.c}`);
+  };
+  const cancelCellEdit = () => { cellCancelRef.current = true; setCellEdit(null); };
 
   type CtxEv = { clientX: number; clientY: number; preventDefault: () => void; stopPropagation: () => void; target: EventTarget | null };
   const openObjectMenu = (e: CtxEv, o: LabelObject) => {
@@ -587,6 +768,11 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       );
     }
     items.push(
+      { separator: true },
+      { label: 'Rotate right 90°', icon: 'rotate', shortcut: ']', onClick: () => { s.select(selIds); rotateSelection(90); } },
+      { label: 'Rotate left 90°', icon: 'rotate', shortcut: '[', onClick: () => { s.select(selIds); rotateSelection(-90); } },
+      { label: 'Rotate right 15°', onClick: () => { s.select(selIds); rotateSelection(15); } },
+      { label: 'Reset rotation', onClick: () => { s.select(selIds); rotateSelection(0); } },
       { separator: true },
       { label: o.locked ? 'Unlock' : 'Lock', icon: o.locked ? 'unlock' : 'lock', onClick: () => s.updateObject(o.id, { locked: !o.locked }) },
       {
@@ -669,6 +855,18 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     if (objTop - estH - 8 >= 0) return objTop - estH - 8;
     return Math.min(Math.max(0, objTop + 8), Math.max(0, pageHPx - estH));
   })();
+  const cellObj = cellEdit ? doc.objects.find((o) => o.id === cellEdit.id) : undefined;
+  const cellTop = (() => {
+    if (!cellObj) return 0;
+    const objTop = mmOf(cellObj.y, cellObj.unit) * k;
+    const objH = mmOf(cellObj.height, cellObj.unit) * k;
+    const estH = 150;
+    const pageHPx = pageH * k;
+    if (objTop + objH + 8 + estH <= pageHPx + 8) return objTop + objH + 8;
+    if (objTop - estH - 8 >= 0) return objTop - estH - 8;
+    return Math.min(Math.max(0, objTop + 8), Math.max(0, pageHPx - estH));
+  })();
+  const cellLeft = cellObj ? Math.min(Math.max(0, mmOf(cellObj.x, cellObj.unit) * k), Math.max(0, pageW * k - 272)) : 0;
 
   return (
     <>
@@ -713,19 +911,27 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                 const sel = selectedSet.has(o.id);
                 // Hollow shapes are only grabbable on their outline, so objects inside stay clickable.
                 const hollow = o.type === 'shape' && (o.shape === 'line' || !o.fill || o.fill === 'none');
+                const db = displayBoxMm(o);
+                const isLine = o.type === 'shape' && o.shape === 'line';
+                const ep = isLine ? lineEndpointsMm(o) : null;
+                const colSpans = o.type === 'table' ? columnSpans(o) : null;
+                const rowSpansT = o.type === 'table' ? rowSpans(o) : null;
+                const activeCell = o.type === 'table' && selectedCell && selectedCell.id === o.id ? selectedCell : null;
                 return (
                   <div
                     key={o.id}
                     class={`hit${sel ? ' selected' : ''}${o.locked ? ' locked' : ''}${hollow ? ' hollow' : ''}`}
                     style={{
-                      left: `${mmOf(o.x, o.unit) * k}px`, top: `${mmOf(o.y, o.unit) * k}px`,
-                      width: `${mmOf(o.width, o.unit) * k}px`, height: `${mmOf(o.height, o.unit) * k}px`,
+                      left: `${db.x * k}px`, top: `${db.y * k}px`,
+                      width: `${Math.max(1, db.w) * k}px`, height: `${Math.max(1, db.h) * k}px`,
                       transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
                     }}
                     onPointerDown={(e) => onObjectDown(e as unknown as PointerEvent, o)}
                     onContextMenu={(e) => openObjectMenu(e as never, o)}
                     onDblClick={(e) => {
                       e.stopPropagation();
+                      const cellEl = (e.target as HTMLElement | null)?.closest?.('[data-cell]') as HTMLElement | null;
+                      if (o.type === 'table' && cellEl && !o.locked) { openCellEdit(o, Number(cellEl.dataset.r), Number(cellEl.dataset.c)); return; }
                       if ((o.type === 'text' || o.type === 'barcode') && !o.locked) openQuick(o);
                       else st().set({ editorFor: o.id });
                     }}
@@ -733,14 +939,44 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                     title={o.name ?? o.type}
                   >
                     {hollow && <><span class="edge e-t" /><span class="edge e-b" /><span class="edge e-l" /><span class="edge e-r" /></>}
+                    {o.type === 'table' && sel && colSpans && rowSpansT && rowSpansT.map(([ry0, ry1], r) => colSpans.map(([cx0, cx1], c) => (
+                      <span
+                        key={`${r}-${c}`} data-cell="1" data-r={r} data-c={c}
+                        class={`cell-hit${activeCell?.r === r && activeCell?.c === c ? ' active' : ''}`}
+                        style={{ left: `${cx0 * 100}%`, top: `${ry0 * 100}%`, width: `${(cx1 - cx0) * 100}%`, height: `${(ry1 - ry0) * 100}%` }}
+                        onPointerDown={() => { pendingCellRef.current = { id: o.id, r, c }; }}
+                      />
+                    )))}
                     {sel && quickEdit?.id !== o.id && <span class="hit-label">{o.name ?? o.type}</span>}
-                    {sel && quickEdit?.id !== o.id && single?.id === o.id && !o.locked && (['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as Handle[]).map((h) => (
+                    {sel && single?.id === o.id && !o.locked && ep && ((
+                      <>
+                        <span
+                          class="handle endpoint-handle start" title="Drag to move the line start"
+                          style={{ left: `${db.w > 0 ? ((ep.x1 - db.x) / db.w) * 100 : 50}%`, top: `${db.h > 0 ? ((ep.y1 - db.y) / db.h) * 100 : 50}%` }}
+                          onPointerDown={(e) => onEndpointDown(e as unknown as PointerEvent, o as ShapeObject, 'start')}
+                        />
+                        <span
+                          class="handle endpoint-handle end" title="Drag to move the line end"
+                          style={{ left: `${db.w > 0 ? ((ep.x2 - db.x) / db.w) * 100 : 50}%`, top: `${db.h > 0 ? ((ep.y2 - db.y) / db.h) * 100 : 50}%` }}
+                          onPointerDown={(e) => onEndpointDown(e as unknown as PointerEvent, o as ShapeObject, 'end')}
+                        />
+                      </>
+                    ))}
+                    {sel && quickEdit?.id !== o.id && single?.id === o.id && !o.locked && !isLine && (['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as Handle[]).map((h) => (
                       <span key={h} class={`handle h-${h}`} onPointerDown={(e) => onHandleDown(e as unknown as PointerEvent, o, h)} />
                     ))}
+                    {sel && single?.id === o.id && !o.locked && (
+                      <span class="rotate-handle" title="Drag to rotate (Shift: 15° steps)" onPointerDown={(e) => onRotateDown(e as unknown as PointerEvent, o)}>↻</span>
+                    )}
                   </div>
                 );
               })}
-              {rect && (
+              {rect && rect.kind === 'create' && rect.tool === 'line' && (
+                <svg class="line-preview" viewBox={`0 0 ${pageW * PX_PER_MM} ${pageH * PX_PER_MM}`} preserveAspectRatio="none" aria-hidden="true">
+                  <line x1={rect.x0 * PX_PER_MM} y1={rect.y0 * PX_PER_MM} x2={rect.x1 * PX_PER_MM} y2={rect.y1 * PX_PER_MM} stroke="#4f46e5" stroke-width={Math.max(1.5, 4 / zoom)} stroke-dasharray="6 4" />
+                </svg>
+              )}
+              {rect && !(rect.kind === 'create' && rect.tool === 'line') && (
                 <div class={rect.kind === 'create' ? 'marquee create' : 'marquee'} style={{
                   left: `${Math.min(rect.x0, rect.x1) * k}px`, top: `${Math.min(rect.y0, rect.y1) * k}px`,
                   width: `${Math.abs(rect.x1 - rect.x0) * k}px`, height: `${Math.abs(rect.y1 - rect.y0) * k}px`,
@@ -786,6 +1022,30 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                 </div>
               )}
             </div>
+              {cellObj && cellObj.type === 'table' && cellEdit && (
+                <div
+                  class="quick-edit cell-edit" style={{ left: `${cellLeft}px`, top: `${cellTop}px`, width: `min(272px, ${Math.max(180, pageW * k)}px)` }}
+                  onPointerDown={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()}
+                >
+                  <span class="quick-edit-label">{cellObj.name ?? 'Table'} — row {cellEdit.r + 1}, column {cellEdit.c + 1}</span>
+                  <textarea
+                    rows={2} value={cellText} aria-label="Cell text" autoFocus
+                    onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
+                    onInput={(e) => setCellText((e.target as HTMLTextAreaElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') cancelCellEdit();
+                      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) commitCellEdit();
+                    }}
+                    onBlur={commitCellEdit}
+                  />
+                  <span class="quick-edit-hint">Ctrl+Enter commits · Esc cancels · style it in the inspector</span>
+                  <div class="quick-edit-actions">
+                    <button type="button" class="btn small" onMouseDown={(e) => e.preventDefault()} onClick={cancelCellEdit}>Cancel</button>
+                    <button type="button" class="btn small" onMouseDown={(e) => e.preventDefault()} onClick={() => { const id = cellObj.id; commitCellEdit(); st().set({ editorFor: id }); }}>Properties…</button>
+                    <button type="button" class="btn small primary" onMouseDown={(e) => e.preventDefault()} onClick={commitCellEdit}>Done</button>
+                  </div>
+                </div>
+              )}
           </div>
         </div>
       </div>

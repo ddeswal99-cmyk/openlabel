@@ -25,10 +25,12 @@ export {
   objectTypeDefaults, onRegistryChange, pluginIdOf, registeredTransports, registryChanged, registryVersion, setPluginLoader, syncRequires,
 } from '../../core/dist/registry.js';
 export { CorePluginHost, corePluginData } from '../../core/dist/plugin-host.js';
+export { columnSpans, columnWeights, resolveTableCell, rowSpans, rowWeights, tableCellKey } from '../../core/dist/table.js';
+export { PRINTER_FONTS, printerFontFor, canvasFontFamily } from '../../core/dist/printer-fonts.js';
 
 export type {
   BarcodeObject, Bitmap1, DataSource, FormDef, FormField, FormValues, ImageObject, InterpolateContext,
   LabelDocument, LabelObject, MediaType, ObjectRule, RenderFormat, RenderOptions, ShapeKind, ShapeObject, Side,
-  StockPreset, SymbolObject, TableObject, TextObject, Unit, PropertySchema, RegisteredObjectType, CorePluginData,
+  StockPreset, SymbolObject, TableObject, TableCellStyle, ResolvedTableCell, Align, VAlign, PrinterFontDef, TextObject, Unit, PropertySchema, RegisteredObjectType, CorePluginData,
   PrintTransportDef, PrintTransportJob, TransportPanelHost, TransportRender,
 } from '../../core/dist/index.js';

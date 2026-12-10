@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import {
   MAX_DIMENSION_MM, MAX_GRID, SHAPE_KINDS, SYMBOLOGIES, getObjectType, getSymbol, isBuiltinObjectType, listSymbols, mediaSensing, pluginIdOf, toMm, validateBarcodeData, validateDocument,
-  type BarcodeObject, type ImageObject, type LabelDocument, type LabelObject, type PropertySchema,
-  type MediaType, type ObjectRule, type ShapeKind, type ShapeObject, type SymbolObject, type TableObject, type TextObject, type Unit,
+  columnSpans, columnWeights, resolveTableCell, rowSpans, rowWeights,
+  type Align, type BarcodeObject, type ImageObject, type LabelDocument, type LabelObject, type PropertySchema, type TableCellStyle,
+  type MediaType, type ObjectRule, type ShapeKind, type ShapeObject, type SymbolObject, type TableObject, type TextObject, type Unit, type VAlign,
 } from '@openlabel/core';
 import { api, useStore, type Tab } from '../store';
-import { COMMON_FONTS, fetchServerFonts, uploadFont, type ServerFont } from '../fonts';
+import { COMMON_FONTS, fetchServerFonts, loadLocalFont, uploadFont, type ServerFont } from '../fonts';
 import { useT } from '../i18n';
 import { useRegistryVersion } from '../pluginHooks';
 import { pluginLoadErrors, retryPluginLoad } from '../plugins';
@@ -259,11 +260,27 @@ export function ObjectPanel({ o }: { o: LabelObject }) {
         </div>
         <TextField label="Name" value={o.name ?? ''} onChange={(v) => up({ name: v })} wide />
         <div class="grid2">
-          <NumberField label="X" suffix={o.unit} value={o.x} onChange={(v) => up({ x: v })} />
-          <NumberField label="Y" suffix={o.unit} value={o.y} onChange={(v) => up({ y: v })} />
+          <NumberField label="X" suffix={o.unit} value={o.x} onChange={(v) => {
+            // Moving a line's start moves its absolute end by the same delta.
+            const patch: Partial<LabelObject> & { x2?: number; y2?: number } = { x: v };
+            if (o.type === 'shape' && o.shape === 'line' && o.x2 !== undefined) patch.x2 = +(o.x2 + v - o.x).toFixed(4);
+            up(patch);
+          }} />
+          <NumberField label="Y" suffix={o.unit} value={o.y} onChange={(v) => {
+            const patch: Partial<LabelObject> & { x2?: number; y2?: number } = { y: v };
+            if (o.type === 'shape' && o.shape === 'line' && o.y2 !== undefined) patch.y2 = +(o.y2 + v - o.y).toFixed(4);
+            up(patch);
+          }} />
           <NumberField label="Width" suffix={o.unit} value={o.width} min={0.1} max={MAX_DIMENSION_MM / toMm(1, o.unit)} onChange={(v) => up({ width: v })} />
           <NumberField label="Height" suffix={o.unit} value={o.height} min={0.1} max={MAX_DIMENSION_MM / toMm(1, o.unit)} onChange={(v) => up({ height: v })} />
-          <NumberField label="Rotation" suffix="°" value={o.rotation ?? 0} step={90} onChange={(v) => up({ rotation: ((v % 360) + 360) % 360 })} />
+          <NumberField label="Rotation" suffix="°" value={o.rotation ?? 0} step={15} onChange={(v) => up({ rotation: ((v % 360) + 360) % 360 })} />
+          <div class="btn-row tight" style="align-self:end;margin:0 0 8px">
+            {[0, 90, 180, 270].map((d) => (
+              <button key={d} class={`chip${(o.rotation ?? 0) % 360 === d ? ' active' : ''}`} onClick={() => up({ rotation: d })}>{d}°</button>
+            ))}
+            <button class="chip" title="Rotate left 15° ([)" onClick={() => up({ rotation: (((o.rotation ?? 0) - 15) % 360 + 360) % 360 })}>−15°</button>
+            <button class="chip" title="Rotate right 15° (])" onClick={() => up({ rotation: ((o.rotation ?? 0) + 15) % 360 })}>+15°</button>
+          </div>
           {doc.page.sides === 2
             ? <Select label="Side" value={o.side ?? 'front'} options={[['front', 'Front'], ['back', 'Back']]} onChange={(v) => up({ side: v as 'front' | 'back' })} />
             : <TextField label="Layer" value={o.layer ?? ''} onChange={(v) => up({ layer: v || undefined })} />}
@@ -272,7 +289,12 @@ export function ObjectPanel({ o }: { o: LabelObject }) {
           // Same physical object, new unit: convert its geometry (the <Select> is wide below).
           const k = toMm(1, o.unit) / toMm(1, v);
           const c = (n: number) => +(n * k).toFixed(4);
-          up({ unit: v, x: c(o.x), y: c(o.y), width: c(o.width), height: c(o.height) });
+          const line = o.type === 'shape' && o.shape === 'line' ? o : null;
+          up({
+            unit: v, x: c(o.x), y: c(o.y), width: c(o.width), height: c(o.height),
+            ...(line?.x2 !== undefined ? { x2: c(line.x2) } : {}),
+            ...(line?.y2 !== undefined ? { y2: c(line.y2) } : {}),
+          });
         }} />
         <AlignBar />
       </section>
@@ -382,6 +404,25 @@ function ShapeProps({ o }: { o: ShapeObject }) {
         <NumberField label="Stroke width" suffix="mm" value={o.strokeWidth ?? 0.3} step={0.1} min={0} onChange={(v) => up({ strokeWidth: v })} />
         {o.shape === 'rect' && <NumberField label="Corner radius" suffix="mm" value={o.radius ?? 0} step={0.5} min={0} onChange={(v) => up({ radius: v })} />}
       </div>
+      {o.shape === 'line' && (
+        <>
+          <div class="grid2">
+            <NumberField label="End X" suffix={o.unit} value={o.x2 ?? o.x + o.width} onChange={(v) => up({ x2: v, width: Math.abs(v - o.x) })} />
+            <NumberField label="End Y" suffix={o.unit} value={o.y2 ?? o.y + o.height} onChange={(v) => up({ y2: v, height: Math.abs(v - o.y) })} />
+          </div>
+          <p class="hint">
+            {(() => {
+              const dx = toMm((o.x2 ?? o.x + o.width) - o.x, o.unit), dy = toMm((o.y2 ?? o.y + o.height) - o.y, o.unit);
+              const len = Math.hypot(dx, dy);
+              const ang = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+              return `Length ${+len.toFixed(2)} mm · angle ${+ang.toFixed(1)}° from horizontal. Drag the end handles on the canvas to redraw.`;
+            })()}
+          </p>
+          {(o.x2 !== undefined || o.y2 !== undefined) && (
+            <button class="btn small" onClick={() => up({ x2: undefined, y2: undefined })}>Reset to box corners</button>
+          )}
+        </>
+      )}
     </>
   );
 }
@@ -424,10 +465,76 @@ function ImageProps({ o }: { o: ImageObject }) {
 function TableProps({ o }: { o: TableObject }) {
   const up = (p: Partial<TableObject>) => useStore.getState().updateObject(o.id, p);
   const cellGrid = o.cells ?? [];
+  const selRaw = useStore((s) => s.tableCell);
+  const sel = selRaw?.id === o.id && selRaw.r < o.rows && selRaw.c < o.columns ? selRaw : null;
   const resize = (rows: number, columns: number) => up({
     rows, columns,
     cells: Array.from({ length: rows }, (_, r) => Array.from({ length: columns }, (_, c) => cellGrid[r]?.[c] ?? '')),
+    columnWidths: columnWeights(o).slice(0, columns),
+    rowHeights: rowWeights(o).slice(0, rows),
   });
+  /** Set one column width / row height (shown in the object's units): weights are relative,
+   *  so the edited slot's weight scales to the requested share of the box. */
+  const setSpan = (axis: 'col' | 'row', i: number, v: number) => {
+    if (!(v > 0)) return;
+    const spans = axis === 'col' ? columnSpans(o) : rowSpans(o);
+    const boxDim = axis === 'col' ? o.width : o.height;
+    const curMm = (spans[i]![1] - spans[i]![0]) * boxDim;
+    if (!(curMm > 0)) return;
+    const ws = [...(axis === 'col' ? columnWeights(o) : rowWeights(o))];
+    ws[i] = +(ws[i]! * (v / curMm)).toFixed(4);
+    up(axis === 'col' ? { columnWidths: ws } : { rowHeights: ws });
+  };
+  const setCellText = (r: number, c: number, value: string) => {
+    const cells = cellGrid.map((row) => (Array.isArray(row) ? [...row] : []));
+    const target = (cells[r] ??= []);
+    // Pad first: assigning past the end would leave sparse holes that serialise to
+    // null and then fail document validation on the next load.
+    while (target.length < c) target.push('');
+    target[c] = value;
+    useStore.getState().updateObject(o.id, { cells } as never, `cell:${o.id}:${r}:${c}`);
+  };
+  const keyOf = (r: number, c: number) => `${r},${c}`;
+  const patchCell = (patch: Partial<TableCellStyle>) => {
+    if (!sel) return;
+    const next: Record<string, TableCellStyle> = { ...(o.cellStyles ?? {}) };
+    const cur: TableCellStyle = { ...(next[keyOf(sel.r, sel.c)] ?? {}) };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) delete (cur as Record<string, unknown>)[k]; else (cur as Record<string, unknown>)[k] = v;
+    }
+    if (Object.keys(cur).length) next[keyOf(sel.r, sel.c)] = cur; else delete next[keyOf(sel.r, sel.c)];
+    up({ cellStyles: Object.keys(next).length ? next : undefined });
+  };
+  const applyCellStyle = (targets: [number, number][]) => {
+    if (!sel) return;
+    const style = { ...(o.cellStyles?.[keyOf(sel.r, sel.c)] ?? {}) };
+    const next: Record<string, TableCellStyle> = { ...(o.cellStyles ?? {}) };
+    for (const [r, c] of targets) {
+      if (Object.keys(style).length) next[keyOf(r, c)] = { ...style }; else delete next[keyOf(r, c)];
+    }
+    up({ cellStyles: Object.keys(next).length ? next : undefined });
+  };
+  const resolved = sel ? resolveTableCell(o, sel.r, sel.c) : null;
+  const colSpansNow = columnSpans(o);
+  const rowSpansNow = rowSpans(o);
+  const alignSeg = (value: Align, set: (a: Align) => void, label: string) => (
+    <div class="seg" role="group" aria-label={label}>
+      {(['left', 'center', 'right'] as const).map((a) => (
+        <button key={a} class={value === a ? 'active' : ''} title={`Align ${a}`} onClick={() => set(a)}>
+          <Icon name={a === 'left' ? 'alignL' : a === 'center' ? 'alignC' : 'alignR'} size={15} />
+        </button>
+      ))}
+    </div>
+  );
+  const valignSeg = (value: VAlign, set: (a: VAlign) => void, label: string) => (
+    <div class="seg" role="group" aria-label={label}>
+      {(['top', 'middle', 'bottom'] as const).map((a) => (
+        <button key={a} class={value === a ? 'active' : ''} title={`Vertical ${a}`} onClick={() => set(a)}>
+          <Icon name={a === 'top' ? 'alignT' : a === 'middle' ? 'alignM' : 'alignB'} size={15} />
+        </button>
+      ))}
+    </div>
+  );
   return (
     <>
       <h3>Table</h3>
@@ -437,22 +544,90 @@ function TableProps({ o }: { o: TableObject }) {
         <NumberField label="Font size" suffix="pt" value={o.fontSize ?? 8} step={1} min={3} onChange={(v) => up({ fontSize: v })} />
         <NumberField label="Border" suffix="mm" value={o.borderWidth ?? 0.2} step={0.1} min={0} onChange={(v) => up({ borderWidth: v })} />
         <ColorField label="Text" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
+        <ColorField label="Border colour" value={o.border} allowNone onChange={(v) => up({ border: v === 'none' ? undefined : v })} />
         <ColorField label="Header fill" value={o.headerFill} allowNone onChange={(v) => up({ headerFill: v === 'none' ? undefined : v })} />
+        <ColorField label="Header text" value={o.headerColor} allowNone onChange={(v) => up({ headerColor: v === 'none' ? undefined : v })} />
+        <NumberField label="Padding" suffix="mm" value={o.padding ?? 1} step={0.25} min={0} onChange={(v) => up({ padding: v })} />
+        <FontPicker value={o.fontFamily ?? 'Arial'} onChange={(v) => up({ fontFamily: v })} />
+      </div>
+      <div class="grid2">
+        <div>
+          <span class="seg-label">Text alignment</span>
+          {alignSeg(o.align ?? 'left', (a) => up({ align: a }), 'Table text alignment')}
+        </div>
+        <div>
+          <span class="seg-label">Vertical alignment</span>
+          {valignSeg(o.verticalAlign ?? 'middle', (a) => up({ verticalAlign: a }), 'Table vertical alignment')}
+        </div>
+      </div>
+      <div class="btn-row tight">
+        <button class={`chip${o.bold ? ' active' : ''}`} onClick={() => up({ bold: !o.bold })}><b>B</b>&nbsp;bold</button>
+        <button class={`chip${o.italic ? ' active' : ''}`} onClick={() => up({ italic: !o.italic })}><i>I</i>&nbsp;italic</button>
       </div>
       <Toggle label="First row is a header" checked={!!o.header} onChange={(v) => up({ header: v })} />
       <Toggle label="One row per record (last row repeats)" checked={o.repeat === 'records'} onChange={(v) => up({ repeat: v ? 'records' : undefined })} />
       {o.repeat === 'records' && <NumberField label="Maximum rows" value={o.maxRows ?? 200} step={1} min={1} max={500} onChange={(v) => up({ maxRows: Math.round(v) })} />}
+
+      <h3 style="margin-top:12px">Column widths ({o.unit})</h3>
+      <div class="grid2">
+        {colSpansNow.map(([a, b], c) => (
+          <NumberField key={`col-${c}`} label={`Column ${c + 1}`} suffix={o.unit} value={+(((b - a) * o.width)).toFixed(3)} step={1} min={0.5} onChange={(v) => setSpan('col', c, v)} />
+        ))}
+      </div>
+      <div class="btn-row tight">
+        <button class="btn small" onClick={() => up({ columnWidths: Array.from({ length: o.columns }, () => 1) })}>Equal widths</button>
+      </div>
+      <h3 style="margin-top:12px">Row heights ({o.unit})</h3>
+      <div class="grid2">
+        {rowSpansNow.map(([a, b], r) => (
+          <NumberField key={`row-${r}`} label={`Row ${r + 1}`} suffix={o.unit} value={+(((b - a) * o.height)).toFixed(3)} step={1} min={0.5} onChange={(v) => setSpan('row', r, v)} />
+        ))}
+      </div>
+      <div class="btn-row tight">
+        <button class="btn small" onClick={() => up({ rowHeights: Array.from({ length: o.rows }, () => 1) })}>Equal heights</button>
+      </div>
+
+      {sel && resolved && (
+        <div class="cell-panel">
+          <h3>Cell R{sel.r + 1}C{sel.c + 1}{resolved.isHeader ? ' (header)' : ''}</h3>
+          <TextField label="Cell text — double-click the cell on the canvas to edit too" value={cellGrid[sel.r]?.[sel.c] ?? ''} onChange={(v) => setCellText(sel.r, sel.c, v)} wide />
+          <div class="grid2">
+            <div>
+              <span class="seg-label">Alignment</span>
+              {alignSeg(resolved.align, (a) => patchCell({ align: a }), 'Cell alignment')}
+            </div>
+            <div>
+              <span class="seg-label">Vertical</span>
+              {valignSeg(resolved.verticalAlign, (a) => patchCell({ verticalAlign: a }), 'Cell vertical alignment')}
+            </div>
+          </div>
+          <div class="grid2">
+            <NumberField label="Font size" suffix="pt" value={resolved.fontSize} step={1} min={3} onChange={(v) => patchCell({ fontSize: v })} />
+            <NumberField label="Padding" suffix="mm" value={o.cellStyles?.[keyOf(sel.r, sel.c)]?.padding ?? o.padding ?? 1} step={0.25} min={0} onChange={(v) => patchCell({ padding: v })} />
+            <ColorField label="Text colour" value={resolved.color ?? '#000000'} onChange={(v) => patchCell({ color: v })} />
+            <ColorField label="Cell fill" value={resolved.fill} allowNone onChange={(v) => patchCell({ fill: v === 'none' ? undefined : v })} />
+            <FontPicker value={resolved.fontFamily} onChange={(v) => patchCell({ fontFamily: v })} />
+          </div>
+          <div class="btn-row tight">
+            <button class={`chip${resolved.bold ? ' active' : ''}`} onClick={() => patchCell({ bold: !resolved.bold })}><b>B</b></button>
+            <button class={`chip${resolved.italic ? ' active' : ''}`} onClick={() => patchCell({ italic: !resolved.italic })}><i>I</i></button>
+            <span class="seg-sep" />
+            <button class="btn small" onClick={() => applyCellStyle(Array.from({ length: o.columns }, (_, c) => [sel.r, c] as [number, number]))}>Apply to row</button>
+            <button class="btn small" onClick={() => applyCellStyle(Array.from({ length: o.rows }, (_, r) => [r, sel.c] as [number, number]))}>Apply to column</button>
+            <button class="btn small danger" onClick={() => patchCell({ align: undefined, verticalAlign: undefined, fontSize: undefined, fontFamily: undefined, bold: undefined, italic: undefined, color: undefined, fill: undefined, padding: undefined })}>Clear cell style</button>
+          </div>
+        </div>
+      )}
+      {!sel && <p class="hint">Click a cell on the canvas to select it, then style just that cell here. Double-click a cell to edit its text in place.</p>}
+
       <div class="cells" style={{ gridTemplateColumns: `repeat(${o.columns}, minmax(0, 1fr))` }}>
         {Array.from({ length: o.rows }, (_, r) => Array.from({ length: o.columns }, (_, c) => (
-          <input key={`${r}-${c}`} value={cellGrid[r]?.[c] ?? ''} aria-label={`Row ${r + 1} column ${c + 1}`} onInput={(e) => {
-            const cells = cellGrid.map((row) => (Array.isArray(row) ? [...row] : []));
-            const target = (cells[r] ??= []);
-            // Pad first: assigning past the end would leave sparse holes that serialise to
-            // null and then fail document validation on the next load.
-            while (target.length < c) target.push('');
-            target[c] = (e.target as HTMLInputElement).value;
-            useStore.getState().updateObject(o.id, { cells } as never, `cell:${o.id}:${r}:${c}`);
-          }} />
+          <input
+            key={`${r}-${c}`} value={cellGrid[r]?.[c] ?? ''} aria-label={`Row ${r + 1} column ${c + 1}`}
+            class={sel?.r === r && sel?.c === c ? 'cell-input-active' : ''}
+            onFocus={() => useStore.getState().set({ tableCell: { id: o.id, r, c } })}
+            onInput={(e) => setCellText(r, c, (e.target as HTMLInputElement).value)}
+          />
         )))}
       </div>
     </>
@@ -562,14 +737,24 @@ function FontPicker({ value, onChange }: { value: string; onChange: (v: string) 
     <Field label="Font">
       <div class="color">
         <input list="ol-fonts" value={value} onInput={(e) => onChange((e.target as HTMLInputElement).value)} />
-        <label class="icon-btn" title="Upload a .ttf / .otf font" style="cursor:pointer">
+        <label class="icon-btn" title="Upload a .ttf / .otf font to the server (shared with everyone)" style="cursor:pointer">
           <Icon name="upload" size={16} />
-          <input type="file" accept=".ttf,.otf" hidden onChange={async (e) => {
+          <input type="file" accept=".ttf,.otf,.ttc" hidden onChange={async (e) => {
             const f = (e.target as HTMLInputElement).files?.[0];
             (e.target as HTMLInputElement).value = '';
             if (!f) return;
             try { onChange(await uploadFont(f)); setFonts(await fetchServerFonts(true)); }
             catch (err) { useStore.getState().toast(`Font upload failed: ${(err as Error).message}`, 'error'); }
+          }} />
+        </label>
+        <label class="icon-btn" title="Load a font from your computer into this browser only (TTF/OTF/WOFF/WOFF2/TTC)" style="cursor:pointer">
+          <Icon name="text" size={16} />
+          <input type="file" accept=".ttf,.otf,.ttc,.woff,.woff2,font/*" hidden onChange={async (e) => {
+            const f = (e.target as HTMLInputElement).files?.[0];
+            (e.target as HTMLInputElement).value = '';
+            if (!f) return;
+            try { onChange(await loadLocalFont(f)); }
+            catch (err) { useStore.getState().toast(`Could not load ${f.name}: ${(err as Error).message}`, 'error'); }
           }} />
         </label>
       </div>

@@ -61,6 +61,8 @@ interface State {
   clipboard: LabelObject[];
   /** Object whose properties are open in the floating editor window (double-click / context menu). */
   editorFor: string | null;
+  /** Cell selected on the canvas (for the table inspector's per-cell styling), if any. */
+  tableCell: { id: string; r: number; c: number } | null;
   /** Snapshot taken when a drag/resize starts; committed as one undo step. */
   txn: LabelDocument | null;
 
@@ -81,7 +83,7 @@ interface State {
   select: (ids: string[] | string | null, additive?: boolean) => void;
   undo: () => void;
   redo: () => void;
-  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'pluginTheme' | 'plugins' | 'authVersion' | 'account' | 'authState'>>) => void;
+  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'tableCell' | 'pluginTheme' | 'plugins' | 'authVersion' | 'account' | 'authState'>>) => void;
   cancelTxn: () => void;
   setRecords: (records: Record<string, unknown>[]) => void;
   setActiveRecord: (i: number) => void;
@@ -234,6 +236,7 @@ export const useStore = create<State>((set, get) => {
     staleRev: null,
     clipboard: [],
     editorFor: null,
+    tableCell: null,
     txn: null,
 
     setDoc: (doc, key) => apply(doc, key),
@@ -281,7 +284,11 @@ export const useStore = create<State>((set, get) => {
         const unit = toMm(1, o.unit);
         const nx = Math.min(Math.max(0, toMm(o.x, o.unit) + 2), Math.max(0, pageW - toMm(o.width, o.unit)));
         const ny = Math.min(Math.max(0, toMm(o.y, o.unit) + 2), Math.max(0, pageH - toMm(o.height, o.unit)));
-        return { ...structuredClone(o), id: newId(), x: +(nx / unit).toFixed(4), y: +(ny / unit).toFixed(4), locked: false };
+        const copy = { ...structuredClone(o), id: newId(), x: +(nx / unit).toFixed(4), y: +(ny / unit).toFixed(4), locked: false };
+        // A line's endpoint is absolute: shift it by the same delta as the box.
+        if (copy.type === 'shape' && copy.shape === 'line' && copy.x2 !== undefined) copy.x2 = +(copy.x2 + (nx - toMm(o.x, o.unit)) / unit).toFixed(4);
+        if (copy.type === 'shape' && copy.shape === 'line' && copy.y2 !== undefined) copy.y2 = +(copy.y2 + (ny - toMm(o.y, o.unit)) / unit).toFixed(4);
+        return copy;
       });
       apply({ ...doc, objects: [...doc.objects, ...copies] });
       set({ selected: copies.map((c) => c.id) });
@@ -310,12 +317,18 @@ export const useStore = create<State>((set, get) => {
       for (const g of geo) {
         const o = g.o;
         const unit = (mm: number) => +(mm / direct(o)).toFixed(4);
-        if (how === 'left') patches[o.id] = { x: unit(bounds.x0) };
-        if (how === 'right') patches[o.id] = { x: unit(bounds.x1 - g.w) };
-        if (how === 'hcenter') patches[o.id] = { x: unit((bounds.x0 + bounds.x1 - g.w) / 2) };
-        if (how === 'top') patches[o.id] = { y: unit(bounds.y0) };
-        if (how === 'bottom') patches[o.id] = { y: unit(bounds.y1 - g.h) };
-        if (how === 'vcenter') patches[o.id] = { y: unit((bounds.y0 + bounds.y1 - g.h) / 2) };
+        const patch: Partial<LabelObject> & { x2?: number; y2?: number } = {};
+        if (how === 'left') patch.x = unit(bounds.x0);
+        if (how === 'right') patch.x = unit(bounds.x1 - g.w);
+        if (how === 'hcenter') patch.x = unit((bounds.x0 + bounds.x1 - g.w) / 2);
+        if (how === 'top') patch.y = unit(bounds.y0);
+        if (how === 'bottom') patch.y = unit(bounds.y1 - g.h);
+        if (how === 'vcenter') patch.y = unit((bounds.y0 + bounds.y1 - g.h) / 2);
+        if (o.type === 'shape' && o.shape === 'line') {
+          if (patch.x !== undefined && o.x2 !== undefined) patch.x2 = +(o.x2 + patch.x - o.x).toFixed(4);
+          if (patch.y !== undefined && o.y2 !== undefined) patch.y2 = +(o.y2 + patch.y - o.y).toFixed(4);
+        }
+        patches[o.id] = patch;
       }
       get().updateObjects(patches, 'align');
     },
@@ -407,7 +420,7 @@ export const useStore = create<State>((set, get) => {
       if (savedSnapshot) writeLocal(SAVED_SNAPSHOT_KEY, savedSnapshot); else removeLocal(SAVED_SNAPSHOT_KEY);
       removeLocal(REMOTE_KEY);
       const inline = inlineRecords(doc) ?? [{ ...(doc.defaults ?? {}) }];
-      set({ doc, history: [], future: [], txn: null, editorFor: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
+      set({ doc, history: [], future: [], txn: null, editorFor: null, tableCell: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
       if (label) get().toast(label, 'success');
     },
     markSaved: () => {

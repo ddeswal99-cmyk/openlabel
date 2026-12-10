@@ -235,7 +235,7 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 .hit.locked { cursor: default; }
 .hit.locked.selected { outline-style: dashed; }
 .hit.hollow { pointer-events: none; }
-.hit.hollow .edge, .hit.hollow .handle { pointer-events: auto; }
+.hit.hollow .edge, .hit.hollow .handle, .hit.hollow .rotate-handle { pointer-events: auto; }
 .edge { position: absolute; cursor: move; }
 .e-t, .e-b { left: -4px; right: -4px; height: 8px; } .e-t { top: -4px; } .e-b { bottom: -4px; }
 .e-l, .e-r { top: -4px; bottom: -4px; width: 8px; } .e-l { left: -4px; } .e-r { right: -4px; }
@@ -248,6 +248,25 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 .h-nw { left: 0; top: 0; cursor: nwse-resize; } .h-n { left: 50%; top: 0; cursor: ns-resize; } .h-ne { right: 0; top: 0; margin-right: -4.5px; cursor: nesw-resize; }
 .h-e { right: 0; top: 50%; margin-right: -4.5px; cursor: ew-resize; } .h-se { right: 0; bottom: 0; margin-right: -4.5px; margin-bottom: -4.5px; cursor: nwse-resize; }
 .h-s { left: 50%; bottom: 0; margin-bottom: -4.5px; cursor: ns-resize; } .h-sw { left: 0; bottom: 0; margin-bottom: -4.5px; cursor: nesw-resize; } .h-w { left: 0; top: 50%; cursor: ew-resize; }
+.line-preview { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
+.endpoint-handle { border-radius: 50%; width: 11px; height: 11px; margin: -5.5px; cursor: grab; }
+.endpoint-handle:active { cursor: grabbing; }
+.rotate-handle {
+  position: absolute; left: 50%; top: -30px; width: 19px; height: 19px; margin-left: -9.5px; z-index: 3;
+  display: grid; place-items: center; border-radius: 50%; cursor: grab; user-select: none;
+  background: var(--surface); border: 1.5px solid var(--accent); color: var(--accent);
+  font-size: 12px; line-height: 1; box-shadow: var(--shadow-sm);
+}
+.rotate-handle::after { content: ''; position: absolute; left: 50%; top: 100%; width: 1.5px; height: 12px; margin-left: -0.75px; background: var(--accent); }
+.rotate-handle:active { cursor: grabbing; }
+.cell-hit { position: absolute; cursor: text; border: 1px solid transparent; }
+.cell-hit:hover { border-color: var(--accent-2); background: var(--accent-ring); }
+.cell-hit.active { border: 2px solid var(--accent-2); background: var(--accent-ring); }
+.cell-panel { margin-top: 12px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.seg-label { display: block; font-size: 11.5px; color: var(--text-2); font-weight: 550; margin-top: 8px; }
+.seg-sep { width: 1px; align-self: stretch; background: var(--border-strong); margin: 2px 2px; }
+.cell-input-active { border-color: var(--accent-2) !important; box-shadow: 0 0 0 2px var(--accent-ring) !important; }
+.cell-edit { width: 272px; }
 .marquee { position: absolute; border: 1px solid var(--accent); background: var(--accent-ring); pointer-events: none; }
 .marquee.create { border-style: dashed; }
 .guide { position: absolute; pointer-events: none; z-index: 3; background: var(--accent); box-shadow: 0 0 6px var(--accent-ring); }

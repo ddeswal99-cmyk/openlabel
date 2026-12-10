@@ -18,6 +18,8 @@ export * from './shapes.js';
 export * from './stock.js';
 export * from './scale.js';
 export * from './encoders.js';
+export * from './table.js';
+export * from './printer-fonts.js';
 export * from './render.js';
 export * from './printer-languages.js';
 export * from './registry.js';

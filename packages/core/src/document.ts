@@ -86,6 +86,27 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
       if (o.cells !== undefined && !(Array.isArray(o.cells) && o.cells.every((r) => Array.isArray(r) && r.every((c) => typeof c === 'string')))) {
         push(`Object ${id}: cells must be an array of rows of strings`);
       }
+      for (const k of ['columnWidths', 'rowHeights'] as const) {
+        if (o[k] !== undefined && !(Array.isArray(o[k]) && (o[k] as unknown[]).length <= MAX_GRID && (o[k] as unknown[]).every((v) => finite(v) && (v as number) > 0))) {
+          push(`Object ${id}: ${k} must be positive numbers (relative weights)`);
+        }
+      }
+      if (o.align !== undefined && !['left', 'center', 'right', 'justify'].includes(o.align as string)) push(`Object ${id}: table align must be left, center, right or justify`);
+      if (o.verticalAlign !== undefined && !['top', 'middle', 'bottom'].includes(o.verticalAlign as string)) push(`Object ${id}: table verticalAlign must be top, middle or bottom`);
+      if (o.cellStyles !== undefined) {
+        if (!isObj(o.cellStyles)) push(`Object ${id}: cellStyles must be an object keyed "row,column"`);
+        else for (const [key, style] of Object.entries(o.cellStyles)) {
+          const m = /^(\d+),(\d+)$/.exec(key);
+          if (!m || Number(m[1]) >= MAX_GRID || Number(m[2]) >= MAX_GRID) { push(`Object ${id}: cellStyles key "${key}" must be "row,column"`); continue; }
+          if (!isObj(style)) { push(`Object ${id}: cellStyles["${key}"] must be an object`); continue; }
+          if (style.align !== undefined && !['left', 'center', 'right', 'justify'].includes(style.align as string)) push(`Object ${id}: cellStyles["${key}"].align is invalid`);
+          if (style.verticalAlign !== undefined && !['top', 'middle', 'bottom'].includes(style.verticalAlign as string)) push(`Object ${id}: cellStyles["${key}"].verticalAlign is invalid`);
+          if (style.fontSize !== undefined && !(finite(style.fontSize) && (style.fontSize as number) > 0)) push(`Object ${id}: cellStyles["${key}"].fontSize must be a positive number`);
+          if (style.padding !== undefined && !(finite(style.padding) && (style.padding as number) >= 0)) push(`Object ${id}: cellStyles["${key}"].padding must be a non-negative number`);
+          for (const k of ['bold', 'italic'] as const) if (style[k] !== undefined && typeof style[k] !== 'boolean') push(`Object ${id}: cellStyles["${key}"].${k} must be a boolean`);
+          for (const k of ['color', 'fill', 'fontFamily'] as const) if (style[k] !== undefined && typeof style[k] !== 'string') push(`Object ${id}: cellStyles["${key}"].${k} must be a string`);
+        }
+      }
     }
     // A plugin object is checked against its plugin's property schema (when the plugin is loaded;
     // otherwise it is kept as-is and refused at print).

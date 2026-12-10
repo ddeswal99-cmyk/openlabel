@@ -7,7 +7,7 @@ import { existsSync, readdirSync, readFileSync as readFileSyncImpl, statSync } f
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
-const FAMILY_HINT = /(arial|helvetica|liberation|dejavu|noto ?sans|roboto|inter|segoe|verdana|tahoma|calibri|courier|consol|menlo|ocr|times|georgia)/i;
+const FAMILY_HINT = /(arial|helvetica|liberation|dejavu|noto|roboto|inter|segoe|verdana|tahoma|calibri|cambria|courier|consol|menlo|monaco|ocr|times|georgia|ubuntu|lato|montserrat|open ?sans|source ?sans|fira|pt ?sans|pt ?serif|playfair|merriweather|oswald|bebas|carlito|caladea|aptos|trebuchet|impact|andale|geneva)/i;
 const FONT_EXT = /\.(ttf|otf|ttc)$/i;
 const MAX_FILES = 80;
 

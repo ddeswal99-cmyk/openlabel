@@ -187,6 +187,17 @@ function Designer() {
         const patches = Object.fromEntries(st.doc.objects.filter((o) => st.selected.includes(o.id) && !o.locked)
           .map((o) => [o.id, { x: +(o.x + dx / toMm(1, o.unit)).toFixed(3), y: +(o.y + dy / toMm(1, o.unit)).toFixed(3) }]));
         st.updateObjects(patches, 'nudge');
+      } else if (!mod && (key === '[' || key === ']' || key === '{' || key === '}') && st.selected.length) {
+        // Rotate the selection: [ / ] by 15°, with Alt by 1°, with Shift by 45°.
+        // (Shift+[ types "{" on US layouts, hence both spellings.)
+        e.preventDefault();
+        const deg = e.shiftKey ? 45 : e.altKey ? 1 : 15;
+        const delta = (key === ']' || key === '}') ? deg : -deg;
+        const norm = (d: number) => ((Math.round(d * 10) / 10) % 360 + 360) % 360;
+        const patches = Object.fromEntries(st.doc.objects
+          .filter((o) => st.selected.includes(o.id) && !o.locked)
+          .map((o) => [o.id, { rotation: norm((o.rotation ?? 0) + delta) }]));
+        st.updateObjects(patches);
       } else if (!mod && !e.altKey) {
         if (key === '?') { st.set({ dialog: 'help' }); return; }
         const t = tools.find((x) => x.key === key);
@@ -303,7 +314,8 @@ const SHORTCUTS: [string, string][] = [
   ['Delete / Backspace', 'Remove selection'], ['Arrow keys', 'Nudge (⇧ ×5 · ⌥ ×0.1 mm)'],
   ['Esc', 'Clear selection, select tool'], ['Ctrl/⌘ + wheel', 'Zoom at pointer'],
   ['Space / middle-drag', 'Pan the canvas'], ['Alt (while dragging)', 'Move without snapping'],
-  ['Shift (while resizing)', 'Keep proportions'], ['? ', 'This shortcuts list'],
+  ['Shift (while resizing)', 'Keep proportions'], ['Shift (while rotating)', '15° steps (handle)'],
+  ['[ / ]', 'Rotate selection 15° (⌥ 1° · ⇧ 45°)'], ['? ', 'This shortcuts list'],
   ['V T B Q R E L Y I G', 'Tools: select, text, barcode, QR, rect, ellipse, line, symbol, image, table'],
 ];
 
