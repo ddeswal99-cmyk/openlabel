@@ -261,7 +261,7 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 .quick-edit-label { font-size: 11px; font-weight: 650; color: var(--accent); text-transform: uppercase; letter-spacing: .05em; }
 .quick-edit textarea { width: 100%; resize: vertical; }
 .quick-edit-hint { font-size: 11px; color: var(--muted); }
-.quick-edit-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.quick-edit-actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .object-window {
   position: fixed; z-index: 70; width: min(384px, calc(100vw - 32px)); max-height: 78vh;
   display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border);

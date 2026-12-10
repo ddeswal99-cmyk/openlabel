@@ -654,7 +654,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const htmlById = new Map<string, string>();
   for (const o of drawn) htmlById.set(o.id, markupFor(o));
   const quickObj = quickEdit ? doc.objects.find((o) => o.id === quickEdit.id) : undefined;
-  const quickW = quickObj ? Math.min(pageW * k, Math.max(210, mmOf(quickObj.width, quickObj.unit) * k)) : 0;
+  const quickW = quickObj ? Math.min(pageW * k, Math.max(252, mmOf(quickObj.width, quickObj.unit) * k)) : 0;
   const quickLeft = quickObj ? Math.min(Math.max(0, mmOf(quickObj.x, quickObj.unit) * k), Math.max(0, pageW * k - quickW)) : 0;
   // Place the popup just below the object (or above it near the bottom edge) instead of
   // exactly on its selection outline — on-outline reads as misaligned and the resize

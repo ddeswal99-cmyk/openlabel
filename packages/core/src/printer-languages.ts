@@ -481,6 +481,16 @@ function fitMag2d(fit: BarcodeFit | undefined, w: number, h: number, q = 0): num
 }
 
 /** Symbol module counts (columns × rows) from a barcode fit, for EPL Data Matrix c/r. */
+/** Centred origin for a magnification-sized 2D symbol (canvas "meet" fit), like ZPL's origin2d. */
+function origin2dCentered(fit: BarcodeFit | undefined, x: number, y: number, w: number, h: number, q: number, mag: number): [number, number] {
+  const d = fitDims2d(fit);
+  if (!d) return [x + q, y + q];
+  return [
+    Math.min(x + q + Math.max(0, Math.round((w - 2 * q - d.cols * mag) / 2)), x + Math.max(0, w - 1)),
+    Math.min(y + q + Math.max(0, Math.round((h - 2 * q - d.rows * mag) / 2)), y + Math.max(0, h - 1)),
+  ];
+}
+
 function fitDims2d(fit: BarcodeFit | undefined): { cols: number; rows: number } | undefined {
   if (!fit || fit.modules <= 0) return undefined;
   const scale = fit.barsWidth / fit.modules;
@@ -756,17 +766,18 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         const s = resolveSymbology(o.symbology);
         const q = qDots(o, dpi);
         const fit2d = options.barcodeFits?.[o.id];
-        if (s.bwip === 'qrcode') { out.push(`b${x + q},${y + q},Q,m2,s${Math.min(10, fitMag2d(fit2d, w, h, q) ?? Math.max(1, Math.round(h / 60)))},${eplQuote(data)}`); continue; }
+        if (s.bwip === 'qrcode') { const mag = Math.min(10, fitMag2d(fit2d, w, h, q) ?? Math.max(1, Math.round(h / 60))); const [ox, oy] = origin2dCentered(fit2d, x, y, w, h, q, mag); out.push(`b${ox},${oy},Q,m2,s${mag},${eplQuote(data)}`); continue; }
         if (s.bwip === 'datamatrix') {
           // EPL2 manual: c/r are the symbol's column/row counts and h the minimum module
           // size in dots (1–40) — not cell dimensions. Without a fit, let the printer
           // auto-calculate the geometry and only pin a module size.
           const dims = fitDims2d(fit2d);
           const mag = Math.min(40, Math.max(1, fitMag2d(fit2d, w, h, q) ?? Math.round(h / 24)));
-          out.push(`b${x + q},${y + q},D,h${mag}${dims ? `,c${dims.cols},r${dims.rows}` : ''},${eplQuote(data)}`);
+          const [ox, oy] = origin2dCentered(fit2d, x, y, w, h, q, mag);
+          out.push(`b${ox},${oy},D,h${mag}${dims ? `,c${dims.cols},r${dims.rows}` : ''},${eplQuote(data)}`);
           continue;
         }
-        if (s.bwip === 'azteccode') { out.push(`b${x + q},${y + q},A,d${Math.min(55, Math.max(1, fitMag2d(fit2d, w, h, q) ?? Math.round(h / 24)))},${eplQuote(data)}`); continue; }
+        if (s.bwip === 'azteccode') { const mag = Math.min(55, Math.max(1, fitMag2d(fit2d, w, h, q) ?? Math.round(h / 24))); const [ox, oy] = origin2dCentered(fit2d, x, y, w, h, q, mag); out.push(`b${ox},${oy},A,d${mag},${eplQuote(data)}`); continue; }
         if (s.bwip === 'maxicode') { out.push(`b${x},${y},M,m4,${eplQuote(data)}`); continue; }
         if (s.bwip === 'pdf417') { out.push(`b${x + q},${y + q},P,${Math.max(1, w - 2 * q)},${Math.max(1, h - 2 * q)},${eplQuote(data)}`); continue; }
         const type: Record<string, string> = {
@@ -918,7 +929,10 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
         if (s.bwip === 'qrcode') {
           const ec = /^[LMQH]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : 'M';
           const q = qDots(o, dpi);
-          out.push(`QRCODE ${x + q},${y + q},${ec},${Math.min(10, fitMag2d(options.barcodeFits?.[o.id], w, h, q) ?? Math.max(1, Math.round(h / 30)))},A,${rot},${tsplQuote(data)}`);
+          const fit = options.barcodeFits?.[o.id];
+          const mag = Math.min(10, fitMag2d(fit, w, h, q) ?? Math.max(1, Math.round(h / 30)));
+          const [ox, oy] = origin2dCentered(fit, x, y, w, h, q, mag);
+          out.push(`QRCODE ${ox},${oy},${ec},${mag},A,${rot},${tsplQuote(data)}`);
           if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
           continue;
         }
@@ -933,7 +947,7 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
           if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
           continue;
         }
-        if (s.bwip === 'azteccode') { const q = qDots(o, dpi); out.push(`AZTEC ${x + q},${y + q},${rot},${Math.min(20, fitMag2d(options.barcodeFits?.[o.id], w, h, q) ?? Math.max(1, Math.round(h / 24)))},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
+        if (s.bwip === 'azteccode') { const q = qDots(o, dpi); const fit = options.barcodeFits?.[o.id]; const mag = Math.min(20, fitMag2d(fit, w, h, q) ?? Math.max(1, Math.round(h / 24))); const [ox, oy] = origin2dCentered(fit, x, y, w, h, q, mag); out.push(`AZTEC ${ox},${oy},${rot},${mag},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'maxicode') { out.push(`MAXICODE ${x},${y},4,${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'pdf417') { const q = qDots(o, dpi); out.push(`PDF417 ${x + q},${y + q},${Math.max(1, w - 2 * q)},${Math.max(1, h - 2 * q)},${rot},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'codablockf' && tspl2) {

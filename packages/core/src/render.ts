@@ -192,6 +192,9 @@ const viewBoxSize = (vb: string): [number, number] => {
  * barcodes like the canvas does ("meet" fit inside the object box) instead of using a fixed
  * module width and the full box height.
  */
+/** bwip symbologies whose modules are 2*scale viewBox units wide (all others: 1*scale). */
+const BWIP_PITCH2 = new Set(['qrcode', 'microqrcode', 'gs1qrcode', 'swissqrcode', 'datamatrix', 'datamatrixrectangular', 'azteccode']);
+
 export function barcodeFits(doc: LabelDocument, options: RenderOptions = {}): Record<string, BarcodeFit> {
   const ctx = contextFor(doc, options);
   const out: Record<string, BarcodeFit> = {};
@@ -208,7 +211,13 @@ export function barcodeFits(doc: LabelDocument, options: RenderOptions = {}): Re
       const [barsWidth, barsHeight] = viewBoxSize(encodeBarcode({ ...opts, includetext: false }).viewBox);
       const scale = Number(opts.scale) || 1;
       if (viewWidth > 0 && viewHeight > 0 && barsWidth > 0 && barsHeight > 0) {
-        out[o.id] = { modules: Math.round(barsWidth / scale), viewWidth, viewHeight, barsWidth, barsHeight };
+        // bwip renders QR-family/Data Matrix/Aztec modules at 2*scale viewBox units (measured
+        // pitch: scale 4 -> 8 units/module), while PDF417/Code39/etc. use 1*scale. Dividing by
+        // `scale` alone doubles the module count for those, which halved every native 2D
+        // magnification (printed QR/DM/Aztec at half the canvas size).
+        const sym = resolveSymbology(o.symbology);
+        const pitchFactor = sym.family === '2d' && BWIP_PITCH2.has(sym.bwip) ? 2 : 1;
+        out[o.id] = { modules: Math.round(barsWidth / (scale * pitchFactor)), viewWidth, viewHeight, barsWidth, barsHeight };
       }
     } catch { /* unencodable: barcodeErrors refuses the job */ }
   }
