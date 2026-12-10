@@ -6,7 +6,7 @@ import { LANGUAGES, useT } from './i18n';
 import { ensureFontFaces } from './fonts';
 import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
-import { Inspector } from './components/Inspector';
+import { Inspector, ObjectPanel } from './components/Inspector';
 import { tools, type ToolId } from './components/tools';
 
 type DialogsModule = typeof import('./components/Dialogs');
@@ -199,6 +199,7 @@ function Designer() {
       </div>
       <StatusBar />
       <Toasts />
+      <ObjectWindow />
       {dialog === 'print' && (dialogs ? <dialogs.PrintDialog /> : <DialogLoading title="Print" />)}
       {dialog === 'library' && (dialogs ? <dialogs.LibraryDialog /> : <DialogLoading title="Label library" />)}
       {dialog === 'wizard' && (dialogs ? <dialogs.WizardDialog /> : <DialogLoading title="New label" />)}
@@ -210,6 +211,51 @@ function Designer() {
 function DialogLoading({ title }: { title: string }) {
   const close = () => useStore.getState().set({ dialog: null });
   return <Modal title={title} onClose={close}><p class="hint">Loading…</p></Modal>;
+}
+
+/** Floating, draggable properties window for one object (double-click / context menu). */
+function ObjectWindow() {
+  const editorFor = useStore((s) => s.editorFor);
+  const obj = useStore((s) => (s.editorFor ? s.doc.objects.find((o) => o.id === s.editorFor) : undefined));
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (editorFor && !obj) useStore.getState().set({ editorFor: null });
+  }, [editorFor, obj]);
+  useEffect(() => {
+    if (editorFor) setPos({ x: Math.max(8, (innerWidth - 380) / 2), y: 84 });
+  }, [editorFor]);
+  if (!editorFor || !obj || !pos) return null;
+  const close = () => useStore.getState().set({ editorFor: null });
+  const startDrag = (e: PointerEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    const x0 = e.clientX, y0 = e.clientY, start = pos;
+    const move = (ev: PointerEvent) => {
+      setPos({
+        x: Math.min(innerWidth - 120, Math.max(8, start.x + ev.clientX - x0)),
+        y: Math.min(innerHeight - 80, Math.max(8, start.y + ev.clientY - y0)),
+      });
+    };
+    const up = () => {
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', up);
+      removeEventListener('pointercancel', up);
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
+  };
+  return (
+    <div class="object-window" role="dialog" aria-label={`Properties: ${obj.name ?? obj.type}`} style={{ left: `${pos.x}px`, top: `${pos.y}px` }}>
+      <div class="object-window-head" onPointerDown={startDrag as never}>
+        <span>{obj.name ?? obj.type} · Properties</span>
+        <IconButton icon="x" label="Close properties" onClick={close} />
+      </div>
+      <div class="object-window-body">
+        <ObjectPanel o={obj} />
+      </div>
+    </div>
+  );
 }
 
 const SHORTCUTS: [string, string][] = [
@@ -320,7 +366,6 @@ function TopBar() {
       <div class="doc-title" title={docName}>
         <input
           class="doc-name" value={nameDraft ?? docName} aria-label="Document name" spellcheck={false}
-          style={{ width: `${Math.max(6, (nameDraft ?? docName).length + 1)}ch` }}
           onFocus={() => setNameDraft(docName)}
           onInput={(e) => setNameDraft((e.target as HTMLInputElement).value)}
           onBlur={() => {

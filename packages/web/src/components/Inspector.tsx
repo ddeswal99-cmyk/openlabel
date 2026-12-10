@@ -6,7 +6,7 @@ import {
 import { api, useStore, type Tab } from '../store';
 import { COMMON_FONTS, fetchServerFonts, uploadFont, type ServerFont } from '../fonts';
 import { useT } from '../i18n';
-import { ColorField, CommitTextField, Field, Icon, IconButton, NumberField, Select, TextField, Toggle } from '../ui';
+import { ColorField, CommitTextField, ContextMenu, Field, Icon, IconButton, NumberField, Select, TextField, Toggle, type CtxMenuItem } from '../ui';
 
 const FAMILIES: Record<string, string> = { linear: 'Linear', stacked: 'Stacked', '2d': '2D', postal: 'Postal' };
 
@@ -184,7 +184,7 @@ function PagePanel() {
   );
 }
 
-function ObjectPanel({ o }: { o: LabelObject }) {
+export function ObjectPanel({ o }: { o: LabelObject }) {
   const doc = useStore((s) => s.doc);
   const s = useStore.getState;
   const up = (patch: Partial<LabelObject>) => s().updateObject(o.id, patch);
@@ -404,13 +404,41 @@ function LayersTab() {
   const doc = useStore((s) => s.doc);
   const selected = useStore((s) => s.selected);
   const s = useStore.getState;
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: CtxMenuItem[] } | null>(null);
   const list = [...doc.objects].reverse();
   const selectedSet = new Set(selected);
   if (!list.length) return <p class="hint">No objects yet. Pick a tool on the left and click the label.</p>;
+  const openMenu = (e: MouseEvent, o: LabelObject) => {
+    e.preventDefault();
+    if (!selectedSet.has(o.id)) s().select(o.id);
+    const st = s();
+    const items: CtxMenuItem[] = [
+      { label: 'Edit properties', icon: 'design', onClick: () => st.set({ editorFor: o.id }) },
+      { separator: true },
+      { label: 'Duplicate', icon: 'copy', shortcut: 'Ctrl+D', onClick: () => st.duplicateSelected() },
+      { label: 'Copy', shortcut: 'Ctrl+C', onClick: () => st.copy() },
+      { separator: true },
+      { label: 'Bring forward', icon: 'up', onClick: () => st.reorder(o.id, 'up') },
+      { label: 'Send backward', icon: 'down', onClick: () => st.reorder(o.id, 'down') },
+      { label: 'Bring to front', onClick: () => st.reorder(o.id, 'top') },
+      { label: 'Send to back', onClick: () => st.reorder(o.id, 'bottom') },
+      { separator: true },
+      {
+        label: typeof o.visible === 'string' ? 'Visibility from “Show when” rule' : o.visible === false ? 'Show' : 'Hide',
+        icon: o.visible === false ? 'eye' : 'eyeOff', disabled: typeof o.visible === 'string',
+        onClick: () => st.updateObject(o.id, { visible: o.visible === false ? undefined : false }),
+      },
+      { label: o.locked ? 'Unlock' : 'Lock', icon: o.locked ? 'unlock' : 'lock', onClick: () => st.updateObject(o.id, { locked: !o.locked }) },
+      { separator: true },
+      { label: 'Delete', icon: 'trash', shortcut: 'Del', danger: true, disabled: o.locked, onClick: () => st.removeSelected() },
+    ];
+    setCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
   return (
-    <ul class="layers">
-      {list.map((o) => (
-        <li key={o.id} class={selectedSet.has(o.id) ? 'active' : ''}>
+    <>
+      <ul class="layers">
+        {list.map((o) => (
+          <li key={o.id} class={selectedSet.has(o.id) ? 'active' : ''} onContextMenu={(e) => openMenu(e as unknown as MouseEvent, o)}>
           <button class="layer-name" onClick={(e) => s().select(o.id, e.shiftKey)}>
             <Icon name={o.type === 'shape' ? (o.shape === 'ellipse' ? 'ellipse' : o.shape === 'line' ? 'line' : 'rect') : o.type === 'barcode' ? 'barcode' : (['text', 'image', 'table', 'symbol'].includes(o.type) ? o.type : 'file')} size={15} />
             <span>{o.name ?? o.type}</span>
@@ -428,8 +456,10 @@ function LayersTab() {
           <IconButton icon="copy" label="Duplicate this layer" onClick={() => { s().select(o.id); s().duplicateSelected(); }} />
           <IconButton icon="trash" label="Delete this layer" kind="danger" disabled={o.locked} onClick={() => { s().select(o.id); s().removeSelected(); }} />
         </li>
-      ))}
-    </ul>
+        ))}
+      </ul>
+      {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={() => setCtxMenu(null)} />}
+    </>
   );
 }
 

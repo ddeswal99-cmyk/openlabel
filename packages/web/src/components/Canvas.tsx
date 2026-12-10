@@ -4,7 +4,7 @@ import {
   type InterpolateContext, type LabelDocument, type LabelObject, type Unit,
 } from '@openlabel/core';
 import { useStore } from '../store';
-import { IconButton } from '../ui';
+import { ContextMenu, IconButton, type CtxMenuItem } from '../ui';
 import { tools, type ToolId } from './tools';
 
 const PX_PER_MM = 96 / 25.4;
@@ -59,7 +59,7 @@ function objectUsesContext(o: LabelObject): boolean {
 
 type Handle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 type Gesture =
-  | { kind: 'move'; x0: number; y0: number; start: Record<string, { x: number; y: number }> }
+  | { kind: 'move'; x0: number; y0: number; start: Record<string, { x: number; y: number; w: number; h: number }> }
   | { kind: 'resize'; id: string; handle: Handle; x0: number; y0: number; box: { x: number; y: number; w: number; h: number } }
   | { kind: 'marquee'; x0: number; y0: number; x1: number; y1: number }
   | { kind: 'create'; tool: ToolId; x0: number; y0: number; x1: number; y1: number }
@@ -98,6 +98,12 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const rafRef = useRef<number | undefined>(undefined);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceRef = useRef(false);
+  const [guides, setGuides] = useState<{ x?: number; y?: number }>({});
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: CtxMenuItem[] } | null>(null);
+  const [quickEdit, setQuickEdit] = useState<{ id: string } | null>(null);
+  const [quickText, setQuickText] = useState('');
+  const quickCancelRef = useRef(false);
+  const clipLen = useStore((s) => s.clipboard.length);
 
   const pageW = mmOf(doc.page.width, doc.page.unit);
   const pageH = mmOf(doc.page.height, doc.page.unit);
@@ -228,12 +234,48 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const applyDrag = (g: Gesture, p: Pt, mods: Mods) => {
     const s = st();
     if (g.kind === 'move') {
-      const dx = p.x - g.x0, dy = p.y - g.y0;
+      const rawDx = p.x - g.x0, rawDy = p.y - g.y0;
+      let dx = rawDx, dy = rawDy;
+      let snapX = true, snapY = true;
+      // Smart guides: snap the moving bounds' edges/centre to other objects' edges/centre
+      // (and the page edges/centre) within a few screen pixels. A guide hit wins over grid snap.
+      const starts = Object.values(g.start);
+      const bx0 = Math.min(...starts.map((v) => v.x)), bx1 = Math.max(...starts.map((v) => v.x + v.w));
+      const by0 = Math.min(...starts.map((v) => v.y)), by1 = Math.max(...starts.map((v) => v.y + v.h));
+      const candX = [0, pageW / 2, pageW];
+      const candY = [0, pageH / 2, pageH];
+      for (const o of s.doc.objects) {
+        if (g.start[o.id] || !onSide(o, s.doc, side)) continue;
+        const ox = mmOf(o.x, o.unit), oy = mmOf(o.y, o.unit);
+        candX.push(ox, ox + mmOf(o.width, o.unit) / 2, ox + mmOf(o.width, o.unit));
+        candY.push(oy, oy + mmOf(o.height, o.unit) / 2, oy + mmOf(o.height, o.unit));
+      }
+      const thresh = 6 / k;
+      let guideX: number | undefined, guideY: number | undefined;
+      let bestX = thresh, bestY = thresh;
+      for (const anchor of [bx0 + rawDx, bx1 + rawDx, (bx0 + bx1) / 2 + rawDx]) {
+        for (const line of candX) {
+          const d = Math.abs(line - anchor);
+          if (d <= bestX) { bestX = d; guideX = line; dx = rawDx + (line - anchor); }
+        }
+      }
+      for (const anchor of [by0 + rawDy, by1 + rawDy, (by0 + by1) / 2 + rawDy]) {
+        for (const line of candY) {
+          const d = Math.abs(line - anchor);
+          if (d <= bestY) { bestY = d; guideY = line; dy = rawDy + (line - anchor); }
+        }
+      }
+      if (guideX !== undefined) snapX = false;
+      if (guideY !== undefined) snapY = false;
+      setGuides({ x: guideX, y: guideY });
       const patches: Record<string, Partial<LabelObject>> = {};
       for (const [id, start] of Object.entries(g.start)) {
         const o = s.doc.objects.find((x) => x.id === id);
         if (!o) continue;
-        patches[id] = { x: fromMm(snapV(start.x + dx, mods), o.unit), y: fromMm(snapV(start.y + dy, mods), o.unit) };
+        patches[id] = {
+          x: fromMm(snapX ? snapV(start.x + dx, mods) : Math.round((start.x + dx) * 100) / 100, o.unit),
+          y: fromMm(snapY ? snapV(start.y + dy, mods) : Math.round((start.y + dy) * 100) / 100, o.unit),
+        };
       }
       s.updateObjects(patches);
     } else if (g.kind === 'resize') {
@@ -287,7 +329,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const p = toPage(e);
     s.begin();
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    setGesture({ kind: 'move', x0: p.x, y0: p.y, start: Object.fromEntries(movable.map((m) => [m.id, { x: mmOf(m.x, m.unit), y: mmOf(m.y, m.unit) }])) });
+    setGesture({ kind: 'move', x0: p.x, y0: p.y, start: Object.fromEntries(movable.map((m) => [m.id, { x: mmOf(m.x, m.unit), y: mmOf(m.y, m.unit), w: mmOf(m.width, m.unit), h: mmOf(m.height, m.unit) }])) });
   };
 
   const onHandleDown = (e: PointerEvent, o: LabelObject, handle: Handle) => {
@@ -351,7 +393,11 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const s = st();
     const mods: Mods = { altKey: e.altKey, shiftKey: e.shiftKey };
     if (g.kind === 'move' || g.kind === 'resize') {
-      applyDrag(g, toPage(e), mods); // land exactly where the pointer was released
+      const end = toPage(e);
+      // A plain click (no real movement) must not spend an undo step on identical geometry.
+      const moved = Math.abs(end.x - g.x0) > 0.001 || Math.abs(end.y - g.y0) > 0.001;
+      if (moved) applyDrag(g, end, mods); // land exactly where the pointer was released
+      setGuides({});
       s.commit();
     }
     if (g.kind === 'marquee') {
@@ -396,17 +442,148 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     if (!g) return;
     flushPending();
     cancelPending();
+    setGuides({});
     if (g.kind === 'move' || g.kind === 'resize') st().commit();
     setGesture(null);
   };
 
   useEffect(() => () => { cancelPending(); st().commit(); }, []);
 
+  const openQuick = (o: LabelObject) => {
+    if (o.type !== 'text' && o.type !== 'barcode') return;
+    quickCancelRef.current = false;
+    setQuickText(o.type === 'text' ? o.text : o.data);
+    setQuickEdit({ id: o.id });
+  };
+  const commitQuick = () => {
+    const id = quickEdit?.id;
+    setQuickEdit(null);
+    if (!id || quickCancelRef.current) return;
+    const o = st().doc.objects.find((x) => x.id === id);
+    if (o?.type === 'text') st().updateObject(id, { text: quickText });
+    else if (o?.type === 'barcode') st().updateObject(id, { data: quickText });
+  };
+  const cancelQuick = () => { quickCancelRef.current = true; setQuickEdit(null); };
+
+  type CtxEv = { clientX: number; clientY: number; preventDefault: () => void; stopPropagation: () => void; target: EventTarget | null };
+  const openObjectMenu = (e: CtxEv, o: LabelObject) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const s = st();
+    if (!s.selected.includes(o.id)) s.select(o.id);
+    const selIds = st().selected;
+    const multi = selIds.length > 1;
+    const selObjs = st().doc.objects.filter((x) => selIds.includes(x.id));
+    const allLocked = selObjs.length > 0 && selObjs.every((x) => x.locked);
+    const items: CtxMenuItem[] = [];
+    if ((o.type === 'text' || o.type === 'barcode') && !o.locked) {
+      items.push({ label: o.type === 'text' ? 'Edit text…' : 'Edit barcode data…', icon: o.type, onClick: () => openQuick(o) });
+    }
+    items.push(
+      { label: 'Edit properties…', icon: 'design', onClick: () => s.set({ editorFor: o.id }) },
+      { separator: true },
+      { label: 'Duplicate', icon: 'copy', shortcut: 'Ctrl+D', disabled: !selIds.length, onClick: () => s.duplicateSelected() },
+      { label: 'Copy', shortcut: 'Ctrl+C', disabled: !selIds.length, onClick: () => s.copy() },
+      { separator: true },
+      { label: 'Bring forward', icon: 'up', onClick: () => s.reorder(o.id, 'up') },
+      { label: 'Send backward', icon: 'down', onClick: () => s.reorder(o.id, 'down') },
+      { label: 'Bring to front', onClick: () => s.reorder(o.id, 'top') },
+      { label: 'Send to back', onClick: () => s.reorder(o.id, 'bottom') },
+    );
+    if (multi) {
+      items.push(
+        { separator: true },
+        { label: `Align ${selIds.length} objects: left`, onClick: () => s.align('left') },
+        { label: 'Align centre horizontally', onClick: () => s.align('hcenter') },
+        { label: 'Align right', onClick: () => s.align('right') },
+        { label: 'Align top', onClick: () => s.align('top') },
+        { label: 'Align centre vertically', onClick: () => s.align('vcenter') },
+        { label: 'Align bottom', onClick: () => s.align('bottom') },
+      );
+    }
+    items.push(
+      { separator: true },
+      { label: o.locked ? 'Unlock' : 'Lock', icon: o.locked ? 'unlock' : 'lock', onClick: () => s.updateObject(o.id, { locked: !o.locked }) },
+      {
+        label: typeof o.visible === 'string' ? 'Visibility from “Show when” rule' : o.visible === false ? 'Show' : 'Hide',
+        icon: o.visible === false ? 'eye' : 'eyeOff', disabled: typeof o.visible === 'string',
+        onClick: () => s.updateObject(o.id, { visible: o.visible === false ? undefined : false }),
+      },
+      { separator: true },
+      { label: multi ? `Delete ${selIds.length} objects` : 'Delete', icon: 'trash', shortcut: 'Del', danger: true, disabled: allLocked, onClick: () => s.removeSelected() },
+    );
+    setCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const zoomMenuItems = (): CtxMenuItem[] => [
+    { label: 'Zoom in', shortcut: 'Ctrl+wheel', onClick: () => st().set({ zoom: clampZoom(zoom * 1.25) }) },
+    { label: 'Zoom out', onClick: () => st().set({ zoom: clampZoom(zoom / 1.25) }) },
+    { label: 'Actual size (100%)', onClick: () => st().set({ zoom: 1 }) },
+    { label: 'Fit to window', icon: 'fit', onClick: fit },
+  ];
+
+  const addToolAt = (toolId: ToolId, p: Pt) => {
+    const def = tools.find((t) => t.id === toolId);
+    if (!def?.create) return;
+    const obj = def.create(newId());
+    const mods: Mods = { altKey: false, shiftKey: false };
+    const wMm = mmOf(obj.width, obj.unit), hMm = mmOf(obj.height, obj.unit);
+    const xMm = Math.min(Math.max(snapV(p.x, mods), 0), Math.max(0, pageW - wMm));
+    const yMm = Math.min(Math.max(snapV(p.y, mods), 0), Math.max(0, pageH - hMm));
+    Object.assign(obj, { x: fromMm(xMm, obj.unit), y: fromMm(yMm, obj.unit) });
+    if (doc.page.sides === 2 && side === 'back') (obj as LabelObject & { side?: string }).side = 'back';
+    st().addObject(obj);
+    setTool('select');
+  };
+
+  const onPageContextMenu = (e: CtxEv) => {
+    if ((e.target as HTMLElement | null)?.closest?.('.hit, .quick-edit')) return;
+    e.preventDefault();
+    const raw = toPage(e);
+    const p = { x: Math.min(pageW, Math.max(0, raw.x)), y: Math.min(pageH, Math.max(0, raw.y)) };
+    const s = st();
+    setCtxMenu({
+      x: e.clientX, y: e.clientY,
+      items: [
+        { label: 'Paste', shortcut: 'Ctrl+V', icon: 'copy', disabled: clipLen === 0, onClick: () => s.paste() },
+        {
+          label: 'Select all', shortcut: 'Ctrl+A',
+          onClick: () => s.select(s.doc.objects.filter((o) => !o.locked && onSide(o, s.doc, side)).map((o) => o.id)),
+        },
+        { separator: true },
+        { label: 'Add text here', icon: 'text', onClick: () => addToolAt('text', p) },
+        { label: 'Add barcode here', icon: 'barcode', onClick: () => addToolAt('barcode', p) },
+        { label: 'Add QR code here', icon: 'qr', onClick: () => addToolAt('qr', p) },
+        { label: 'Add rectangle here', icon: 'rect', onClick: () => addToolAt('rect', p) },
+        { label: 'Add image here', icon: 'image', onClick: () => addToolAt('image', p) },
+        { label: 'Add table here', icon: 'table', onClick: () => addToolAt('table', p) },
+        { separator: true },
+        ...zoomMenuItems(),
+      ],
+    });
+  };
+
   const rect = gesture && (gesture.kind === 'marquee' || gesture.kind === 'create') ? gesture : null;
   const single = selected.length === 1 ? doc.objects.find((o) => o.id === selected[0]) : undefined;
   // Compute each object's markup once per render and share it between the SVG and hit layers.
   const htmlById = new Map<string, string>();
   for (const o of drawn) htmlById.set(o.id, markupFor(o));
+  const quickObj = quickEdit ? doc.objects.find((o) => o.id === quickEdit.id) : undefined;
+  const quickW = quickObj ? Math.min(pageW * k, Math.max(210, mmOf(quickObj.width, quickObj.unit) * k)) : 0;
+  const quickLeft = quickObj ? Math.min(Math.max(0, mmOf(quickObj.x, quickObj.unit) * k), Math.max(0, pageW * k - quickW)) : 0;
+  // Place the popup just below the object (or above it near the bottom edge) instead of
+  // exactly on its selection outline — on-outline reads as misaligned and the resize
+  // handles/label poke out around the popup's edges.
+  const quickTop = (() => {
+    if (!quickObj) return 0;
+    const objTop = mmOf(quickObj.y, quickObj.unit) * k;
+    const objH = mmOf(quickObj.height, quickObj.unit) * k;
+    const estH = 172;
+    const pageHPx = pageH * k;
+    if (objTop + objH + 8 + estH <= pageHPx + 8) return objTop + objH + 8;
+    if (objTop - estH - 8 >= 0) return objTop - estH - 8;
+    return Math.min(Math.max(0, objTop + 8), Math.max(0, pageHPx - estH));
+  })();
 
   return (
     <>
@@ -424,6 +601,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
               onPointerUp={onUp as never}
               onPointerCancel={onCancel}
               onLostPointerCapture={onCancel}
+              onContextMenu={onPageContextMenu as never}
             >
               <svg class="page-svg" viewBox={`0 0 ${pageW * PX_PER_MM} ${pageH * PX_PER_MM}`} width="100%" height="100%">
                 <rect width="100%" height="100%" fill={bg} />
@@ -444,12 +622,18 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                       transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
                     }}
                     onPointerDown={(e) => onObjectDown(e as unknown as PointerEvent, o)}
+                    onContextMenu={(e) => openObjectMenu(e as never, o)}
+                    onDblClick={(e) => {
+                      e.stopPropagation();
+                      if ((o.type === 'text' || o.type === 'barcode') && !o.locked) openQuick(o);
+                      else st().set({ editorFor: o.id });
+                    }}
                     onClick={(e) => e.stopPropagation()}
                     title={o.name ?? o.type}
                   >
                     {hollow && <><span class="edge e-t" /><span class="edge e-b" /><span class="edge e-l" /><span class="edge e-r" /></>}
-                    {sel && <span class="hit-label">{o.name ?? o.type}</span>}
-                    {sel && single?.id === o.id && !o.locked && (['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as Handle[]).map((h) => (
+                    {sel && quickEdit?.id !== o.id && <span class="hit-label">{o.name ?? o.type}</span>}
+                    {sel && quickEdit?.id !== o.id && single?.id === o.id && !o.locked && (['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as Handle[]).map((h) => (
                       <span key={h} class={`handle h-${h}`} onPointerDown={(e) => onHandleDown(e as unknown as PointerEvent, o, h)} />
                     ))}
                   </div>
@@ -461,6 +645,45 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                   width: `${Math.abs(rect.x1 - rect.x0) * k}px`, height: `${Math.abs(rect.y1 - rect.y0) * k}px`,
                 }} />
               )}
+              {guides.x !== undefined && <div class="guide guide-x" style={{ left: `${guides.x * k}px` }} aria-hidden="true" />}
+              {guides.y !== undefined && <div class="guide guide-y" style={{ top: `${guides.y * k}px` }} aria-hidden="true" />}
+              {quickObj && (quickObj.type === 'text' || quickObj.type === 'barcode') && (
+                <div
+                  class="quick-edit" style={{ left: `${quickLeft}px`, top: `${quickTop}px`, width: `${quickW}px` }}
+                  onPointerDown={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()}
+                >
+                  <span class="quick-edit-label">{quickObj.name ?? quickObj.type}</span>
+                  {quickObj.type === 'text' ? (
+                    <textarea
+                      rows={3} value={quickText} aria-label="Text content" autoFocus
+                      onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
+                      onInput={(e) => setQuickText((e.target as HTMLTextAreaElement).value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') cancelQuick();
+                        else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) commitQuick();
+                      }}
+                      onBlur={commitQuick}
+                    />
+                  ) : (
+                    <input
+                      value={quickText} aria-label="Barcode data" spellcheck={false} autoFocus
+                      onFocus={(e) => (e.currentTarget as HTMLInputElement).select()}
+                      onInput={(e) => setQuickText((e.target as HTMLInputElement).value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') cancelQuick();
+                        else if (e.key === 'Enter') commitQuick();
+                      }}
+                      onBlur={commitQuick}
+                    />
+                  )}
+                  <span class="quick-edit-hint">{quickObj.type === 'text' ? 'Ctrl+Enter commits · Esc cancels' : 'Enter commits · Esc cancels'}</span>
+                  <div class="quick-edit-actions">
+                    <button type="button" class="btn small" onMouseDown={(e) => e.preventDefault()} onClick={cancelQuick}>Cancel</button>
+                    <button type="button" class="btn small" onMouseDown={(e) => e.preventDefault()} onClick={() => { const id = quickObj.id; commitQuick(); st().set({ editorFor: id }); }}>Properties…</button>
+                    <button type="button" class="btn small primary" onMouseDown={(e) => e.preventDefault()} onClick={commitQuick}>Done</button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -468,12 +691,16 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       {doc.objects.length === 0 && (
         <div class="canvas-hint" aria-hidden="true">Pick a tool on the left, then click or drag on the label to place it.</div>
       )}
-      <div class="zoom-pill" aria-label="Zoom">
+      <div
+        class="zoom-pill" aria-label="Zoom"
+        onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, items: zoomMenuItems() }); }}
+      >
         <IconButton icon="minus" label="Zoom out" onClick={() => st().set({ zoom: clampZoom(zoom / 1.25) })} />
         <button class="zoom-label" onClick={() => st().set({ zoom: 1 })} title="Actual size">{Math.round(zoom * 100)}%</button>
         <IconButton icon="plus" label="Zoom in" onClick={() => st().set({ zoom: clampZoom(zoom * 1.25) })} />
         <IconButton icon="fit" label="Fit to window" onClick={fit} />
       </div>
+      {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={() => setCtxMenu(null)} />}
     </>
   );
 }

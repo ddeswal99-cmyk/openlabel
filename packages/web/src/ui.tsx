@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 
 /** Minimal stroke icon set (24×24 grid), inlined to avoid an icon-font download. */
 const PATHS: Record<string, string> = {
@@ -211,6 +211,55 @@ export function Modal({ title, onClose, children, footer, wide }: { title: strin
         <div class="modal-body">{children}</div>
         {footer && <footer>{footer}</footer>}
       </div>
+    </div>
+  );
+}
+
+export type CtxMenuItem =
+  | { label: string; icon?: string; shortcut?: string; disabled?: boolean; danger?: boolean; onClick: () => void }
+  | { separator: true };
+
+/** Right-click menu: fixed at the pointer, clamped to the viewport, closes on outside click/Esc/scroll. */
+export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; items: CtxMenuItem[]; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ x, y });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    setPos({ x: Math.max(8, Math.min(x, innerWidth - r.width - 8)), y: Math.max(8, Math.min(y, innerHeight - r.height - 8)) });
+  }, [x, y]);
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest?.('.context-menu')) onClose();
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const onScrollOrResize = () => onClose();
+    addEventListener('pointerdown', onDown);
+    addEventListener('keydown', onKey);
+    addEventListener('scroll', onScrollOrResize, true);
+    addEventListener('resize', onScrollOrResize);
+    return () => {
+      removeEventListener('pointerdown', onDown);
+      removeEventListener('keydown', onKey);
+      removeEventListener('scroll', onScrollOrResize, true);
+      removeEventListener('resize', onScrollOrResize);
+    };
+  }, [onClose]);
+  return (
+    <div ref={ref} class="menu context-menu" role="menu" style={{ left: `${pos.x}px`, top: `${pos.y}px` }}>
+      {items.map((item, i) => 'separator' in item
+        ? <hr key={i} />
+        : (
+          <button
+            key={i} type="button" role="menuitem" class={item.danger ? 'ctx-danger' : ''} disabled={item.disabled}
+            onClick={() => { onClose(); item.onClick(); }}
+          >
+            {item.icon && <Icon name={item.icon} size={15} />}
+            <span>{item.label}</span>
+            {item.shortcut && <kbd>{item.shortcut}</kbd>}
+          </button>
+        ))}
     </div>
   );
 }

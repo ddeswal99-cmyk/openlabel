@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, type LabelDocument, type StockPreset } from '@openlabel/core';
+import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, sheetGrid, type LabelDocument, type StockPreset } from '@openlabel/core';
 import { ApiError, api, readLocal, removeLocal, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
@@ -39,6 +39,20 @@ export function WizardDialog() {
     api<{ id: string; name: string; description: string }[]>('/api/templates').then((l) => { if (live) setUserTemplates(l.filter((x) => x.id.startsWith('user:'))); }).catch(() => undefined);
     return () => { live = false; };
   }, []);
+
+  // Rough shape preview: the physical sheet (with margins/gaps and the label grid) scaled
+  // to fit — updates live when a stock preset is picked or custom dimensions change.
+  const preview = useMemo(() => {
+    const entry = TEMPLATE_LIBRARY.find((x) => x.id === templateId);
+    let preset: StockPreset | undefined;
+    if (stockId === 'custom') preset = { id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h };
+    else if (stockId !== 'keep') preset = STOCK_PRESETS.find((p) => p.id === stockId);
+    const basePage = entry ? entry.build().page : emptyDocument('preview').page;
+    if (!entry && !preset) return null;
+    const page = preset ? applyStock(basePage, preset) : basePage;
+    return { g: sheetGrid(page), preset };
+  }, [stockId, templateId, custom.w, custom.h]);
+  const fmtMm = (n: number) => `${+n.toFixed(1)} mm`;
 
   const create = async () => {
     try {
@@ -102,6 +116,39 @@ export function WizardDialog() {
             ))}
           </div>
         </div>
+      </div>
+      <div class="wizard-preview" aria-live="polite">
+        {preview ? (() => {
+          const { g, preset } = preview;
+          const scale = Math.min(260 / Math.max(1, g.width), 108 / Math.max(1, g.height));
+          const cells = g.cols * g.rows;
+          return (
+            <>
+              <div class="wizard-preview-stage">
+                <div class={`wizard-sheet${cells === 1 ? ' single' : ''}`} style={{ width: `${g.width * scale}px`, height: `${g.height * scale}px` }}>
+                  {cells <= 120
+                    ? Array.from({ length: g.rows }, (_, r) => Array.from({ length: g.cols }, (_, c) => (
+                      <span
+                        key={`${r}-${c}`}
+                        class={`wizard-cell${r === 0 && c === 0 ? ' first' : ''}`}
+                        style={{
+                          left: `${(g.left + c * (g.cellW + g.gapX)) * scale}px`,
+                          top: `${(g.top + r * (g.cellH + g.gapY)) * scale}px`,
+                          width: `${g.cellW * scale}px`, height: `${g.cellH * scale}px`,
+                        }}
+                      />
+                    )))
+                    : <span class="wizard-sheet-note">{cells}-up sheet</span>}
+                </div>
+              </div>
+              <p class="hint">
+                {fmtMm(g.cellW)} × {fmtMm(g.cellH)} label
+                {cells > 1 ? ` · ${g.cols} × ${g.rows} per sheet (${fmtMm(g.width)} × ${fmtMm(g.height)} mm)` : ''}
+                {preset ? ` · ${preset.label}` : ''}
+              </p>
+            </>
+          );
+        })() : <p class="hint">No preview for server templates — the size comes from the template.</p>}
       </div>
     </Modal>
   );
@@ -262,11 +309,19 @@ export function PrintDialog() {
         <>
           <div class="grid2">
             <Field label="Printer (QZ Tray)">
-              <input list="qz-printers" value={cfg.printer} placeholder="System default" aria-label="QZ printer name"
-                onInput={(e) => up({ printer: (e.target as HTMLInputElement).value })} />
-              <datalist id="qz-printers">{qzPrinters.map((p) => <option key={p} value={p} />)}</datalist>
+              <select value={cfg.printer} aria-label="QZ printer" onChange={(e) => up({ printer: (e.target as HTMLSelectElement).value })}>
+                <option value="">System default</option>
+                {cfg.printer && !qzPrinters.includes(cfg.printer) && <option value={cfg.printer}>{cfg.printer} (custom)</option>}
+                {qzPrinters.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
             </Field>
-            <TextField label="Backup printer (optional)" value={qzSettings.backupPrinter} placeholder="Another printer name" onChange={(v) => updQz({ backupPrinter: v })} />
+            <Field label="Backup printer (optional)">
+              <select value={qzSettings.backupPrinter} aria-label="QZ backup printer" onChange={(e) => updQz({ backupPrinter: (e.target as HTMLSelectElement).value })}>
+                <option value="">(none)</option>
+                {qzSettings.backupPrinter && !qzPrinters.includes(qzSettings.backupPrinter) && <option value={qzSettings.backupPrinter}>{qzSettings.backupPrinter} (custom)</option>}
+                {qzPrinters.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+            </Field>
           </div>
           <div class="btn-row">
             <button class="btn small" disabled={qzBusy} onClick={() => void connectQz()}>{qzBusy ? 'Connecting…' : 'Connect to QZ Tray'}</button>

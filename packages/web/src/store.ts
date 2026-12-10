@@ -32,6 +32,8 @@ interface State {
   /** Set when another editor saved a newer revision of the open document. */
   staleRev: number | null;
   clipboard: LabelObject[];
+  /** Object whose properties are open in the floating editor window (double-click / context menu). */
+  editorFor: string | null;
   /** Snapshot taken when a drag/resize starts; committed as one undo step. */
   txn: LabelDocument | null;
 
@@ -52,7 +54,7 @@ interface State {
   select: (ids: string[] | string | null, additive?: boolean) => void;
   undo: () => void;
   redo: () => void;
-  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev'>>) => void;
+  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor'>>) => void;
   setRecords: (records: Record<string, unknown>[]) => void;
   setActiveRecord: (i: number) => void;
   patchRecord: (values: Record<string, unknown>) => void;
@@ -141,6 +143,7 @@ export const useStore = create<State>((set, get) => {
     remote: null,
     staleRev: null,
     clipboard: [],
+    editorFor: null,
     txn: null,
 
     setDoc: (doc, key) => apply(doc, key),
@@ -218,6 +221,8 @@ export const useStore = create<State>((set, get) => {
     commit: () => set((s) => {
       if (!s.txn) return s;
       if (s.txn === s.doc) return { txn: null };
+      // A drag that ends where it started (or snapped back) is not an edit.
+      try { if (JSON.stringify(s.txn) === JSON.stringify(s.doc)) return { txn: null }; } catch { /* fall through */ }
       return { txn: null, history: [...s.history, { doc: s.txn, at: Date.now() }].slice(-HISTORY_LIMIT), future: [] };
     }),
     select: (ids, additive) => set((s) => {
@@ -289,7 +294,7 @@ export const useStore = create<State>((set, get) => {
       // Opening starts a fresh history: undo must not swap in another document under this one's
       // records and library revision.
       const inline = inlineRecords(doc) ?? [{ ...(doc.defaults ?? {}) }];
-      set({ doc, history: [], future: [], txn: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
+      set({ doc, history: [], future: [], txn: null, editorFor: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
       if (label) get().toast(label, 'success');
     },
     markSaved: () => set({ dirty: false }),
