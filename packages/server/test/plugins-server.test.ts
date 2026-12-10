@@ -203,12 +203,12 @@ describe('plugin drift (approvals and reprints record the plugins a label used)'
     expect(again.json().pluginDrift).toEqual(['openlabel.inspection-seal changed from 1.0.0 to 1.0.1 since approval']);
     const reprint = await s2.call('POST', `/api/reprints/${jobId}`, 'o', {});
     expect(reprint.statusCode, reprint.body).toBe(200);
-    expect(reprint.json().pluginDrift).toEqual(['openlabel.inspection-seal changed from 1.0.0 to 1.0.1 since approval']);
+    expect(reprint.json().pluginDrift).toEqual(['openlabel.inspection-seal changed from 1.0.0 to 1.0.1 since the original print']);
     const audit = (await s2.call('GET', '/api/audit', 'a')).json() as { action: string; detail?: string }[];
     const drift = audit.filter((e) => e.action === 'print:plugin-drift');
     expect(drift.map((e) => e.detail)).toEqual(expect.arrayContaining([
-      'since approval: openlabel.inspection-seal changed from 1.0.0 to 1.0.1 since approval',
-      'since the original print: openlabel.inspection-seal changed from 1.0.0 to 1.0.1 since approval',
+      'openlabel.inspection-seal changed from 1.0.0 to 1.0.1 since approval',
+      'openlabel.inspection-seal changed from 1.0.0 to 1.0.1 since the original print',
     ]));
     const jobs = (await s2.call('GET', '/api/reprints', 'o')).json() as { plugins?: { version: string }[] }[];
     expect(jobs[0]!.plugins?.[0]?.version).toBe('1.0.1');
@@ -276,5 +276,78 @@ describe('print history survives restarts (Reprint list)', () => {
     for (let i = 0; i < 8; i++) h.add({ id: `j${i}`, at: '', documentId: 'd', documentName: 'd', format: 'pdf', transport: 'file', copies: 1, labels: 1 });
     expect(readFileSync(f2, 'utf8').trim().split('\n').length).toBeLessThanOrEqual(6);
     expect(new PersistentPrintHistory(f2, 3).list(10).map((j) => j.id)).toEqual(['j7', 'j6', 'j5']);
+  });
+});
+
+describe('recheck regressions', () => {
+  it('a failed settings write leaves the effective values and listeners untouched', async () => {
+    // Parent directory does not exist: persisting config.json must fail.
+    const store = new PluginConfigStore(join(tmp(), 'missing', 'config.json'));
+    const manifest = { id: 'acme.x', configuration: { properties: { title: { type: 'string', default: 'a' } } } } as never;
+    let notified = 0;
+    store.onChange('acme.x', () => { notified++; });
+    expect(() => store.update(manifest, { title: 'b' })).toThrow();
+    expect(store.values(manifest)).toEqual({ title: 'a' });
+    expect(notified).toBe(0);
+  });
+
+  it('routes.register called twice keeps both batches; disposing one removes only its routes', async () => {
+    const d = tmp();
+    writePlugin(d, 'acme.tworoutes', { main: { server: 'server.mjs' }, permissions: ['server.routes'] }, {
+      'server.mjs': `export function activate(ctx) {
+        const first = ctx.routes.register([{ method: 'GET', path: '/a', handler: () => ({ a: 1 }) }]);
+        ctx.routes.register([
+          { method: 'GET', path: '/b', handler: () => ({ b: 2 }) },
+          { method: 'GET', path: '/drop', handler: () => { first.dispose(); return { dropped: true }; } },
+        ]);
+      }`,
+    });
+    const s = server(d);
+    expect((await s.call('GET', '/api/plugins/acme.tworoutes/a', 'v')).json()).toEqual({ a: 1 });
+    expect((await s.call('GET', '/api/plugins/acme.tworoutes/b', 'v')).json()).toEqual({ b: 2 });
+    expect((await s.call('GET', '/api/plugins/acme.tworoutes/drop', 'v')).json()).toEqual({ dropped: true });
+    expect((await s.call('GET', '/api/plugins/acme.tworoutes/a', 'v')).statusCode).toBe(404);
+    expect((await s.call('GET', '/api/plugins/acme.tworoutes/b', 'v')).json()).toEqual({ b: 2 });
+    await s.app.close();
+  });
+
+  it('a route without a handler and an unknown event name fail activation instead of silently never working', async () => {
+    const make = () => new ServerPluginHost({
+      routes: new PluginRouteTable(), events: new HostEventBus(new PluginLogs(() => undefined)),
+      services: new ServiceRegistry(), config: new PluginConfigStore(join(tmp(), 'c.json')),
+      logs: new PluginLogs(() => undefined), host, dataRoot: tmp(),
+      documents: { get: () => undefined, list: () => [] }, audit: () => undefined,
+    });
+    const m = (id: string) => ({ id, version: '1.0.0', displayName: id, engines: { openlabel: '*' }, apiVersion: 1, permissions: ['server.routes'] } as never);
+    await expect(make().load(m('acme.nohandler'), async () => ({
+      activate: (ctx: { routes: { register(r: unknown[]): void } }) => ctx.routes.register([{ method: 'GET', path: '/x' }]),
+    }))).rejects.toThrow(/handler/);
+    await expect(make().load(m('acme.badevent'), async () => ({
+      activate: (ctx: { events: { on(n: string, f: () => void): void } }) => ctx.events.on('print:bogus', () => undefined),
+    }))).rejects.toThrow(/unknown host event/);
+  });
+
+  it('the server entry file is not served as a browser asset, but core code still is', async () => {
+    const s = server(dataDirWith('openlabel.print-stats', 'openlabel.inspection-seal'));
+    const src = await s.app.inject({ method: 'GET', url: '/plugin-assets/openlabel.print-stats/server.mjs' });
+    expect(src.statusCode).toBe(404);
+    const core = await s.app.inject({ method: 'GET', url: '/plugin-assets/openlabel.inspection-seal/core.mjs' });
+    expect(core.statusCode).toBe(200);
+    expect(core.headers['content-type']).toMatch(/javascript/);
+    await s.app.close();
+  });
+
+  it('print history tolerates an unreadable file and tightens its permissions on load', async () => {
+    const { PersistentPrintHistory } = await import('../src/store.js');
+    const dirAsFile = join(tmp(), 'history-dir');
+    mkdirSync(dirAsFile);
+    expect(() => new PersistentPrintHistory(dirAsFile, 200)).not.toThrow();
+    expect(new PersistentPrintHistory(dirAsFile, 200).list(10)).toEqual([]);
+
+    const f = join(tmp(), 'h.jsonl');
+    writeFileSync(f, `${JSON.stringify({ id: 'j1', at: '', documentId: 'd', documentName: 'd', format: 'pdf', transport: 'file', copies: 1, labels: 1 })}\n`, { mode: 0o644 });
+    const h = new PersistentPrintHistory(f, 200);
+    expect(h.list(10).map((j) => j.id)).toEqual(['j1']);
+    if (process.platform !== 'win32') expect((await import('node:fs')).statSync(f).mode & 0o777).toBe(0o600);
   });
 });

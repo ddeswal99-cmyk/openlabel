@@ -7,14 +7,14 @@
  * lifecycle hygiene: a plugin that fails to activate, times out, or throws later is contained,
  * logged and rolled back, and everything it registered is disposed with it.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
   DisposableStore, toDisposable,
   type ConfigProperty, type Disposable, type HostEvents, type PluginManifest, type ServerPluginContext, type ServerPluginModule, type ServerRoute,
 } from '@openlabel/plugin-api';
-import type { PluginRouteTable } from './dispatcher.js';
+import type { PluginRoute, PluginRouteTable } from './dispatcher.js';
 
 export const SERVER_ACTIVATION_TIMEOUT_MS = 5000;
 const LOG_LINES = 300;
@@ -108,12 +108,20 @@ export class PluginConfigStore {
     }
     if (errors.length) throw new ConfigError(errors.join('; '));
     if (!changed.length) return [];
-    this.data = { ...this.data, [manifest.id]: next };
-    if (!Object.keys(next).length) delete this.data[manifest.id];
+    // Persist first, commit in memory only once the new values are on disk: a failed write
+    // must leave the effective settings (and listeners) untouched, not silently diverge.
+    const data = { ...this.data, [manifest.id]: next };
+    if (!Object.keys(next).length) delete data[manifest.id];
     const tmp = `${this.file}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
-    renameSync(tmp, this.file);
+    try {
+      writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+      renameSync(tmp, this.file);
+    } catch (e) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw e;
+    }
     try { chmodSync(this.file, 0o600); } catch { /* not supported (Windows) */ }
+    this.data = data;
     for (const k of changed) for (const fn of [...(this.listeners.get(manifest.id) ?? [])]) { try { fn(k); } catch { /* listener errors are the plugin's */ } }
     return changed;
   }
@@ -140,11 +148,15 @@ function checkValue(k: string, p: ConfigProperty, v: unknown): string | undefine
 
 // ------------------------------------------------------------------ events / services ----------
 
+const HOST_EVENT_NAMES = new Set<string>(['document:opened', 'document:changed', 'print:before', 'print:after', 'print:failed']);
+
 /** Host events to plugin listeners. A listener that throws (or rejects) is logged, never propagated. */
 export class HostEventBus {
   private listeners = new Map<keyof HostEvents, Set<{ id: string; fn: (e: never) => unknown }>>();
   constructor(private logs: PluginLogs) {}
   on<K extends keyof HostEvents>(id: string, name: K, fn: (e: HostEvents[K]) => unknown): Disposable {
+    // A mistyped event name must fail loudly at activation, not silently never fire.
+    if (!HOST_EVENT_NAMES.has(name)) throw new Error(`unknown host event "${String(name)}" (use one of: ${[...HOST_EVENT_NAMES].join(', ')})`);
     const set = this.listeners.get(name) ?? new Set();
     const entry = { id, fn: fn as (e: never) => unknown };
     set.add(entry);
@@ -212,6 +224,16 @@ export class ServerPluginHost {
       const module = await withTimeout(importCode(), timeoutMs, `Loading ${id} (server)`) as ServerPluginModule;
       if (typeof module?.activate !== 'function') throw new Error('its server entry does not export an activate(ctx) function');
       const canRoute = (manifest.permissions ?? []).includes('server.routes');
+      // Routes accumulate across register() calls: each call adds a batch (its Disposable
+      // removes just that batch), instead of replacing the plugin's earlier routes.
+      const routeBatches = new Map<object, PluginRoute[]>();
+      let mountedRoutes: Disposable | undefined;
+      const remountRoutes = (): void => {
+        const all = [...routeBatches.values()].flat();
+        const next = all.length ? d.routes.mount(id, all) : undefined;
+        mountedRoutes?.dispose();
+        mountedRoutes = next;
+      };
       const ctx: ServerPluginContext = {
         pluginId: id, version: manifest.version, runtime: 'server',
         host: { ...d.host, runtime: 'server' }, subscriptions: store, logger,
@@ -225,10 +247,14 @@ export class ServerPluginHost {
           register: (routes: ServerRoute[]) => {
             if (!canRoute) throw new Error('routes need the "server.routes" permission in plugin.json');
             if (!Array.isArray(routes)) throw new Error('routes.register takes a list of routes');
-            for (const r of routes) if (r.role !== undefined && !ROLES.includes(r.role)) throw new Error(`route ${r.method} ${r.path}: role must be one of ${ROLES.join(', ')}`);
-            return store.add(d.routes.mount(id, routes.map((r) => ({
+            for (const r of routes) {
+              if (!r || typeof r.handler !== 'function') throw new Error(`route ${r?.method} ${r?.path}: each route needs a handler function`);
+              if (r.role !== undefined && !ROLES.includes(r.role)) throw new Error(`route ${r.method} ${r.path}: role must be one of ${ROLES.join(', ')}`);
+            }
+            const batch = {};
+            routeBatches.set(batch, routes.map((r) => ({
               method: r.method, path: r.path, role: r.role,
-              handler: async (req, reply) => {
+              handler: async (req: Parameters<PluginRoute['handler']>[0], reply: Parameters<PluginRoute['handler']>[1]) => {
                 try {
                   return await r.handler({ ...req, headers: stripCredentials(req.headers) }, reply as never);
                 } catch (e) {
@@ -237,7 +263,9 @@ export class ServerPluginHost {
                   throw new PluginHttpError(500, `Plugin ${id} failed: ${(e as Error)?.message ?? e}`);
                 }
               },
-            }))));
+            })));
+            try { remountRoutes(); } catch (e) { routeBatches.delete(batch); throw e; }
+            return store.add(toDisposable(() => { if (routeBatches.delete(batch)) remountRoutes(); }));
           },
         },
         events: { on: (name, fn) => store.add(d.events.on(id, name, fn)) },

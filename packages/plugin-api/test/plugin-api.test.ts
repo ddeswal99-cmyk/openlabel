@@ -79,6 +79,9 @@ describe('validateManifest', () => {
     expect(errs({ configuration: { properties: { n: { type: 'number', default: 0, minimum: 1 } } } })).toMatch(/outside/);
     expect(errs({ configuration: { properties: { k: { type: 'string', secret: true, scope: 'browser' } } } })).toMatch(/secret cannot have browser scope/);
     expect(errs({ configuration: { properties: { k: { type: 'string', secret: true, default: 'x' } } } })).toMatch(/secret cannot have a default/);
+    // The settings UI collects secrets in a password field (text), so a non-string secret could never be entered.
+    expect(errs({ configuration: { properties: { pin: { type: 'integer', secret: true } } } })).toMatch(/secret must be a string/);
+    expect(errs({ configuration: { properties: { flag: { type: 'boolean', secret: true } } } })).toMatch(/secret must be a string/);
   });
   it('code contributions need the matching runtime entry', () => {
     expect(errs({ contributes: { objectTypes: [{ id: 'seal' }] } })).toMatch(/needs main\.core/);

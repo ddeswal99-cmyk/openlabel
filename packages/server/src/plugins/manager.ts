@@ -326,6 +326,9 @@ export class PluginManager {
     if (!l || !type) return undefined;
     try {
       const full = insidePlugin(l.dir, rel);
+      // Server code is never for the browser: the main.server entry is not a browser asset.
+      const serverEntry = l.manifest.main?.server;
+      if (serverEntry && full === insidePlugin(l.dir, serverEntry)) return undefined;
       return existsSync(full) && statSync(full).isFile() ? { path: full, type } : undefined;
     } catch { return undefined; }
   }

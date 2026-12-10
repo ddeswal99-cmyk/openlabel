@@ -308,9 +308,9 @@ export function buildServer(options: ServerOptions = {}) {
     const approval = stored?.status === 'approved' && hashDocument(stored.document) === hashDocument(doc)
       ? stored.signatures.filter((s) => s.action === 'approve').at(-1) : undefined;
     const baseline = reprint?.plugins ?? approval?.plugins;
-    const drift = baseline && used.length ? pluginDrift(baseline, plugins.fingerprints(), used) : [];
+    const drift = baseline && used.length ? pluginDrift(baseline, plugins.fingerprints(), used, reprint ? 'the original print' : 'approval') : [];
     if (drift.length) {
-      store.auditLog().record({ user, action: 'print:plugin-drift', documentId: doc.id, detail: `${reprint ? 'since the original print' : 'since approval'}: ${drift.join('; ')}`.slice(0, 500) });
+      store.auditLog().record({ user, action: 'print:plugin-drift', documentId: doc.id, detail: drift.join('; ').slice(0, 500) });
     }
     pluginEvents.emit('print:before', { documentId: doc.id, format, records: records.length, user });
     let job: PrintJobRecord;

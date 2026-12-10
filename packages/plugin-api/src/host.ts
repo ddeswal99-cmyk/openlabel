@@ -71,18 +71,19 @@ export interface PluginFingerprint { id: string; version: string; sha256: string
 /**
  * Compare the plugin set recorded at approval with the current one. Only plugins the
  * document requires matter. Per the user decision, drift warns and is audited — it does
- * not block printing.
+ * not block printing. `baseline` names when the recorded set was taken ("approval" for an
+ * approval signature, "the original print" for a reprint) and words the messages.
  */
-export function pluginDrift(approved: PluginFingerprint[], current: PluginFingerprint[], required: string[]): string[] {
+export function pluginDrift(approved: PluginFingerprint[], current: PluginFingerprint[], required: string[], baseline = 'approval'): string[] {
   const a = new Map(approved.map((p) => [p.id, p]));
   const c = new Map(current.map((p) => [p.id, p]));
   const out: string[] = [];
   for (const id of [...new Set(required)].sort()) {
     const was = a.get(id), now = c.get(id);
-    if (!now && was) out.push(`${id} ${was.version} was used at approval but is not loaded now`);
-    else if (now && !was) out.push(`${id} ${now.version} is loaded but was not part of the approval`);
+    if (!now && was) out.push(`${id} ${was.version} was recorded at ${baseline} but is not loaded now`);
+    else if (now && !was) out.push(`${id} ${now.version} is loaded but was not recorded at ${baseline}`);
     else if (now && was && (now.version !== was.version || now.sha256 !== was.sha256)) {
-      out.push(now.version !== was.version ? `${id} changed from ${was.version} to ${now.version} since approval` : `${id} ${now.version} code changed since approval`);
+      out.push(now.version !== was.version ? `${id} changed from ${was.version} to ${now.version} since ${baseline}` : `${id} ${now.version} code changed since ${baseline}`);
     }
   }
   return out;

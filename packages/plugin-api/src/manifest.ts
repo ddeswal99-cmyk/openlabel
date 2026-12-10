@@ -273,6 +273,7 @@ export function validateManifest(input: unknown): ManifestResult {
         for (const b of ['minimum', 'maximum'] as const) if (p[b] !== undefined && !(typeof p[b] === 'number' && Number.isFinite(p[b]))) errors.push(`${where}.${b} must be a number`);
         if (p.scope !== undefined && p.scope !== 'server' && p.scope !== 'browser') errors.push(`${where}.scope must be server or browser`);
         if (p.secret !== undefined && typeof p.secret !== 'boolean') errors.push(`${where}.secret must be a boolean`);
+        if (p.secret && p.type !== 'string') errors.push(`${where}: a secret must be a string (the settings UI collects it as text; declare a PIN as type string)`);
         if (p.secret && p.scope === 'browser') errors.push(`${where}: a secret cannot have browser scope`);
         if (p.secret && p.default !== undefined) errors.push(`${where}: a secret cannot have a default value`);
       }

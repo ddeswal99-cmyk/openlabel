@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AuditLog, CounterStore, PrintHistory, canonicalJson, sha256, type AuditEntry, type LabelDocument, type PrintJobRecord } from '@openlabel/core/node';
 
@@ -95,12 +95,16 @@ export class PersistentPrintHistory extends PrintHistory {
   private lines = 0;
   constructor(private file: string, limit = 200) {
     super(limit);
-    if (!existsSync(file)) return;
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try { const j = JSON.parse(line) as PrintJobRecord; if (j && typeof j.id === 'string') { this.jobs.push(j); this.lines++; } } catch { /* torn last line after a crash */ }
-    }
-    if (this.jobs.length > this.limit) this.jobs.splice(0, this.jobs.length - this.limit);
+    // History is best-effort: an unreadable file (a directory, no permission…) must not stop the server starting.
+    try {
+      if (!existsSync(file) || !statSync(file).isFile()) return;
+      try { chmodSync(file, 0o600); } catch { /* not supported (Windows) */ }
+      for (const line of readFileSync(file, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try { const j = JSON.parse(line) as PrintJobRecord; if (j && typeof j.id === 'string') { this.jobs.push(j); this.lines++; } } catch { /* torn last line after a crash */ }
+      }
+      if (this.jobs.length > this.limit) this.jobs.splice(0, this.jobs.length - this.limit);
+    } catch { /* start empty */ }
   }
   override add(job: PrintJobRecord): void {
     super.add(job);
@@ -110,6 +114,7 @@ export class PersistentPrintHistory extends PrintHistory {
         const tmp = `${this.file}.tmp`;
         writeFileSync(tmp, this.jobs.map((j) => JSON.stringify(j)).join('\n') + '\n', { mode: 0o600 });
         renameSync(tmp, this.file);
+        try { chmodSync(this.file, 0o600); } catch { /* not supported (Windows) */ }
         this.lines = this.jobs.length;
       }
     } catch { /* history is best-effort: never fail a print because it could not be recorded */ }
