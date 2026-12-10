@@ -634,7 +634,7 @@ export function LibraryDialog() {
           </div>
         </div>
       )}
-      {error && <p class="warn">Library unavailable: {error}. Start the server with <code>openlabel serve</code>.</p>}
+      {error && <p class="warn">Library unavailable: {error}. {error === 'Unauthorized' ? <>Set the server token in “Server access token” below — it must match the token the server was started with (OPENLABEL_TOKEN / OPENLABEL_TOKENS).</> : <>Start the server with <code>openlabel serve</code>.</>}</p>}
       {docs && !docs.length && <p class="hint">No saved labels yet.</p>}
       {docs && docs.length > 0 && (
         <ul class="library">
@@ -845,7 +845,7 @@ export function PluginsDialog() {
           </div>
         </div>
       )}
-      {error && <p class="warn">Plugins unavailable: {error}</p>}
+      {error && <p class="warn">Plugins unavailable: {error}{error === 'Unauthorized' ? '. Set the server token under Library → Server access token — it must match the token the server was started with.' : ''}</p>}
       {state && !plugins.length && (
         <div class="plugin-empty">
           <p><b>No plugins installed.</b></p>
