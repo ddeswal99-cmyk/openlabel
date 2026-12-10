@@ -26,6 +26,21 @@ export interface PageDef {
   /** White-on-black printing: invert the whole label. */
   invert?: boolean;
   rotation?: 0 | 90 | 180 | 270;
+  /**
+   * How the printer finds the start of each label, like BarTender's driver "Stock → Media
+   * type". Defaults to labels with gaps (the vertical sheet gap, else 3 mm). `gap`/`offset`
+   * are in the page unit. "printer" sends nothing and keeps the printer's stored setting.
+   */
+  media?: MediaSettings;
+}
+
+export type MediaType = 'gap' | 'mark' | 'continuous' | 'printer';
+export interface MediaSettings {
+  type: MediaType;
+  /** Gap height (gap stock) or black-mark height (mark stock), in the page unit. */
+  gap?: number;
+  /** Extra feed offset after the gap/mark, in the page unit. */
+  offset?: number;
 }
 
 export interface BaseObject {

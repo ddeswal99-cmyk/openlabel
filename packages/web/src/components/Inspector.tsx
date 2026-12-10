@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import {
-  MAX_DIMENSION_MM, MAX_GRID, SHAPE_KINDS, SYMBOLOGIES, SYMBOL_LIBRARY, toMm, validateBarcodeData, type BarcodeObject, type ImageObject, type LabelObject,
-  type ObjectRule, type ShapeKind, type ShapeObject, type SymbolObject, type TableObject, type TextObject, type Unit,
+  MAX_DIMENSION_MM, MAX_GRID, SHAPE_KINDS, SYMBOLOGIES, SYMBOL_LIBRARY, mediaSensing, toMm, validateBarcodeData, type BarcodeObject, type ImageObject, type LabelObject,
+  type MediaType, type ObjectRule, type ShapeKind, type ShapeObject, type SymbolObject, type TableObject, type TextObject, type Unit,
 } from '@openlabel/core';
 import { api, useStore, type Tab } from '../store';
 import { COMMON_FONTS, fetchServerFonts, uploadFont, type ServerFont } from '../fonts';
@@ -117,6 +117,8 @@ function PagePanel() {
   const maxDim = MAX_DIMENSION_MM / toMm(1, p.unit);
   const minDim = 1 / toMm(1, p.unit); // one millimetre, expressed in the page's unit
   const [pw, setPw] = useState('');
+  const media = mediaSensing(p);
+  const mediaGap = p.media?.gap ?? +(media.gapMm / toMm(1, p.unit)).toFixed(4);
   return (
     <>
       <section>
@@ -136,6 +138,7 @@ function PagePanel() {
               unit: v, width: c(p.width), height: c(p.height),
               margin: { top: c(margin.top), right: c(margin.right), bottom: c(margin.bottom), left: c(margin.left) },
               gap: { horizontal: c(gap.horizontal), vertical: c(gap.vertical) },
+              ...(p.media ? { media: { ...p.media, ...(p.media.gap !== undefined ? { gap: c(p.media.gap) } : {}), ...(p.media.offset !== undefined ? { offset: c(p.media.offset) } : {}) } } : {}),
             });
           }} />
           <ColorField label={t('Background')} value={p.background} onChange={(v) => patchPage({ background: v })} />
@@ -164,6 +167,21 @@ function PagePanel() {
         <h3>{t('Printing')}</h3>
         <Toggle label={t('Two-sided (front and back)')} checked={p.sides === 2} onChange={(v) => { patchPage({ sides: v ? 2 : 1 }); if (!v) useStore.getState().set({ side: 'front' }); }} />
         <Toggle label={t('White on black')} checked={!!p.invert} onChange={(v) => patchPage({ invert: v })} />
+        {/* Like BarTender's driver Stock → Media type: tells thermal printers how to find each label. */}
+        <div class="grid2">
+          <Select<MediaType> label={t('Media type')} value={media.type} options={[
+            ['gap', 'Labels with gaps'], ['mark', 'Labels with black marks'], ['continuous', 'Continuous'], ['printer', 'Use printer setting'],
+          ]} onChange={(v) => patchPage({ media: { ...p.media, type: v } })} />
+          {(media.type === 'gap' || media.type === 'mark') && (
+            <NumberField label={t(media.type === 'mark' ? 'Mark height' : 'Gap height')} suffix={p.unit} value={mediaGap} min={0} max={maxDim}
+              onChange={(v) => patchPage({ media: { ...p.media, type: media.type, gap: v } })} />
+          )}
+          {(media.type === 'gap' || media.type === 'mark') && (
+            <NumberField label={t('Feed offset')} suffix={p.unit} value={p.media?.offset ?? 0} min={0} max={maxDim}
+              onChange={(v) => patchPage({ media: { ...p.media, type: media.type, offset: v } })} />
+          )}
+        </div>
+        {media.type === 'continuous' && <p class="hint">Only for continuous rolls: on die-cut labels the printer ignores the gaps and each label drifts into the next.</p>}
       </section>
       <section>
         <h3>Print protection</h3>

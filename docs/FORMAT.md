@@ -276,6 +276,11 @@ output: `labels-1.png`, `labels-2.png`, …) and copies are requested from the s
 Native linear barcodes are sized like the designer draws them: the barcode is fitted inside its
 object box with its aspect kept, so the module width (whole dots, never wider than the box) follows
 the box width and the bar height follows the fitted drawing, centred in the box.
+Media sensing follows `page.media` (like BarTender's driver Stock → Media type): `gap` (default;
+gap height = `media.gap`, else the vertical sheet gap, else 3 mm) → TSPL `GAP`, EPL `Q h,gap`, ZPL
+`^MNY`; `mark` → `BLINE` / `Q h,B…` / `^MNM`; `continuous` → `GAP 0,0` / `Q h,0` / `^MNN`; `printer`
+sends nothing and keeps the printer's stored setting. Sending continuous for die-cut stock makes the
+printer ignore the gaps, so each label drifts by the gap height into the next one.
 TSPL/TSPL2 jobs are CRLF-framed with a terminated final `PRINT` line (like TSC's own drivers emit):
 line-oriented TSC firmware can silently ignore LF-only jobs — the spooler accepts them but nothing prints.
 

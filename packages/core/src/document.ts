@@ -114,6 +114,11 @@ export function validateDocument(doc: LabelDocument): string[] {
       if (v === undefined) continue;
       if (!isObj(v) || !fields.every((f) => v[f] === undefined || (finite(v[f]) && (v[f] as number) >= 0))) errors.push(`page.${key} must hold non-negative numbers`);
     }
+    const media = page.media;
+    if (media !== undefined) {
+      if (!isObj(media) || !['gap', 'mark', 'continuous', 'printer'].includes(media.type as string)) errors.push('page.media.type must be gap, mark, continuous or printer');
+      else if (!(['gap', 'offset'] as const).every((f) => media[f] === undefined || (finite(media[f]) && (media[f] as number) >= 0 && (media[f] as number) <= 1000))) errors.push('page.media gap and offset must be numbers from 0 to 1000');
+    }
     if (!errors.length) {
       // Sanity limit: an unbounded page or sheet would rasterise to gigabytes.
       const sheet = sheetGrid(doc.page);

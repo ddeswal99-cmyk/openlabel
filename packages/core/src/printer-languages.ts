@@ -14,7 +14,7 @@
  */
 import type { BarcodeObject, LabelDocument, LabelObject, RenderOptions } from './types.js';
 import { interpolate, type InterpolateContext } from './interpolate.js';
-import { normalizeCopies, normalizeDpi, sheetGrid, toMm } from './units.js';
+import { mediaSensing, normalizeCopies, normalizeDpi, sheetGrid, toMm } from './units.js';
 import { isKnownSymbology, resolveSymbology } from './symbologies.js';
 import { GS1_AIS } from './gs1.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
@@ -302,6 +302,11 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
   const dpi = normalizeDpi(options.dpi, 203);
   const { ctx, objects, sheet } = prepare(doc, options);
   const out = ['^XA', '^CI28', `^PW${sheet.width}`, `^LL${sheet.height}`, '^LH0,0'];
+  // ^MN media tracking: Y = web/gap sensing, M = black mark (b = mark offset in dots), N = continuous.
+  const media = mediaSensing(doc.page);
+  if (media.type === 'gap') out.push('^MNY');
+  else if (media.type === 'mark') out.push(media.offsetMm > 0 ? `^MNM,${dots(media.offsetMm, dpi)}` : '^MNM');
+  else if (media.type === 'continuous') out.push('^MNN');
   if (doc.page.invert) out.push('^LRY');
   for (const { dx, dy } of sheet.offsets) {
     for (const o of objects) {
@@ -404,7 +409,13 @@ const eplFont = (fontSizePt: number, dpi: number): number => {
 export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
   const dpi = normalizeDpi(options.dpi, 203);
   const { ctx, objects, sheet } = prepare(doc, options);
-  const out = ['', 'N', `q${sheet.width}`, `Q${sheet.height},24`];
+  // Q p1,p2[,±p3]: p2 = gap dots, "B"+dots = black mark, 0 = continuous (EPL2 manual).
+  const media = mediaSensing(doc.page);
+  const offset = media.offsetMm > 0 ? `,+${dots(media.offsetMm, dpi)}` : '';
+  const q = media.type === 'gap' ? `Q${sheet.height},${dots(media.gapMm, dpi)}${offset}`
+    : media.type === 'mark' ? `Q${sheet.height},B${dots(media.gapMm, dpi)}${offset}`
+      : media.type === 'continuous' ? `Q${sheet.height},0` : undefined;
+  const out = ['', 'N', `q${sheet.width}`, ...(q ? [q] : [])];
   const narrow = Math.max(1, Math.round(dpi / 100));
   const pageInvert = !!doc.page.invert;
   for (const { dx, dy } of sheet.offsets) {
@@ -496,10 +507,16 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
   const { ctx, objects, sheet } = prepare(doc, options);
   // TSPL works in millimetres; the sheet size includes gaps and margins.
   const toMillimetres = (dotsValue: number) => (dotsValue / dpi * 25.4).toFixed(1);
-  const gapMm = sheetGrid(doc.page).gapY.toFixed(1);
+  // Media sensing like BarTender's TSC driver: GAP for gap stock, BLINE for black marks,
+  // GAP 0,0 only for genuinely continuous stock (on gap stock it makes the printer ignore the
+  // gaps, so every label drifts by the gap height into the next one), nothing = printer's setting.
+  const media = mediaSensing(doc.page);
+  const sensing = media.type === 'gap' ? `GAP ${media.gapMm.toFixed(1)} mm,${media.offsetMm.toFixed(1)} mm`
+    : media.type === 'mark' ? `BLINE ${media.gapMm.toFixed(1)} mm,${media.offsetMm.toFixed(1)} mm`
+      : media.type === 'continuous' ? 'GAP 0 mm,0 mm' : undefined;
   const out = [
     `SIZE ${toMillimetres(sheet.width)} mm,${toMillimetres(sheet.height)} mm`,
-    `GAP ${gapMm} mm,0 mm`, 'DIRECTION 1,0', 'CODEPAGE UTF-8', 'CLS',
+    ...(sensing ? [sensing] : []), 'DIRECTION 1,0', 'CODEPAGE UTF-8', 'CLS',
   ];
   if (doc.page.invert) out.push(`REVERSE 0,0,${Math.max(1, sheet.width - 1)},${Math.max(1, sheet.height - 1)}`);
   const narrow = Math.max(1, Math.round(dpi / 100));

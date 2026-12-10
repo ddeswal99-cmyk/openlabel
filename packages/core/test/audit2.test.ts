@@ -45,7 +45,7 @@ describe('document validation rejects what would crash or exhaust memory', () =>
     expect(validateDocument(d)).toEqual([]);
     expect(renderSVG(d)).toContain('width="377.953"');
     expect(toZPL(d)).toContain('^PW799');
-    expect(toTSPL(d)).toContain('GAP 0.0 mm');
+    expect(toTSPL(d)).toContain('GAP 3.0 mm,0.0 mm'); // gap stock by default (GAP 0 = continuous)
     expect(sheetSizeMM(d)).toEqual({ width: 100, height: 50 });
   });
   it.each([

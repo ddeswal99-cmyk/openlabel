@@ -1,4 +1,4 @@
-import type { PageDef, Unit } from './types.js';
+import type { MediaType, PageDef, Unit } from './types.js';
 
 const MM_PER_INCH = 25.4;
 const PT_PER_INCH = 72;
@@ -64,6 +64,23 @@ export function sheetGrid(page: PageDef, single = false): SheetGridMM {
     width: left + right + cols * cellW + (cols - 1) * gapX,
     height: top + bottom + rows * cellH + (rows - 1) * gapY,
   };
+}
+
+/** Gap TSC/Zebra assume for die-cut labels when none is given (0.12 in ≈ 3 mm). */
+export const DEFAULT_MEDIA_GAP_MM = 3;
+
+/**
+ * Resolved media sensing in millimetres (see PageDef.media). Without a setting the stock is
+ * treated as labels with gaps: the sheet's vertical gap when it has one (a multi-row roll
+ * repeats the same gap after the last row), else the common 3 mm die-cut gap. Sending "no gap"
+ * (continuous) for gap stock makes the printer ignore the gaps and drift into the next label.
+ */
+export function mediaSensing(page: PageDef): { type: MediaType; gapMm: number; offsetMm: number } {
+  const type = page.media?.type ?? 'gap';
+  if (type === 'continuous' || type === 'printer') return { type, gapMm: 0, offsetMm: 0 };
+  const sheetGap = len(page.gap?.vertical, page.unit);
+  const gapMm = page.media?.gap !== undefined ? len(page.media.gap, page.unit) : sheetGap > 0 ? sheetGap : DEFAULT_MEDIA_GAP_MM;
+  return { type, gapMm, offsetMm: len(page.media?.offset, page.unit) };
 }
 
 export function formatMm(mm: number, digits = 2): string {

@@ -10,7 +10,7 @@
 export { assertDocument, parseDocument, sampleLabel, validateDocument, recordFromForm, MAX_DIMENSION_MM, MAX_GRID } from '../../core/dist/document.js';
 export { TEMPLATE_LIBRARY, contextFor, effectiveObjects, isObjectVisible } from '../../core/dist/templates.js';
 export { newId } from '../../core/dist/id.js';
-export { toMm, sheetGrid } from '../../core/dist/units.js';
+export { toMm, sheetGrid, mediaSensing } from '../../core/dist/units.js';
 export { SHAPE_KINDS, SYMBOL_LIBRARY } from '../../core/dist/shapes.js';
 export { SYMBOLOGIES, validateBarcodeData } from '../../core/dist/symbologies.js';
 export { STOCK_PRESETS, applyStock } from '../../core/dist/stock.js';
@@ -22,6 +22,6 @@ export { needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toTSPL2, toZPL } fr
 
 export type {
   BarcodeObject, Bitmap1, DataSource, FormDef, FormField, FormValues, ImageObject, InterpolateContext,
-  LabelDocument, LabelObject, ObjectRule, RenderFormat, RenderOptions, ShapeKind, ShapeObject, Side,
+  LabelDocument, LabelObject, MediaType, ObjectRule, RenderFormat, RenderOptions, ShapeKind, ShapeObject, Side,
   StockPreset, SymbolObject, TableObject, TextObject, Unit,
 } from '../../core/dist/index.js';
