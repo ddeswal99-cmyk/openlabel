@@ -13,7 +13,9 @@
     "@fastify/static": "^8.0.0",
     "@openlabel/btw": "*",
     "@openlabel/core": "*",
+    "@openlabel/plugin-api": "*",
     "fastify": "^5.0.0",
+    "find-my-way": "^9.0.0",
     "mysql2": "^3.26.1",
     "nodemailer": "^10.6.3",
     "postgres": "^4.2.0"

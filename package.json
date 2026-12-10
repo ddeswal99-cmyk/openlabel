@@ -8,7 +8,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @openlabel/core -w @openlabel/btw -w @openlabel/server -w @openlabel/cli",
+    "build": "npm run build -w @openlabel/plugin-api -w @openlabel/core -w @openlabel/btw -w @openlabel/server -w @openlabel/cli",
     "test": "vitest run",
     "dev:web": "npm run dev -w @openlabel/web",
     "dev:server": "npm run dev -w @openlabel/server",
