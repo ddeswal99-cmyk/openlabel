@@ -12,7 +12,7 @@
     "test": "vitest run",
     "dev:web": "npm run dev -w @openlabel/web",
     "dev:server": "npm run dev -w @openlabel/server",
-    "typecheck": "tsc -b --pretty false",
+    "typecheck": "npm run build && tsc -p packages/plugin-api/tsconfig.json --noEmit && tsc -p packages/core/tsconfig.json --noEmit && tsc -p packages/btw/tsconfig.json --noEmit && tsc -p packages/server/tsconfig.json --noEmit && tsc -p packages/cli/tsconfig.json --noEmit && tsc -p packages/web/tsconfig.json",
     "build:web": "npm run build -w @openlabel/web",
     "build:binary": "npm run build && npm run build:web && bun build packages/cli/dist/index.js --compile --minify --outfile release/openlabel && rm -rf release/web && cp -r packages/web/dist release/web",
     "start": "node packages/cli/dist/index.js serve",

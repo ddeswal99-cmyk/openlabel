@@ -3,6 +3,7 @@
  * field) to a callback. Seen keys persist on disk so a restart does not reprint old rows.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname } from 'node:path';
 
 export interface MonitorConfig {
@@ -27,20 +28,23 @@ export class Monitors {
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private state = new Map<string, MonitorState>();
   private seen = new Map<string, Set<string>>();
-  private busy = new Set<string>();
+  /** Polls in flight, keyed by the state generation they belong to. */
+  private busy = new Set<MonitorState>();
 
   constructor(private file: string, private fetchRows: Fetch, private handle: Handle) {
     if (existsSync(file)) {
       try {
-        const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, string[]>;
-        for (const [id, keys] of Object.entries(saved)) this.seen.set(id, new Set(keys));
+        const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+        for (const [id, keys] of Object.entries(saved)) {
+          if (Array.isArray(keys)) this.seen.set(id, new Set(keys.filter((k): k is string => typeof k === 'string')));
+        }
       } catch { /* start fresh */ }
     }
   }
 
   private persist(): void {
     mkdirSync(dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.tmp`;
+    const tmp = `${this.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.seen].map(([k, v]) => [k, [...v].slice(-20_000)]))));
     renameSync(tmp, this.file);
   }
@@ -48,11 +52,14 @@ export class Monitors {
   /** One poll. Exposed so tests (and a "check now" button) need no timers. */
   async poll(id: string): Promise<number> {
     const st = this.state.get(id);
-    if (!st || this.busy.has(id)) return 0;
-    this.busy.add(id);
+    if (!st || this.busy.has(st)) return 0;
+    this.busy.add(st);
     const { config } = st;
     try {
       const rows = await this.fetchRows(config);
+      // Stopped or reconfigured while fetching: this generation must not print or
+      // mutate the (possibly new) monitor's seen set.
+      if (this.state.get(id) !== st) return 0;
       const known = this.seen.get(id);
       const fresh: Record<string, unknown>[] = [];
       const freshKeys = new Set<string>();
@@ -67,6 +74,7 @@ export class Monitors {
       const toPrint = known === undefined && !config.printExisting ? [] : fresh;
       // Rows count as seen only once they printed: a failed print is retried on the next poll.
       if (toPrint.length) await this.handle(config, toPrint);
+      if (this.state.get(id) !== st) return 0;
       for (const k of freshKeys) keys.add(k);
       this.seen.set(id, keys);
       this.persist();
@@ -79,7 +87,7 @@ export class Monitors {
       return 0;
     } finally {
       st.lastRun = new Date().toISOString();
-      this.busy.delete(id);
+      this.busy.delete(st);
     }
   }
 
@@ -90,6 +98,9 @@ export class Monitors {
     // Run the first poll now so the returned state reports what actually happened.
     const printed = await this.poll(config.id);
     st.printed = printed;
+    // Stopped (or replaced) while the first poll ran: do not install a zombie timer
+    // for a monitor that no longer exists.
+    if (this.state.get(config.id) !== st) return st;
     // A non-numeric interval must not become a 1 ms polling loop (setInterval treats NaN as 1).
     const seconds = Number(config.intervalSec);
     // setInterval overflows past 2^31-1 ms (~24.8 days) and then fires every millisecond: clamp.

@@ -31,6 +31,43 @@ export function download(blob: Blob, filename: string): void {
 
 const slug = (s: string) => s.trim().replace(/[^\w.-]+/g, '-').toLowerCase() || 'label';
 
+/** The attribute-escaped form of a URL as the renderer writes it into the SVG. */
+const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/**
+ * Make an SVG self-contained for rasterising: an SVG decoded as an image may not load
+ * external subresources (linked images vanish, page @font-faces are unavailable), so
+ * replace linked image hrefs with data URLs fetched here, and embed uploaded fonts the
+ * label uses as @font-face data URLs. A fetch that fails is a loud error, never a
+ * silently missing image/font in the export.
+ */
+export async function embedExternalResources(svg: string): Promise<string> {
+  let out = svg;
+  const hrefs = new Set([...out.matchAll(/<image\b[^>]*\bhref="([^"]+)"/g)].map((m) => m[1]!.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')));
+  for (const href of hrefs) {
+    if (/^data:/i.test(href)) continue;
+    let res: Response;
+    try { res = await fetch(href); }
+    catch (e) { throw new Error(`Could not embed image ${href} in the export (${e instanceof Error ? e.message : String(e)}). Embed the image in the label instead.`); }
+    if (!res.ok) throw new Error(`Could not embed image ${href} in the export (HTTP ${res.status}). Embed the image in the label instead.`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    const type = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
+    out = out.split(escAttr(href)).join(`data:${type};base64,${btoa(bin)}`);
+  }
+  const families = new Set<string>();
+  for (const m of out.matchAll(/font-family="([^"]+)"/g)) {
+    for (const f of m[1]!.split(',')) { const name = f.trim().replace(/^['"]|['"]$/g, ''); if (name) families.add(name); }
+  }
+  if (families.size) {
+    const { fontFaceCss } = await import('./fonts');
+    const css = await fontFaceCss(families).catch(() => '');
+    if (css) out = out.replace(/<svg\b[^>]*>/, (tag) => `${tag}<style>${css}</style>`);
+  }
+  return out;
+}
+
 /** Match the server's raster limit so a huge export fails cleanly instead of exhausting the tab. */
 const MAX_EXPORT_PIXELS = 50_000_000;
 
@@ -45,7 +82,7 @@ async function toCanvas(svg: string, dpi: number): Promise<HTMLCanvasElement> {
   // decoded at its intrinsic (96 dpi) size and then stretched onto a 300 dpi canvas is a
   // blurry upscale in every browser, whereas declaring the target size makes the browser
   // rasterise the vectors (and text/barcodes) directly at full resolution.
-  const sized = withSvgSize(svg, width, height);
+  const sized = await embedExternalResources(withSvgSize(svg, width, height));
   const url = URL.createObjectURL(new Blob([sized], { type: 'image/svg+xml' }));
   try {
     const img = new Image();
@@ -155,11 +192,14 @@ export async function exportDocument(doc: LabelDocument, format: RenderFormat, r
   if (format === 'svg') return download(new Blob([ (await loadRenderSVG())(doc, { record, records })], { type: 'image/svg+xml' }), `${base}.svg`);
   if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
     // Tables are emitted natively; bitmap objects are rasterised here on canvas.
-    const bytes = await buildPrinterBytes(doc, format, record, records, 203);
+    const bytes = await buildPrinterBytes(doc, format, record, records, dpi);
     return download(new Blob([bytes as BlobPart], { type: 'text/plain' }), `${base}.${format}`);
   }
   if (format === 'png') return download(new Blob([await buildPngBytes(doc, record, records, dpi) as BlobPart], { type: 'image/png' }), `${base}.png`);
   if (format === 'pdf') return download(new Blob([await buildPdfBytes(doc, record, records, dpi) as BlobPart], { type: 'application/pdf' }), `${base}.pdf`);
+  // Raster formats (jpg/bmp/tiff/pbm) get the same refusal as every other format:
+  // a label needing a missing plugin must not silently export with placeholder boxes.
+  await assertDrawable(doc, record, records);
   const renderSVG = await loadRenderSVG();
   const canvas = await toCanvas(renderSVG(doc, { record, records, dpi: 96 }), dpi);
   if (format === 'jpg') return download(await toBlob(canvas, 'image/jpeg', 0.92), `${base}.jpg`);
@@ -215,8 +255,13 @@ export async function importFile(file: File): Promise<{ doc?: LabelDocument; rec
         }
       }
     }
-    const bounds = x1 < 0 ? { x: 0, y: 0, width: mask.width, height: mask.height } : { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 };
+    const rawBounds = x1 < 0 ? { x: 0, y: 0, width: mask.width, height: mask.height } : { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 };
     const preview = await decode(info.preview.data);
+    // The mask and preview need not share dimensions: clamp the crop to the preview.
+    const bx = Math.min(rawBounds.x, preview.width), by = Math.min(rawBounds.y, preview.height);
+    const bounds = bx >= preview.width || by >= preview.height
+      ? { x: 0, y: 0, width: preview.width, height: preview.height }
+      : { x: bx, y: by, width: Math.min(rawBounds.width, preview.width - bx), height: Math.min(rawBounds.height, preview.height - by) };
     const { canvas: out } = makeCanvas(bounds.width, bounds.height);
     out.getContext('2d')!.drawImage(preview, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height);
     const cropped = await canvasToBytes(out);

@@ -1,4 +1,4 @@
-import { api, readLocal, useStore } from './store';
+import { api, storedToken, useStore } from './store';
 
 export interface ServerFont { family: string; custom: boolean; file?: string }
 
@@ -15,18 +15,44 @@ let listInflight: Promise<ServerFont[]> | undefined;
  */
 export function fetchServerFonts(force = false): Promise<ServerFont[]> {
   if (!force && listInflight) return listInflight;
-  listInflight = (async (): Promise<ServerFont[]> => {
+  let p!: Promise<ServerFont[]>;
+  p = (async (): Promise<ServerFont[]> => {
     try { return await api<ServerFont[]>('/api/fonts'); }
-    catch { listInflight = undefined; return []; }
+    catch { if (listInflight === p) listInflight = undefined; return []; }
   })();
-  return listInflight;
+  listInflight = p;
+  return p;
+}
+
+/**
+ * `@font-face` CSS with the-given families' uploaded font files embedded as data URLs,
+ * for self-contained export SVGs (an SVG decoded as an image cannot use page fonts).
+ */
+export async function fontFaceCss(families: Iterable<string>): Promise<string> {
+  const wanted = new Set([...families].map((f) => f.toLowerCase()));
+  if (!wanted.size) return '';
+  const fonts = await fetchServerFonts();
+  const token = storedToken();
+  const rules: string[] = [];
+  for (const f of fonts.filter((f) => f.custom && f.file && wanted.has(f.family.toLowerCase()))) {
+    try {
+      const res = await fetch(`/api/fonts/file/${encodeURIComponent(f.file!)}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) continue;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      const fmt = /\.woff2$/i.test(f.file!) ? 'woff2' : /\.otf$/i.test(f.file!) ? 'opentype' : 'truetype';
+      rules.push(`@font-face{font-family:${JSON.stringify(f.family)};src:url(data:font/${fmt};base64,${btoa(bin)}) format('${fmt}')}`);
+    } catch { /* leave the fallback font */ }
+  }
+  return rules.join('\n').replace(/&/g, '&amp;');
 }
 
 /** Download and register only the given families' files (all custom fonts when omitted). */
 export async function ensureFontFaces(families?: Iterable<string>): Promise<void> {
   const fonts = await fetchServerFonts();
   const wanted = families ? new Set([...families].map((f) => f.toLowerCase())) : null; // family names in docs vary in case
-  const token = readLocal('openlabel:token');
+  const token = storedToken();
   await Promise.all(fonts
     .filter((f) => f.custom && f.file && !loaded.has(f.file) && (!wanted || wanted.has(f.family.toLowerCase())))
     .map(async (f) => {

@@ -68,7 +68,16 @@ export class PluginConfigStore {
   constructor(private file: string) {
     try {
       const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) this.data = raw as Record<string, Values>;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        // Keep only well-shaped entries: a hand-edited or damaged file must not put
+        // objects/arrays where settings expect primitives.
+        for (const [id, vals] of Object.entries(raw)) {
+          if (!vals || typeof vals !== 'object' || Array.isArray(vals)) continue;
+          this.data[id] = Object.fromEntries(
+            Object.entries(vals).filter(([, v]) => ['string', 'number', 'boolean'].includes(typeof v)),
+          ) as Values;
+        }
+      }
     } catch { /* none yet */ }
   }
 

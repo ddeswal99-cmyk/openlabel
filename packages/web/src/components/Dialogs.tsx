@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, sheetGrid, type LabelDocument, type StockPreset } from '@openlabel/core';
-import { ApiError, api, readLocal, reloadApp, removeLocal, useStore, writeLocal } from '../store';
+import { ApiError, api, readLocal, reloadApp, removeLocal, storedToken, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
 import { disconnectQz, getQzPrinterStatus, launchQzTray, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
@@ -599,11 +599,18 @@ export function LibraryDialog() {
 }
 
 function TokenField() {
-  const [token, setToken] = useState(readLocal('openlabel:token') ?? '');
-  return <TextField label="Bearer token (only needed when the server uses OPENLABEL_TOKENS)" value={token} wide mono onChange={(v) => {
-    setToken(v);
-    if (v) writeLocal('openlabel:token', v); else removeLocal('openlabel:token');
-  }} />;
+  const [token, setToken] = useState(storedToken() ?? '');
+  const [error, setError] = useState('');
+  return <>
+    <TextField label="Bearer token (only needed when the server uses OPENLABEL_TOKENS)" value={token} wide mono onChange={(v) => {
+      setToken(v);
+      const trimmed = v.trim();
+      if (trimmed) {
+        setError(writeLocal('openlabel:token', trimmed) ? '' : 'Could not save the token (browser storage unavailable) — it will not survive a reload.');
+      } else { removeLocal('openlabel:token'); setError(''); }
+    }} />
+    {error && <p class="warn">{error}</p>}
+  </>;
 }
 
 // ---------------------------------------------------------------------------------------------

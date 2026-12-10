@@ -35,12 +35,21 @@ export function loadPlugin(id: string): Promise<void> {
       .catch((e: unknown) => {
         const msg = e instanceof Error ? e.message : String(e);
         pluginLoadErrors.set(id, msg);
-        loading.delete(id); // allow a retry (e.g. after a network hiccup)
+        // Keep the settled promise cached: automatic retries on every document change
+        // would re-import and re-toast per keystroke/drag. retryPluginLoad is the
+        // deliberate way back (inspector button); exports refuse loudly meanwhile.
         useStore.getState().toast(`Plugin ${entry.data.name} could not load: ${msg}`, 'error');
       });
     loading.set(id, p);
   }
   return p;
+}
+
+/** Forget a failed load and try once more (the inspector's Retry button). */
+export function retryPluginLoad(id: string): Promise<void> {
+  loading.delete(id);
+  pluginLoadErrors.delete(id);
+  return loadPlugin(id);
 }
 
 /** Called once the contributions are known: registers data-only plugins, installs the loader. */
@@ -65,7 +74,7 @@ export function initPluginRuntime(c: DeclarativeContributions): void {
   const check = (doc: Parameters<typeof missingPlugins>[0]) => {
     if (doc === last) return;
     last = doc;
-    if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id))) void ensurePluginsFor(doc);
+    if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id) && !pluginLoadErrors.has(m.id))) void ensurePluginsFor(doc);
   };
   check(useStore.getState().doc);
   useStore.subscribe((s) => check(s.doc));

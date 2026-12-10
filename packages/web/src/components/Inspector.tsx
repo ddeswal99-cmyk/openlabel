@@ -8,6 +8,7 @@ import { api, useStore, type Tab } from '../store';
 import { COMMON_FONTS, fetchServerFonts, uploadFont, type ServerFont } from '../fonts';
 import { useT } from '../i18n';
 import { useRegistryVersion } from '../pluginHooks';
+import { pluginLoadErrors, retryPluginLoad } from '../plugins';
 import { ColorField, CommitTextField, ContextMenu, Field, Icon, IconButton, NumberField, Select, TextField, Toggle, type CtxMenuItem } from '../ui';
 
 const FAMILIES: Record<string, string> = { linear: 'Linear', stacked: 'Stacked', '2d': '2D', postal: 'Postal' };
@@ -637,7 +638,12 @@ function PluginProps({ o }: { o: LabelObject }) {
   return (
     <>
       <h3>{desc.label} <span class="muted plugin-from">· {desc.pluginName}</span></h3>
-      {!loaded && <p class="hint">Loading the plugin's renderer…</p>}
+      {!loaded && plugin && pluginLoadErrors.has(plugin) && (
+        <p class="warn">This plugin could not be loaded: {pluginLoadErrors.get(plugin)}{' '}
+          <button type="button" class="btn small" onClick={() => void retryPluginLoad(plugin)}>Retry</button>
+        </p>
+      )}
+      {!loaded && !(plugin && pluginLoadErrors.has(plugin)) && <p class="hint">Loading the plugin's renderer…</p>}
       <div class="grid2">
         {Object.entries(desc.properties as Record<string, PropertySchema>).map(([key, p]) => {
           const label = p.label ?? key;

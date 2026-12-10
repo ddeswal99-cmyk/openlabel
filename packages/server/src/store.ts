@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { AuditLog, CounterStore, PrintHistory, canonicalJson, sha256, type AuditEntry, type LabelDocument, type PrintJobRecord } from '@openlabel/core/node';
 
@@ -55,7 +56,9 @@ function assertStoredDocument(s: StoredDocument): void {
   if (!isObj(s.document)) throw new InvalidStoredDocument('stored.document must be an object');
   if (s.document.id !== s.id) throw new InvalidStoredDocument('stored.id must match the document id');
   if (!Number.isSafeInteger(s.rev) || s.rev < 0) throw new InvalidStoredDocument('stored.rev must be a non-negative integer');
-  if (typeof s.updatedAt !== 'string') throw new InvalidStoredDocument('stored.updatedAt must be a string');
+  if (typeof s.updatedAt !== 'string' || Number.isNaN(Date.parse(s.updatedAt))) throw new InvalidStoredDocument('stored.updatedAt must be an ISO timestamp');
+  const metaRevs = (s.document as { metadata?: { revisions?: unknown } }).metadata?.revisions;
+  if (metaRevs !== undefined && !Array.isArray(metaRevs)) throw new InvalidStoredDocument('stored.document.metadata.revisions must be an array');
   if (!STATUSES.includes(s.status)) throw new InvalidStoredDocument(`stored.status must be one of ${STATUSES.join(', ')}`);
   if (!Array.isArray(s.signatures) || s.signatures.some((x) => !isObj(x))) throw new InvalidStoredDocument('stored.signatures must be a list of objects');
   if (!Array.isArray(s.revisions) || s.revisions.some((x) => !isObj(x))) throw new InvalidStoredDocument('stored.revisions must be a list of objects');
@@ -111,7 +114,7 @@ export class PersistentPrintHistory extends PrintHistory {
     try {
       appendFileSync(this.file, `${JSON.stringify(job)}\n`, { mode: 0o600 });
       if (++this.lines > this.limit * 2) {
-        const tmp = `${this.file}.tmp`;
+        const tmp = `${this.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
         writeFileSync(tmp, this.jobs.map((j) => JSON.stringify(j)).join('\n') + '\n', { mode: 0o600 });
         renameSync(tmp, this.file);
         try { chmodSync(this.file, 0o600); } catch { /* not supported (Windows) */ }
@@ -121,11 +124,64 @@ export class PersistentPrintHistory extends PrintHistory {
   }
 }
 
+const AUDIT_KEEP = 5000;
+
+/**
+ * Load the retained audit tail without reading a huge log into memory whole: small files
+ * are read directly; large ones are scanned backwards in chunks (bounded) until enough
+ * lines are found. Malformed lines (including a torn final fragment) are dropped, and a
+ * missing trailing newline is repaired so the next append does not glue onto a fragment.
+ */
+function readAuditEntries(file: string): AuditEntry[] {
+  let size = 0;
+  try {
+    if (!existsSync(file) || !statSync(file).isFile()) return [];
+    size = statSync(file).size;
+    try { chmodSync(file, 0o600); } catch { /* not supported (Windows) */ }
+  } catch { return []; }
+  try {
+    if (size > 0) {
+      const fd = openSync(file, 'r');
+      const last = Buffer.alloc(1);
+      readSync(fd, last, 0, 1, size - 1);
+      closeSync(fd);
+      if (last[0] !== 0x0a) appendFileSync(file, '\n');
+    }
+  } catch { /* repair is best-effort */ }
+  const parseLines = (text: string): AuditEntry[] => text.split('\n').filter(Boolean).flatMap((l) => {
+    try {
+      const e = JSON.parse(l) as AuditEntry;
+      return e && Number.isFinite(e.seq) && typeof e.hash === 'string' && typeof e.prev === 'string' ? [e] : [];
+    } catch { return []; }
+  });
+  try {
+    if (size <= 4 * 1024 * 1024) return parseLines(readFileSync(file, 'utf8')).slice(-AUDIT_KEEP);
+    const fd = openSync(file, 'r');
+    const chunks: Buffer[] = [];
+    let pos = size;
+    let scanned = 0;
+    let newlines = 0;
+    while (pos > 0 && scanned < 32 * 1024 * 1024 && newlines <= AUDIT_KEEP) {
+      const n = Math.min(256 * 1024, pos);
+      pos -= n;
+      const buf = Buffer.alloc(n);
+      readSync(fd, buf, 0, n, pos);
+      chunks.unshift(buf);
+      scanned += n;
+      for (const b of buf) if (b === 0x0a) newlines++;
+    }
+    closeSync(fd);
+    return parseLines(Buffer.concat(chunks).toString('utf8')).slice(-AUDIT_KEEP);
+  } catch { return []; }
+}
+
 export class DocumentStore extends EventEmitter {
   private readonly dir: string;
   private index = new Map<string, { name: string; updatedAt: string; rev: number; status: DocStatus }>();
   private readonly audit: AuditLog;
   private readonly history: PersistentPrintHistory;
+  /** Deletion tombstones (id → deleted-at ISO): sync must not resurrect these from a peer. */
+  private tombstones = new Map<string, string>();
   readonly counters: CounterStore;
 
   constructor(readonly dataDir: string) {
@@ -133,12 +189,16 @@ export class DocumentStore extends EventEmitter {
     this.dir = join(dataDir, 'documents');
     mkdirSync(this.dir, { recursive: true });
     this.history = new PersistentPrintHistory(join(dataDir, 'print-history.jsonl'), 200);
+    try {
+      const raw = JSON.parse(readFileSync(join(dataDir, 'deleted.json'), 'utf8')) as unknown;
+      if (isObj(raw)) for (const [id, at] of Object.entries(raw)) if (typeof at === 'string') this.tombstones.set(id, at);
+    } catch { /* no tombstones yet */ }
     const countersFile = join(dataDir, 'counters.json');
     let initial: Record<string, number> = {};
     try {
       if (existsSync(countersFile)) {
         const parsed = JSON.parse(readFileSync(countersFile, 'utf8')) as unknown;
-        if (isObj(parsed)) initial = parsed as Record<string, number>;
+        if (isObj(parsed)) initial = Object.fromEntries(Object.entries(parsed).filter(([, v]) => Number.isFinite(v))) as Record<string, number>;
       }
     } catch {
       // A damaged counters file must not stop the server: keep it aside and start from zero.
@@ -147,27 +207,52 @@ export class DocumentStore extends EventEmitter {
     this.counters = new CounterStore({ initial, onChange: () => this.writeAtomic(countersFile, JSON.stringify(this.counters.snapshot())) });
 
     const auditFile = join(dataDir, 'audit.jsonl');
-    const entries: AuditEntry[] = existsSync(auditFile)
-      ? readFileSync(auditFile, 'utf8').split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l) as AuditEntry]; } catch { return []; } })
-      : [];
-    this.audit = new AuditLog(5000, entries.slice(-5000), (e) => appendFileSync(auditFile, `${JSON.stringify(e)}\n`));
+    this.audit = new AuditLog(AUDIT_KEEP, readAuditEntries(auditFile), (e) => {
+      // Persistence is best-effort: a failed append (full/read-only disk) must not turn an
+      // already-committed mutation into a reported failure. The entry stays in memory for
+      // this process; on restart the chain resumes from the last persisted entry.
+      try { appendFileSync(auditFile, `${JSON.stringify(e)}\n`, { mode: 0o600 }); }
+      catch (err) { console.warn(`OpenLabel: could not persist audit entry (${err instanceof Error ? err.message : String(err)})`); }
+    });
 
+    // Index documents by id, preferring the canonical filename when duplicates exist, so
+    // list() and get() can never disagree about which copy is current.
+    const found = new Map<string, { file: string; stored: StoredDocument }>();
     for (const f of readdirSync(this.dir).filter((n) => n.endsWith('.json'))) {
       try {
         const s = JSON.parse(readFileSync(join(this.dir, f), 'utf8')) as StoredDocument;
-        // Files written by older versions used a lossy name; move them to the current one.
+        if (!s || typeof s.id !== 'string' || !s.id) continue;
         const want = documentFileName(s.id);
-        if (f !== want && !existsSync(join(this.dir, want))) renameSync(join(this.dir, f), join(this.dir, want));
-        this.index.set(s.id, { name: s.document.name, updatedAt: s.updatedAt, rev: s.rev ?? s.revisions.length, status: s.status ?? 'draft' });
+        const prev = found.get(s.id);
+        if (!prev || (f === want && prev.file !== want)) found.set(s.id, { file: f, stored: s });
       } catch { /* skip unreadable file */ }
+    }
+    for (const [id, { file, stored: s }] of found) {
+      try {
+        const want = documentFileName(id);
+        // Files written by older versions used a lossy name; move them to the current one.
+        if (file !== want && !existsSync(join(this.dir, want))) renameSync(join(this.dir, file), join(this.dir, want));
+        this.index.set(id, { name: s.document.name, updatedAt: s.updatedAt, rev: s.rev ?? s.revisions?.length ?? 0, status: s.status ?? 'draft' });
+      } catch { /* skip unreadable entry */ }
     }
   }
 
   private writeAtomic(file: string, text: string): void {
-    const tmp = `${file}.tmp`;
+    // Unique temp names: two processes sharing one data directory must not rename
+    // each other's in-flight temp file.
+    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     writeFileSync(tmp, text);
     renameSync(tmp, file);
   }
+
+  private persistTombstones(): void {
+    try { this.writeAtomic(join(this.dataDir, 'deleted.json'), JSON.stringify(Object.fromEntries(this.tombstones))); }
+    catch (e) { console.warn(`OpenLabel: could not persist deletion tombstones (${e instanceof Error ? e.message : String(e)})`); }
+  }
+
+  /** When this document was deleted locally (sync uses it to avoid resurrection), if ever. */
+  tombstone(id: string): string | undefined { return this.tombstones.get(id); }
+  listTombstones(): [string, string][] { return [...this.tombstones.entries()]; }
 
   private save(stored: StoredDocument): void {
     this.writeAtomic(join(this.dir, documentFileName(stored.id)), JSON.stringify(stored));
@@ -187,7 +272,8 @@ export class DocumentStore extends EventEmitter {
     const changed = !existing || hashDocument(existing.document) !== hashDocument(document);
     // The embedded history is built from the STORED copy, so a client that sends a document
     // without (or with an old) history block can neither erase nor fork it.
-    const history = existing?.document.metadata?.revisions ?? document.metadata?.revisions ?? [];
+    const rawHistory = existing?.document.metadata?.revisions ?? document.metadata?.revisions;
+    const history = (Array.isArray(rawHistory) ? rawHistory : []).filter((h) => !!h && typeof h === 'object');
     const meta = { ...document.metadata, revisions: [...history, { at, by: opts.by, note: opts.note ?? 'save' }].slice(-MAX_META_REVISIONS) };
     const doc: LabelDocument = { ...document, metadata: meta };
     const stored: StoredDocument = {
@@ -197,6 +283,7 @@ export class DocumentStore extends EventEmitter {
       revisions: [...(existing?.revisions ?? []), { at, by: opts.by, note: opts.note ?? 'save', document: doc }].slice(-MAX_REVISIONS),
     };
     this.save(stored);
+    if (this.tombstones.delete(doc.id)) this.persistTombstones();
     this.audit.record({ user: opts.by, action: existing ? 'update' : 'create', documentId: doc.id, reason: opts.note, documentHash: hashDocument(doc) });
     this.emit('change', { id: doc.id, rev, by: opts.by, at, status: stored.status });
     return stored;
@@ -217,7 +304,9 @@ export class DocumentStore extends EventEmitter {
       at: new Date().toISOString(), by, action, reason: reason.trim(), documentHash, rev: stored.rev,
       ...(action === 'approve' && extra.plugins ? { plugins: extra.plugins } : {}),
     };
-    const updated = { ...stored, status: next, signatures: [...stored.signatures, signature] };
+    // A transition changes the document's state, so it moves updatedAt: sync's
+    // last-writer-wins must see an approval as newer than a later-saved draft elsewhere.
+    const updated = { ...stored, status: next, updatedAt: signature.at, signatures: [...stored.signatures, signature] };
     this.save(updated);
     this.audit.record({ user: by, action: `sign:${action}`, documentId: id, reason: signature.reason, documentHash });
     this.emit('change', { id, rev: stored.rev, by, at: signature.at, status: next });
@@ -227,7 +316,14 @@ export class DocumentStore extends EventEmitter {
   /** Replace a document wholesale (used by sync); keeps revision, status and signatures as sent. */
   putSynced(stored: StoredDocument, by?: string): void {
     assertStoredDocument(stored);
-    this.save(stored);
+    const tomb = this.tombstones.get(stored.id);
+    if (tomb !== undefined && stored.updatedAt <= tomb) return; // older than our deletion: stay deleted
+    const doc = stored.document.metadata && !Array.isArray(stored.document.metadata.revisions)
+      ? { ...stored.document, metadata: { ...stored.document.metadata, revisions: [] } }
+      : stored.document;
+    const clean = doc === stored.document ? stored : { ...stored, document: doc };
+    this.save(clean);
+    if (tomb !== undefined) { this.tombstones.delete(stored.id); this.persistTombstones(); }
     this.audit.record({ user: by, action: 'sync', documentId: stored.id, detail: `rev ${stored.rev}`, documentHash: hashDocument(stored.document) });
     this.emit('change', { id: stored.id, rev: stored.rev, by, at: stored.updatedAt, status: stored.status });
   }
@@ -248,8 +344,26 @@ export class DocumentStore extends EventEmitter {
   }
 
   delete(id: string, by?: string): boolean {
-    if (!this.index.delete(id)) return false;
-    rmSync(join(this.dir, documentFileName(id)), { force: true });
+    if (!this.index.has(id)) return false;
+    // Remove the file before forgetting the index entry: if removal fails, the document
+    // is still listed and the delete can be retried instead of resurrecting on restart.
+    const canonical = join(this.dir, documentFileName(id));
+    rmSync(canonical, { force: true });
+    // Duplicate copies under other filenames must go too, or the document resurrects.
+    try {
+      for (const f of readdirSync(this.dir)) {
+        if (!f.endsWith('.json')) continue;
+        const full = join(this.dir, f);
+        if (full === canonical) continue;
+        try {
+          const s = JSON.parse(readFileSync(full, 'utf8')) as StoredDocument;
+          if (s && s.id === id) rmSync(full, { force: true });
+        } catch { /* not a document file */ }
+      }
+    } catch { /* duplicate sweep is best-effort */ }
+    this.index.delete(id);
+    this.tombstones.set(id, new Date().toISOString());
+    this.persistTombstones();
     this.audit.record({ user: by, action: 'delete', documentId: id });
     this.emit('change', { id, deleted: true, by, at: new Date().toISOString() });
     return true;

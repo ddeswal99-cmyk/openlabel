@@ -34,7 +34,8 @@ you trust. (Isolation arrives in a later phase; until then declared `permissions
 disclosure, except `server.routes`, which a plugin must declare to register routes.)
 
 **Settings, log:** a plugin with `configuration` gets a **Settings** form in the Plugins dialog
-(admin); changes apply immediately, without a restart. Secrets (`"secret": true`) are
+(admin); changes apply immediately, without a restart. Secrets (`"secret": true`, always
+`type: "string"` — the UI collects them as text) are
 write-only: once saved they are never shown or sent to a browser again, only whether one is
 set. Settings live in `plugins/config.json` (owner-only), a plugin's own files in
 `plugin-data/<id>/` — both are kept when a plugin is updated or removed. **Log** shows what the
@@ -162,7 +163,8 @@ The server runs `activate` when it starts (5 s limit); a plugin that throws is s
 and rolled back while the rest keep working. The designer downloads the entry from
 `/plugin-assets/<id>/<file>` only when it is needed — a label that uses the plugin, or its tool.
 Only `.js`, `.mjs`, `.css`, `.svg`, `.png` and `.woff2` files are served from a plugin folder
-(templates and other data are not).
+(templates and other data are not, and neither is the `main.server` entry: server code is
+never sent to a browser).
 
 See `fixtures/plugins/openlabel.inspection-seal/` for a complete example (a seal object, two
 symbols and AI 7003).
@@ -186,7 +188,7 @@ export function activate(ctx) {
 
 | `ctx.` | |
 |---|---|
-| `routes.register([{ method, path, role?, handler(req, reply) }])` | Served at `/api/plugins/<id><path>` behind OpenLabel's login. `role` (`viewer`/`operator`/`designer`/`admin`) defaults to `viewer` for GET, `operator` otherwise. `req` has `params`, `query`, `body`, `role`, `user` and headers without credentials. Return a value (JSON, or a string with `reply.type(...)`); nothing → 204. Throw `ctx.error(status, message)` for an HTTP error; any other exception answers 500 and is logged. |
+| `routes.register([{ method, path, role?, handler(req, reply) }])` | Served at `/api/plugins/<id><path>` behind OpenLabel's login. May be called several times; batches accumulate (disposing one batch's Disposable removes just its routes). `role` (`viewer`/`operator`/`designer`/`admin`) defaults to `viewer` for GET, `operator` otherwise. `req` has `params`, `query`, `body`, `role`, `user` and headers without credentials. Return a value (JSON, or a string with `reply.type(...)`); nothing → 204. Throw `ctx.error(status, message)` for an HTTP error; any other exception answers 500 and is logged. |
 | `events.on(name, fn)` | `print:before`, `print:after` (with `jobId`, `labels`, `reprint`), `print:failed`, `document:changed`. A listener that throws is logged and never affects printing. |
 | `config.get(key)`, `config.all()`, `config.onChange(fn)` | Settings from `configuration`, secrets included (server only). |
 | `dataDir` | The plugin's own folder, kept across updates. |

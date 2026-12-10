@@ -24,7 +24,8 @@ function parseRecord(values: string[] | undefined): Record<string, string> {
   const rec: Record<string, string> = {};
   for (const v of values ?? []) {
     const i = v.indexOf('=');
-    if (i > 0) rec[v.slice(0, i)] = v.slice(i + 1);
+    if (i <= 0) throw new Error(`Invalid record '${v}': expected key=value (e.g. -r sku=ABC-1)`);
+    rec[v.slice(0, i)] = v.slice(i + 1);
   }
   return rec;
 }
@@ -133,11 +134,12 @@ program.command('gs1 <action>')
     const gs1 = await import('@openlabel/core');
     if (action === 'encode') {
       const values: Record<string, string> = {};
-      for (const kv of opts.ai ?? []) { const i = kv.indexOf('='); if (i > 0) values[kv.slice(0, i)] = kv.slice(i + 1); }
+      for (const kv of opts.ai ?? []) { const i = kv.indexOf('='); if (i <= 0) throw new Error(`Invalid AI pair '${kv}': expected AI=value`); values[kv.slice(0, i)] = kv.slice(i + 1); }
       if (!Object.keys(values).length) throw new Error('encode needs at least one AI=value pair (-a 01=09501101530003)');
       console.log(gs1.encodeGS1(values).replace(/\x1d/g, '<FNC1>'));
     } else if (action === 'parse') {
-      const parsed = gs1.parseGS1(opts.data ?? '');
+      if (!opts.data) throw new Error('parse needs the GS1 data string (-d "(01095…)")');
+      const parsed = gs1.parseGS1(opts.data);
       for (const [ai, value] of Object.entries(parsed)) console.log(`${ai}\t${value}`);
     } else if (action === 'gtin') {
       console.log(gs1.makeGtin(opts.data ?? ''));
@@ -213,7 +215,9 @@ program.command('render <file>')
   .option('--password <pw>', 'password for an encrypted document')
   .action(async (file, opts) => {
     const doc = await readDoc(file, opts.password);
-    const ext = (opts.format ?? opts.out.split('.').pop() ?? 'svg').toLowerCase();
+    const fromName = basename(opts.out);
+    const dotExt = fromName.includes('.') ? fromName.slice(fromName.lastIndexOf('.') + 1) : '';
+    const ext = (opts.format ?? (dotExt || 'svg')).toLowerCase();
     const fmt = (({ jpeg: 'jpg', tif: 'tiff' } as Record<string, string>)[ext] ?? ext) as RenderFormat;
     oneOf('format', fmt, RENDER_FORMATS);
     if (opts.side !== undefined) oneOf('--side', opts.side, ['front', 'back']);
@@ -230,7 +234,7 @@ program.command('form <file>')
   .option('--password <pw>', 'password for an encrypted document')
   .action(async (file, opts) => {
     const doc = await readDoc(file, opts.password);
-    if (!doc.form) { console.error('This document has no form'); return; }
+    if (!doc.form) { console.error('This document has no form'); process.exitCode = 1; return; }
     console.log(`Form: ${doc.form.title ?? doc.name}`);
     for (const f of doc.form.fields) {
       console.log(`  ${f.name.padEnd(16)} ${f.type.padEnd(9)} ${f.required ? 'required ' : '         '}${f.label ?? ''}`);
@@ -301,7 +305,7 @@ program.command('encrypt <file>')
     const pw = opts.password ?? process.env.OPENLABEL_PASSWORD;
     if (!pw) throw new Error('A password is required');
     const { encryptDocument } = await nodeCore();
-    const doc = await readDoc(file);
+    const doc = await readDoc(file, pw);
     await writeOut(opts.out, encryptDocument(JSON.stringify(doc), pw));
   });
 
@@ -340,6 +344,7 @@ program.command('protect <file>')
   .option('-o, --out <path>', 'output file (default: overwrite)')
   .option('--password <pw>', 'password for an encrypted document (or OPENLABEL_PASSWORD); the output stays encrypted')
   .action(async (file, opts) => {
+    if (!opts.printPassword) throw new Error('A non-empty --print-password is required');
     const { hashPassword, encryptDocument } = await nodeCore();
     const encrypted = (await readFile(file, 'utf8')).startsWith(ENCRYPTED);
     const doc = await readDoc(file, opts.password);
@@ -375,7 +380,12 @@ async function pluginManager(dataDir?: string) {
   const dir = await dataDirOf(dataDir);
   // Not loaded (no code runs): the CLI only reads and changes files, like the Plugins dialog.
   const manager = new PluginManager(dir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, false);
-  const audit = (action: string, detail: string) => new DocumentStore(dir).auditLog().record({ user: 'cli', action, detail });
+  // The change has already been applied when audit runs: an audit failure must warn,
+  // not report the (successful) mutation as failed.
+  const audit = (action: string, detail: string) => {
+    try { new DocumentStore(dir).auditLog().record({ user: 'cli', action, detail }); }
+    catch (e) { console.error(`Warning: could not write the audit log (${e instanceof Error ? e.message : String(e)})`); }
+  };
   return { manager, audit };
 }
 const restartNote = () => console.log('Restart the server (or use Restart in File → Plugins…) to apply.');

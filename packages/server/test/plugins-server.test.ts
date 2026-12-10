@@ -280,6 +280,16 @@ describe('print history survives restarts (Reprint list)', () => {
 });
 
 describe('recheck regressions', () => {
+  it('a damaged config.json is sanitized on load (only primitive settings survive)', async () => {
+    const file = join(tmp(), 'config.json');
+    writeFileSync(file, JSON.stringify({ 'acme.x': { title: { nested: 1 }, count: 3, junk: [1] }, broken: 'oops' }));
+    const store = new PluginConfigStore(file);
+    const manifest = { id: 'acme.x', configuration: { properties: { title: { type: 'string', default: 'a' }, count: { type: 'integer', default: 1 } } } } as never;
+    expect(store.values(manifest)).toEqual({ title: 'a', count: 3 });
+    store.update(manifest, { title: 'b' });
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ 'acme.x': { count: 3, title: 'b' } });
+  });
+
   it('a failed settings write leaves the effective values and listeners untouched', async () => {
     // Parent directory does not exist: persisting config.json must fail.
     const store = new PluginConfigStore(join(tmp(), 'missing', 'config.json'));

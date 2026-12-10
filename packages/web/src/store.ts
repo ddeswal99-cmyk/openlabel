@@ -88,6 +88,9 @@ export function removeLocal(key: string): void {
   try { localStorage.removeItem(key); } catch { /* storage disabled */ }
 }
 
+/** The API bearer token (trimmed: a paste with surrounding spaces must not 401 forever). */
+export const storedToken = (): string | null => readLocal('openlabel:token')?.trim() || null;
+
 /** The autosaved document; one that no longer validates is kept aside, never silently thrown away. */
 function restore(): { doc: LabelDocument; warning?: string } {
   const raw = readLocal(AUTOSAVE_KEY);
@@ -354,7 +357,7 @@ export class ApiError extends Error {
 
 /** fetch wrapper for the OpenLabel API (adds the optional bearer token, surfaces errors with their code). */
 export async function api<T = unknown>(path: string, body?: unknown, raw = false): Promise<T> {
-  const token = readLocal('openlabel:token');
+  const token = storedToken();
   // Bound every request: a hung server (or a printer that never answers) must surface as an
   // error the user can see, not as a spinner that never ends. Rendering/printing large
   // batches legitimately takes a while, hence the generous ceiling.
@@ -365,8 +368,16 @@ export async function api<T = unknown>(path: string, body?: unknown, raw = false
     signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(120_000) : undefined,
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; code?: string };
-    throw new ApiError(err.error ?? `HTTP ${res.status}`, res.status, err.code, err as Record<string, unknown>);
+    // Error bodies in the wild are not always JSON objects: null, a bare string, an empty
+    // body or a proxy's HTML page must still surface as an ApiError (callers branch on .code).
+    const parsed: unknown = await res.json().catch(() => undefined);
+    const err = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as { error?: unknown; code?: unknown } : {};
+    const message = typeof err.error === 'string' && err.error ? err.error : res.statusText || `HTTP ${res.status}`;
+    throw new ApiError(message, res.status, typeof err.code === 'string' ? err.code : undefined, err as Record<string, unknown>);
   }
-  return (raw ? res : res.headers.get('content-type')?.includes('json') ? res.json() : res.text()) as Promise<T>;
+  if (raw) return res as unknown as Promise<T>;
+  if (!res.headers.get('content-type')?.includes('json')) return res.text() as unknown as Promise<T>;
+  const text = await res.text();
+  if (!text) return text as unknown as Promise<T>;
+  try { return JSON.parse(text) as T; } catch { return text as unknown as Promise<T>; }
 }

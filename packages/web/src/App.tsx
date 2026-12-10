@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
-import { isReloading, loadPluginContributions, readLocal, useStore, writeLocal } from './store';
+import { isReloading, loadPluginContributions, readLocal, storedToken, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
 import { useLanguages, useT } from './i18n';
 import { loadPlugin, startPluginRuntime } from './pluginHooks';
@@ -504,7 +504,7 @@ function useLiveUpdates() {
       ctl = new AbortController();
       let fatal = false;
       try {
-        const token = readLocal('openlabel:token');
+        const token = storedToken();
         const res = await fetch(`/api/documents/${encodeURIComponent(id)}/events`, { signal: ctl.signal, headers: token ? { authorization: `Bearer ${token}` } : {} });
         if (!res.ok || !res.body) {
           if (res.status === 401 || res.status === 403) fatal = true; // retrying without credentials will never succeed

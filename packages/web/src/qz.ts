@@ -13,7 +13,7 @@
  * The qz-tray.js library (~140 kB) is dynamically imported only when QZ is first used.
  */
 import { sheetGrid, type Bitmap1, type LabelDocument } from '@openlabel/core';
-import { readLocal, writeLocal } from './store';
+import { readLocal, storedToken, writeLocal } from './store';
 import { buildPdfBytes, buildPngBytes, buildPrinterBytes, type PrinterLanguageFormat } from './io';
 import { bytesToBase64, signWithPrivateKeyPem, type QzSignAlgorithm } from './qzSign';
 import { QZ_DEMO_CHAIN_PEM } from './qzDemoChain';
@@ -102,7 +102,7 @@ async function loadQz(): Promise<QzTrayApi> {
 
 function authHeadersFor(url: URL): Record<string, string> {
   // Only ever send our API token to our own origin — signing/cert URLs may be external.
-  const token = url.origin === location.origin ? readLocal('openlabel:token') : null;
+  const token = url.origin === location.origin ? storedToken() : null;
   return token ? { authorization: `Bearer ${token}` } : {};
 }
 
@@ -112,7 +112,7 @@ async function signViaServer(signUrl: string, toSign: string, algorithm: QzSignA
   catch { throw new Error(`Invalid signing server URL: ${signUrl}`); }
   url.searchParams.set('request', toSign);
   url.searchParams.set('alg', algorithm);
-  const res = await fetch(url, { cache: 'no-store', headers: { accept: 'text/plain', ...authHeadersFor(url) } });
+  const res = await fetch(url, { cache: 'no-store', headers: { accept: 'text/plain', ...authHeadersFor(url) }, signal: timeoutSignal(30_000) });
   const text = (await res.text()).trim();
   if (!res.ok) throw new Error(`Signing server HTTP ${res.status}${text ? `: ${text.slice(0, 160)}` : ''}`);
   // Official sample servers return the bare base64 signature; tolerate {signature} JSON too.
@@ -134,7 +134,7 @@ function applySecurity(qz: QzTrayApi, s: QzSettings): void {
     const certUrl = s.certUrl.trim();
     qz.security.setCertificatePromise(async () => {
       const url = new URL(certUrl, location.origin);
-      const res = await fetch(url, { cache: 'no-store', headers: { accept: 'text/plain', ...authHeadersFor(url) } });
+      const res = await fetch(url, { cache: 'no-store', headers: { accept: 'text/plain', ...authHeadersFor(url) }, signal: timeoutSignal(30_000) });
       if (!res.ok) throw new Error(`Certificate HTTP ${res.status}`);
       return res.text();
     });
@@ -159,22 +159,28 @@ function applySecurity(qz: QzTrayApi, s: QzSettings): void {
 }
 
 let connectPromise: Promise<QzTrayApi> | undefined;
+let connectKey = '';
 let appliedSecurityKey = '';
 const securityKey = (s: QzSettings) => JSON.stringify([s.certMode, s.certPem, s.certUrl, s.signMode, s.privateKeyPem, s.signUrl, s.algorithm, s.host]);
 
 /**
  * Connect to the local QZ Tray app (applying cert/signing settings first).
- * Concurrent callers share one attempt; if the security settings changed since the
- * connection was made, it is torn down and re-established so the new certificate/
- * signer actually takes effect (certificates are only sent during connect).
+ * Concurrent callers with the same settings share one attempt; a caller whose settings
+ * changed mid-attempt waits for that attempt to settle, then connects with its own
+ * settings — it never silently joins the old attempt with the old certificate/signer.
+ * If the security settings changed since the connection was made, it is torn down and
+ * re-established so the new certificate/signer actually takes effect (certificates are
+ * only sent during connect).
  */
 export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
   const qz = await loadQz();
   const key = securityKey(s);
+  while (connectPromise && connectKey !== key) await connectPromise.catch(() => undefined);
   if (connectPromise) return connectPromise;
   if (qz.websocket.isActive() && key === appliedSecurityKey) return qz;
   // Assign the shared promise synchronously (before any await) so concurrent callers —
   // e.g. version + printer-list fired together — join this attempt instead of racing it.
+  connectKey = key;
   connectPromise = (async () => {
     if (qz.websocket.isActive()) {
       await qz.websocket.disconnect().catch(() => undefined);
@@ -212,6 +218,7 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
     return await connectPromise;
   } finally {
     connectPromise = undefined;
+    connectKey = '';
   }
 }
 
@@ -230,6 +237,11 @@ export async function disconnectQz(): Promise<void> {
 
 function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
   return Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(message)), ms))]);
+}
+
+/** AbortSignal.timeout where available, so a hung signer/cert fetch cannot hang printing forever. */
+function timeoutSignal(ms: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(ms) : undefined;
 }
 
 export interface QzPrinterList { names: string[]; defaultPrinter?: string }
@@ -273,29 +285,45 @@ export async function qzVersion(s: QzSettings): Promise<string> {
  * most recent status. Resolves with a human-readable summary (never rejects on timeout),
  * plus the reporting printer's name when the event carries one.
  */
-export async function getQzPrinterStatus(s: QzSettings, printer: string): Promise<{ text: string; printerName?: string }> {
-  const qz = await ensureQzConnected(s);
-  return await new Promise<{ text: string; printerName?: string }>((resolve) => {
-    let settled = false;
-    const finish = (text: string, printerName?: string) => { if (!settled) { settled = true; resolve({ text, printerName }); } };
-    const timer = setTimeout(() => finish('Connected — no status event reported (this printer may not report status)'), 4000);
-    qz.printers.setPrinterCallbacks((evt) => {
-      clearTimeout(timer);
-      const status = String(evt.statusText ?? evt.status ?? evt.eventType ?? 'status');
-      const message = evt.message ? `: ${String(evt.message)}` : '';
-      const name = evt.printerName ? `${String(evt.printerName)} · ` : '';
-      finish(`${name}${status}${message}`, typeof evt.printerName === 'string' ? evt.printerName : undefined);
-    });
-    (async () => {
-      try {
-        await qz.printers.startListening(printer.trim() || null);
-        await qz.printers.getStatus();
-      } catch (e) {
+let statusChain: Promise<unknown> = Promise.resolve();
+
+export function getQzPrinterStatus(s: QzSettings, printer: string): Promise<{ text: string; printerName?: string }> {
+  // Serialized: the status callback is a single global slot, so concurrent checks
+  // would overwrite each other's callback and doom the first to a false timeout.
+  const run = async (): Promise<{ text: string; printerName?: string }> => {
+    const qz = await ensureQzConnected(s);
+    return await new Promise<{ text: string; printerName?: string }>((resolve) => {
+      let settled = false;
+      const finish = (text: string, printerName?: string) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        finish(`Status unavailable: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    })();
-  });
+        // One-shot check: unregister and stop listening instead of leaving the tray
+        // broadcasting status events into a stale, settled closure forever.
+        try { qz.printers.setPrinterCallbacks([] as unknown as (evt: Record<string, unknown>) => void); } catch { /* older tray builds */ }
+        void qz.printers.stopListening().catch(() => undefined);
+        resolve({ text, printerName });
+      };
+      const timer = setTimeout(() => finish('Connected — no status event reported (this printer may not report status)'), 4000);
+      qz.printers.setPrinterCallbacks((evt) => {
+        const status = String(evt.statusText ?? evt.status ?? evt.eventType ?? 'status');
+        const message = evt.message ? `: ${String(evt.message)}` : '';
+        const name = evt.printerName ? `${String(evt.printerName)} · ` : '';
+        finish(`${name}${status}${message}`, typeof evt.printerName === 'string' ? evt.printerName : undefined);
+      });
+      (async () => {
+        try {
+          await qz.printers.startListening(printer.trim() || null);
+          await qz.printers.getStatus();
+        } catch (e) {
+          finish(`Status unavailable: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      })();
+    });
+  };
+  const next = statusChain.then(run, run);
+  statusChain = next.catch(() => undefined);
+  return next;
 }
 
 function concatBytes(parts: Uint8Array[]): Uint8Array {

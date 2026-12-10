@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPrivateKey, createSign, randomBytes, timingSafeEqual, type KeyObject } from 'node:crypto';
-import type { Server as NetServer } from 'node:net';
+import type { Server as NetServer, Socket } from 'node:net';
 import {
   AUTOMATION_ACTIONS, STOCK_PRESETS, SYMBOLOGIES, TEMPLATE_LIBRARY, assertDocument, encodeGS1, interpolate, lintDocument, parseGS1, parseTMX,
   pendingActions, recordFromForm, runBeforePrint, sampleLabel, syncRequires, referencedPlugins, ensurePluginsFor, missingPluginObjects, toTMX, userTemplate, validateDocument, validateForm,
@@ -163,7 +163,8 @@ export function buildServer(options: ServerOptions = {}) {
     const routed = req.routeOptions?.url ?? '';
     if (!rawPath.startsWith('/api/') && !decoded.startsWith('/api/') && !routed.startsWith('/api/')) return;
     const header = req.headers.authorization ?? '';
-    const given = header.startsWith('Bearer ') ? header.slice(7) : '';
+    // HTTP auth schemes are case-insensitive and may use extra separating whitespace.
+    const given = /^Bearer[ \t]+(.+)$/i.exec(header)?.[1]?.trim() ?? '';
     if (tokenList.length) {
       const match = tokenList.find(([t]) => safeEqual(t, given));
       if (!match) return reply.code(401).send({ error: 'Unauthorized' });
@@ -175,6 +176,10 @@ export function buildServer(options: ServerOptions = {}) {
       req.user = 'local';
     }
   });
+
+  // A JSON `null` (or absent) body must reach handlers as {} — dereferencing null is a
+  // TypeError that would otherwise surface as a 500 instead of the handler's clean 400.
+  app.addHook('preHandler', async (req) => { if (req.body === null || req.body === undefined) req.body = {}; });
 
   const need = (req: FastifyRequest, role: Role) => {
     if (!hasPermission(req.role, role)) throw new HttpError(403, `Requires ${role} role`);
@@ -251,7 +256,11 @@ export function buildServer(options: ServerOptions = {}) {
           const res = await fetch(url, {
             method: action.method ?? 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(8000),
             body: action.body ? interpolate(action.body, ctx) : JSON.stringify({ document: doc.id, record: ctx.record }),
+            // The allow-list was checked for this host only; a redirect must not smuggle
+            // the request to an internal address the operator never approved.
+            redirect: 'manual',
           });
+          if (res.status >= 300 && res.status < 400) throw new Error(`Webhook answered HTTP ${res.status} (redirects are not followed)`);
           if (!res.ok) throw new Error(`Webhook answered HTTP ${res.status}`);
           break;
         }
@@ -386,9 +395,11 @@ export function buildServer(options: ServerOptions = {}) {
 
   // --- plugins (Phase 1: declarative) -----------------------------------------------------------
   // Changes are written immediately and take effect after a restart (POST /api/server/restart).
-  app.get('/api/plugins', async () => ({
-    safeMode: plugins.safeMode, restartRequired: plugins.restartRequired, canRestart: !!options.restart, plugins: plugins.list(),
-  }));
+  app.get('/api/plugins', async () => {
+    // One scan per request: restartRequired's getter rescans (and rehashes) every plugin.
+    const list = plugins.list();
+    return { safeMode: plugins.safeMode, restartRequired: list.some((p) => p.pending), canRestart: !!options.restart, plugins: list };
+  });
   app.get('/api/plugins/contributions', async () => plugins.getContributions());
   // Plugin code and assets for the browser (public like the web UI: plugins are installed by an admin
   // and their code runs in every designer; data files such as templates are not served here).
@@ -589,6 +600,9 @@ export function buildServer(options: ServerOptions = {}) {
     return { ...stored, revisions: stored.revisions.map(({ at, by, note }) => ({ at, by, note })) };
   });
   app.get('/api/documents/:id/revisions/:n', async (req) => {
+    // Full historical documents: same gate as ?full=1 above, or the revisions list
+    // would let any viewer enumerate retained history one revision at a time.
+    need(req, 'admin');
     const { id, n } = req.params as { id: string; n: string };
     const rev = store.get(id)?.revisions[Number(n)];
     if (!rev) throw new HttpError(404, 'Revision not found');
@@ -641,6 +655,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
   app.get('/api/audit/verify', async (req) => { need(req, 'admin'); return store.auditLog().verify(); });
   app.post('/api/security/hash', async (req) => {
+    need(req, 'designer'); // scrypt is synchronous CPU work: not for the viewer role
     const password = (req.body as { password?: unknown }).password;
     if (typeof password !== 'string' || !password) throw new HttpError(400, 'password must be a non-empty string');
     return { hash: hashPassword(password) };
@@ -771,11 +786,13 @@ export function buildServer(options: ServerOptions = {}) {
     return { phrases: parseTMX(tmx ?? '') };
   });
   app.post('/api/documents/encrypt', async (req) => {
+    need(req, 'designer');
     const body = req.body as { document?: unknown; password?: unknown };
     if (typeof body.password !== 'string' || !body.password) throw new HttpError(400, 'password must be a non-empty string');
     return { payload: encryptDocument(JSON.stringify(asDoc(body.document)), body.password) };
   });
   app.post('/api/documents/decrypt', async (req) => {
+    need(req, 'designer');
     const body = req.body as { payload?: unknown; password?: unknown };
     if (typeof body.payload !== 'string' || typeof body.password !== 'string' || !body.payload || !body.password) {
       throw new HttpError(400, 'payload and password must be strings');
@@ -834,9 +851,27 @@ export function buildServer(options: ServerOptions = {}) {
 
   // --- integrations: File Drop and TCP socket --------------------------------------------------
   type Trigger = { documentId: string; format?: PrintFormat; target?: PrinterTarget };
-  const triggerPrint = (t: Trigger, records: Record<string, unknown>[], source: string) =>
-    doPrint({ documentId: t.documentId, format: t.format, records, failover: t.target ? [t.target] : undefined }, source)
-      .catch((e: unknown) => store.auditLog().record({ user: source, action: 'print-failed', documentId: t.documentId, detail: String(e) }));
+  const triggerPrint = async (t: Trigger, records: Record<string, unknown>[], source: string): Promise<boolean> => {
+    try {
+      await doPrint({ documentId: t.documentId, format: t.format, records, failover: t.target ? [t.target] : undefined }, source);
+      return true;
+    } catch (e) {
+      store.auditLog().record({ user: source, action: 'print-failed', documentId: t.documentId, detail: String(e) });
+      return false;
+    }
+  };
+  /** Established socket-trigger clients per server, so stop/restart can destroy them
+   *  (server.close() alone leaves live connections printing through the old app). */
+  const socketClientSets = new Map<NetServer, Set<Socket>>();
+  const closeSocketServer = (srv: NetServer | undefined): void => {
+    if (!srv) return;
+    const set = socketClientSets.get(srv);
+    if (set) {
+      for (const s of set) s.destroy();
+      socketClientSets.delete(srv);
+    }
+    srv.close();
+  };
 
   app.post('/api/watch/start', async (req) => {
     need(req, 'admin');
@@ -877,21 +912,23 @@ export function buildServer(options: ServerOptions = {}) {
       throw new HttpError(400, 'port must be an integer from 1 to 65535');
     }
     if (body.host !== undefined && typeof body.host !== 'string') throw new HttpError(400, 'host must be a string');
-    socketServer?.close();
-    socketServer = undefined;
     // Each line: a JSON record, a JSON array of records, or {"documentId":…, "records":[…]}
+    // Bind the new trigger BEFORE closing the old one: a failed replacement (port in
+    // use) must not destroy a working trigger.
+    const clients = new Set<Socket>();
+    let next: NetServer;
     try {
-      socketServer = await startSocketTrigger({
+      next = await startSocketTrigger({
         port: body.port,
         host: body.host ?? '127.0.0.1',
+        onConnection: (s) => { clients.add(s); s.on('close', () => clients.delete(s)); },
         onLine: async (line) => {
           try {
             const msg = JSON.parse(line) as Record<string, unknown> | Record<string, unknown>[];
             const records = Array.isArray(msg) ? msg : (msg.records as Record<string, unknown>[] | undefined) ?? [msg];
             const docId = !Array.isArray(msg) && typeof msg.documentId === 'string' ? msg.documentId : body.documentId;
             if (!docId) return 'ERR no documentId';
-            await triggerPrint({ ...body, documentId: docId }, records, 'socket');
-            return 'OK';
+            return await triggerPrint({ ...body, documentId: docId }, records, 'socket') ? 'OK' : 'ERR print failed';
           } catch (e) {
             return `ERR ${e instanceof Error ? e.message : String(e)}`;
           }
@@ -900,11 +937,15 @@ export function buildServer(options: ServerOptions = {}) {
     } catch (e) {
       throw new HttpError(400, `Could not listen on port ${body.port}: ${(e as Error).message}`);
     }
+    const prev = socketServer;
+    socketServer = next;
+    socketClientSets.set(next, clients);
+    closeSocketServer(prev);
     return { port: body.port };
   });
   app.post('/api/socket/stop', async (req) => {
     need(req, 'admin');
-    socketServer?.close();
+    closeSocketServer(socketServer);
     socketServer = undefined;
     return { stopped: true };
   });
@@ -937,7 +978,8 @@ export function buildServer(options: ServerOptions = {}) {
     await plugins.dispose();
     monitors.stopAll();
     for (const w of watchers.values()) w.close();
-    socketServer?.close();
+    closeSocketServer(socketServer);
+    socketServer = undefined;
     await Promise.all([connections.close(), mailer.close()]);
   });
 
@@ -952,16 +994,28 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
     console.warn(`Listening on ${host} without OPENLABEL_TOKENS: the API only answers loopback clients.`);
   }
   let restarting: Promise<void> | undefined;
-  const make = () => buildServer({
-    dataDir: opts.dataDir, webDir: opts.webDir, tokens,
-    requireApproval: process.env.OPENLABEL_REQUIRE_APPROVAL === '1',
-    fourEyes: process.env.OPENLABEL_FOUR_EYES === '1',
-    allowHosts: (process.env.OPENLABEL_REST_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
-    plugins: opts.safeMode ? false : undefined,
-    restart: () => { void restart(); },
-  });
+  let disposed = false;
+  const make = () => {
+    const instance = buildServer({
+      dataDir: opts.dataDir, webDir: opts.webDir, tokens,
+      requireApproval: process.env.OPENLABEL_REQUIRE_APPROVAL === '1',
+      fourEyes: process.env.OPENLABEL_FOUR_EYES === '1',
+      allowHosts: (process.env.OPENLABEL_REST_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+      plugins: opts.safeMode ? false : undefined,
+      restart: () => { void restart(); },
+    });
+    // An external close (not one made by restart itself) cancels any pending restart:
+    // a server the embedder closed must not come back 150 ms later on its own.
+    instance.addHook('onClose', async () => { if (!restarting) disposed = true; });
+    return instance;
+  };
   let app = make();
-  await app.listen({ port: opts.port ?? Number(process.env.PORT ?? 3000), host });
+  try {
+    await app.listen({ port: opts.port ?? Number(process.env.PORT ?? 3000), host });
+  } catch (e) {
+    await app.close().catch(() => undefined); // dispose plugins activated for the failed start
+    throw e;
+  }
   // Restarts reuse the port actually bound (port 0 = random in desktop mode).
   const port = (app.server.address() as { port: number }).port;
 
@@ -970,18 +1024,21 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
    * connections) and build a fresh one on the same address, so plugin changes take effect
    * without a process manager. Works the same under node, the Bun binary and desktop mode.
    */
-  const restart = (): Promise<void> => (restarting ??= (async () => {
+  const restart = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    return (restarting ??= (async () => {
     try {
       await app.close();
       for (let attempt = 1; ; attempt++) {
-        const next = make();
+        let next: ReturnType<typeof make> | undefined;
         try {
+          next = make();
           await next.listen({ port, host });
           app = next;
           console.log(`OpenLabel restarted on ${host}:${port}`);
           return;
         } catch (e) {
-          await next.close().catch(() => undefined);
+          await next?.close().catch(() => undefined);
           if (attempt >= 20) throw e;
           await new Promise((r) => setTimeout(r, 250));
         }
@@ -994,11 +1051,13 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
       restarting = undefined;
     }
   })());
+  };
 
+  const urlHost = host.includes(':') ? `[${host}]` : host;
   return {
     get app() { return app; },
     restart,
-    url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`,
+    url: `http://${host === '0.0.0.0' ? '127.0.0.1' : urlHost}:${port}`,
   };
 }
 
