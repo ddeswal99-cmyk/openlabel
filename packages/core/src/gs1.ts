@@ -88,11 +88,25 @@ export function registerGs1Ais(pluginId: string, defs: AiDef[]): Disposable {
     if (AI_MAP.has(d.ai)) throw new Error(`AI (${d.ai}) is already built in`);
     const owner = pluginAis.get(d.ai);
     if (owner && owner.pluginId !== pluginId) throw new Error(`AI (${d.ai}) is already defined by ${owner.pluginId}`);
+    // Parsing matches the longest AI first, so a prefix-overlapping pair (e.g. plugin
+    // "010" next to built-in "01") would steal data from the other AI. Refuse both ways.
+    const conflicts = [...AI_MAP.keys(), ...pluginAis.keys(), ...defs.map((x) => x.ai)];
+    const other = conflicts.find((ai) => ai !== d.ai && (ai.startsWith(d.ai) || d.ai.startsWith(ai)));
+    if (other) throw new Error(`AI (${d.ai}) conflicts with AI (${other}): one is a prefix of the other`);
   }
-  for (const d of defs) pluginAis.set(d.ai, { ai: d.ai, name: d.name, length: d.length, max: d.max, numeric: d.numeric, pluginId });
+  const entries = defs.map((d) => ({ ai: d.ai, name: d.name, length: d.length, max: d.max, numeric: d.numeric, pluginId }));
+  for (const e of entries) pluginAis.set(e.ai, e);
   registryChanged();
   let done = false;
-  return { dispose: () => { if (done) return; done = true; for (const d of defs) if (pluginAis.get(d.ai)?.pluginId === pluginId) pluginAis.delete(d.ai); registryChanged(); } };
+  return {
+    dispose: () => {
+      if (done) return;
+      done = true;
+      // Identity-scoped: disposing an older registration must not delete a newer one.
+      for (const e of entries) if (pluginAis.get(e.ai) === e) pluginAis.delete(e.ai);
+      registryChanged();
+    },
+  };
 }
 
 function listToAi(s: string): AiDef[] {
@@ -138,14 +152,17 @@ export function encodeGS1(values: Record<string, string>): string {
   });
   return ais.map((ai, i) => {
     const def = getAi(ai);
-    const value = String(values[ai]);
+    const raw: unknown = values[ai];
+    if (raw === undefined || raw === null || raw === '') throw new Error(`AI (${ai}) has no value`);
+    const value = String(raw);
     if (!/^\d{2,4}$/.test(ai)) throw new Error(`Invalid GS1 application identifier '${ai}'`);
     if (!value) throw new Error(`AI (${ai}) has no value`);
     if (value.includes(FNC1)) throw new Error(`AI (${ai}) must not contain the FNC1 separator`);
     if (def?.numeric && !/^\d+$/.test(value)) throw new Error(`AI (${ai}) ${def.name} must be numeric`);
     if (def?.length !== undefined && value.length !== def.length) throw new Error(`AI (${ai}) ${def.name} must be exactly ${def.length} characters`);
     if (def?.max !== undefined && value.length > def.max) throw new Error(`AI (${ai}) ${def.name} must be at most ${def.max} characters`);
-    const variable = def && def.length === undefined;
+    // Unknown AIs have no known fixed length: encode them as variable-length (FNC1-terminated).
+    const variable = !def || def.length === undefined;
     const last = i === ais.length - 1;
     return `${ai}${value}${variable && !last ? FNC1 : ''}`;
   }).join('');
@@ -162,7 +179,10 @@ export function parseGS1(data: string): Record<string, string> {
     const def = candidates[0]!;
     const at = i + def.ai.length;
     let end: number;
-    if (def.length !== undefined) end = at + def.length;
+    if (def.length !== undefined) {
+      if (data.length - at < def.length) throw new Error(`Truncated GS1 data for AI (${def.ai}): expected ${def.length} characters`);
+      end = at + def.length;
+    }
     else {
       const sep = data.indexOf(FNC1, at);
       end = sep < 0 ? data.length : sep;

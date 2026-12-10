@@ -127,7 +127,6 @@ export interface BarcodeObject extends BaseObject {
   fontSize?: number;
   color?: string;
   backgroundColor?: string;
-  moduleWidth?: number;
   heightRatio?: number;
   errorCorrection?: string;
   quietZone?: number;

@@ -6,17 +6,30 @@ export interface FormValidationError { field: string; message: string }
 
 export type FormValues = Record<string, string | number | boolean>;
 
+/** Checkbox values arrive as booleans or as strings ("true"/"false"/"1"/"0"/…): parse, don't Boolean() them. */
+export function parseCheckbox(v: unknown): boolean {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(s)) return true;
+    if (['false', '0', 'no', 'off', ''].includes(s)) return false;
+  }
+  return Boolean(v);
+}
+
 export function defaultValues(form: FormDef): FormValues {
   const out: FormValues = {};
   for (const f of form.fields) {
-    if (f.default !== undefined) out[f.name] = f.type === 'checkbox' ? f.default === 'true' : f.default;
+    if (f.default !== undefined) out[f.name] = f.type === 'checkbox' ? parseCheckbox(f.default) : f.default;
   }
   return out;
 }
 
 export function validateField(field: FormField, value: unknown): string | null {
   // A required checkbox must be ticked: `false` is as empty as a blank text box.
-  const empty = value === undefined || value === null || value === '' || (field.type === 'checkbox' && value === false);
+  const empty = value === undefined || value === null || value === ''
+    || (field.type === 'number' && typeof value === 'string' && value.trim() === '')
+    || (field.type === 'checkbox' && parseCheckbox(value) === false && value !== undefined && value !== null && value !== '');
   if (field.required && empty) return `${field.label ?? field.name} is required`;
   if (empty) return null;
   switch (field.type) {
@@ -61,10 +74,10 @@ export function valuesToRecord(form: FormDef, values: FormValues): Record<string
   for (const f of form.fields) {
     const v = values[f.name];
     if (v === undefined) continue;
-    // A cleared number box is empty, not zero (Number('') is 0); a default, if any, still applies.
-    if (f.type === 'number' && v === '') continue;
+    // A cleared number box (empty or whitespace) is omitted, not zero (Number('') is 0).
+    if (f.type === 'number' && typeof v === 'string' && v.trim() === '') continue;
     if (f.type === 'number') record[f.name] = Number(v);
-    else if (f.type === 'checkbox') record[f.name] = Boolean(v);
+    else if (f.type === 'checkbox') record[f.name] = parseCheckbox(v);
     else record[f.name] = v;
   }
   return record;

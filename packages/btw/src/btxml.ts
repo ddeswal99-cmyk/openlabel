@@ -75,7 +75,7 @@ export function parseBTXML(xml: string): BtxmlJob {
   const setup = children(print).find((c) => c.tagName.toLowerCase() === 'printsetup');
   if (setup) {
     const copies = Number(text(setup, 'IdenticalCopiesOfLabel') ?? 1);
-    job.copies = Number.isInteger(copies) && copies >= 1 ? copies : 1;
+    job.copies = Number.isInteger(copies) && copies >= 1 ? Math.min(copies, 9999) : 1;
     job.printer = text(setup, 'Printer');
     const file = text(setup, 'PrintToFileName');
     if (text(setup, 'PrintToFile')?.toLowerCase() === 'true' && file) job.printToFile = file;

@@ -1,8 +1,9 @@
 import { unlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { LabelDocument, RenderOptions } from './types.js';
 import { renderBatch, renderEachPNG } from './output.js';
 import { barcodeErrors } from './render.js';
@@ -105,7 +106,7 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
   if (target.transport === 'cups') {
     const ext = format === 'pdf' ? 'pdf' : format === 'png' ? 'png' : 'prn';
     for (const [i, bytes] of parts.entries()) {
-      const file = join(tmpdir(), `openlabel-${process.pid}-${Date.now()}-${i}.${ext}`);
+      const file = join(tmpdir(), `openlabel-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${i}.${ext}`);
       await writeFile(file, bytes);
       try {
         const args: string[] = [];
@@ -123,9 +124,22 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
   if (!target.path) throw new Error('File transport requires a path');
   let base = target.path;
   if (fileRoot) {
-    const { resolve, sep } = await import('node:path');
+    const root = resolve(fileRoot);
     base = resolve(fileRoot, target.path);
-    if (base !== resolve(fileRoot) && !base.startsWith(resolve(fileRoot) + sep)) throw new Error('File path is outside the allowed output directory');
+    if (base !== root && !base.startsWith(root + sep)) throw new Error('File path is outside the allowed output directory');
+    // A symlink inside the output directory must not redirect the write outside it.
+    const realOrSelf = (x: string): string => { try { return realpathSync(x); } catch { return x; } };
+    const rootReal = realOrSelf(root);
+    let existing = base;
+    const rest: string[] = [];
+    while (!existsSync(existing)) {
+      const parent = dirname(existing);
+      if (parent === existing) break;
+      rest.unshift(basename(existing));
+      existing = parent;
+    }
+    const realTarget = join(realOrSelf(existing), ...rest);
+    if (realTarget !== rootReal && !realTarget.startsWith(rootReal + sep)) throw new Error('File path is outside the allowed output directory');
   }
   for (const [i, bytes] of parts.entries()) await writeFile(numbered(base, i, parts.length), bytes);
 }

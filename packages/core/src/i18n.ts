@@ -41,18 +41,24 @@ export function parseTMX(xml: string): Phrases {
     return out;
   }
   // Dependency-free fallback for environments without DOMParser (e.g. some Node setups).
-  for (const tu of xml.matchAll(/<tu[^>]*tuid="([^"]*)"[^>]*>([\s\S]*?)<\/tu>/g)) {
+  const attr = (tag: string, name: string): string | undefined => {
+    const m = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(tag);
+    return m?.[1] ?? m?.[2];
+  };
+  for (const tu of xml.matchAll(/<tu\b([^>]*)>([\s\S]*?)<\/tu>/g)) {
+    const key = attr(tu[1]!, 'tuid') ?? `phrase-${Object.keys(out).length}`;
     const langs: Record<string, string> = {};
-    for (const tuv of tu[2]!.matchAll(/<tuv[^>]*xml:lang="([^"]*)"[^>]*>\s*<seg>([\s\S]*?)<\/seg>\s*<\/tuv>/g)) {
-      langs[tuv[1]!] = tuv[2]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    for (const tuv of tu[2]!.matchAll(/<tuv\b([^>]*)>\s*<seg>([\s\S]*?)<\/seg>\s*<\/tuv>/g)) {
+      const lang = attr(tuv[1]!, 'xml:lang') ?? 'en';
+      langs[lang] = tuv[2]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
     }
-    out[tu[1]!] = langs;
+    out[key] = langs;
   }
   return out;
 }
 
 export function translate(phrases: Phrases | undefined, key: string, locale = 'en'): string {
-  const entry = phrases?.[key];
+  const entry = phrases && Object.prototype.hasOwnProperty.call(phrases, key) ? phrases[key] : undefined;
   if (!entry) return key;
-  return entry[locale] ?? entry.en ?? entry[Object.keys(entry)[0]!] ?? key;
+  return entry[locale] ?? entry[locale.split(/[-_]/)[0]!] ?? entry.en ?? entry[Object.keys(entry)[0]!] ?? key;
 }

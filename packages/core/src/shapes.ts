@@ -102,15 +102,24 @@ export const listSymbols = (): (SymbolDef & { pluginId?: string })[] => [...SYMB
 
 /** Register a plugin's symbols (ids are qualified here). Disposing removes them. */
 export function registerSymbols(pluginId: string, defs: SymbolDef[]): Disposable {
-  const added: string[] = [];
+  const entries: (SymbolDef & { pluginId: string })[] = [];
   for (const d of defs) {
     const id = `${pluginId}:${d.id}`;
     const owner = pluginSymbols.get(id);
     if (owner && owner.pluginId !== pluginId) throw new Error(`Symbol "${id}" is already registered by ${owner.pluginId}`);
-    pluginSymbols.set(id, { id, label: d.label, d: d.d, ...(d.solid ? { solid: true } : {}), pluginId });
-    added.push(id);
+    const entry = { id, label: d.label, d: d.d, ...(d.solid ? { solid: true } : {}), pluginId };
+    pluginSymbols.set(id, entry);
+    entries.push(entry);
   }
   registryChanged();
   let done = false;
-  return { dispose: () => { if (done) return; done = true; for (const id of added) if (pluginSymbols.get(id)?.pluginId === pluginId) pluginSymbols.delete(id); registryChanged(); } };
+  return {
+    dispose: () => {
+      if (done) return;
+      done = true;
+      // Identity-scoped: disposing an older registration must not delete a newer one.
+      for (const e of entries) if (pluginSymbols.get(e.id) === e) pluginSymbols.delete(e.id);
+      registryChanged();
+    },
+  };
 }

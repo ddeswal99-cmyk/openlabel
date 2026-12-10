@@ -89,7 +89,8 @@ function textNode(o: TextObject, b: Box, s: Scale, ctx: InterpolateContext, page
   let lines = split(sizePx);
   if (o.shrinkToFit && !fitsBox(lines, sizePx, lineHeight, b)) {
     // Binary search the largest size that fits: ~8 iterations instead of up to 200.
-    let lo = s.pt(o.minFontSize ?? 4), hi = sizePx;
+    // (lo is clamped to hi: a minFontSize above fontSize must not grow the text.)
+    let lo = Math.min(s.pt(o.minFontSize ?? 4), sizePx), hi = sizePx;
     for (let i = 0; i < 10 && hi - lo > 0.25; i++) {
       const mid = (lo + hi) / 2;
       if (fitsBox(split(mid), mid, lineHeight, b)) lo = mid; else hi = mid;
@@ -233,7 +234,7 @@ function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInve
   }
   const body = color !== '#000000' ? code.inner.replace(/#000000/gi, color) : code.inner;
   const bg = o.backgroundColor && o.backgroundColor !== 'transparent'
-    ? `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="${o.backgroundColor}"/>` : '';
+    ? `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="${esc(o.backgroundColor)}"/>` : '';
   return `${bg}<svg x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" viewBox="${code.viewBox}" preserveAspectRatio="xMidYMid meet">${body}</svg>`;
 }
 
@@ -251,7 +252,7 @@ function shapeNode(o: ShapeObject, b: Box, s: Scale, pageInvert: boolean): strin
   const stroke = o.stroke === 'none' ? 'none' : applyInvert(o.stroke, invert);
   // strokeWidth and radius are millimetres, consistent with ZPL and the inspector.
   const sw = s.mm(o.strokeWidth ?? 0.3);
-  const extra = `${dash(o.lineStyle, sw)}${o.lineCap ? ` stroke-linecap="${o.lineCap}"` : ''}${o.opacity !== undefined ? ` opacity="${o.opacity}"` : ''}`;
+  const extra = `${dash(o.lineStyle, sw)}${o.lineCap ? ` stroke-linecap="${esc(o.lineCap)}"` : ''}${o.opacity !== undefined ? ` opacity="${num(o.opacity)}"` : ''}`;
   const paint = `fill="${fill}" stroke="${stroke}" stroke-width="${num(sw)}"${extra}`;
   switch (o.shape) {
     case 'rect':
@@ -304,13 +305,13 @@ function imageFilterDef(o: ImageObject, id: string): { def: string; ref: string 
     // out = c*in + b + 0.5*(1-c): contrast pivots around mid-grey, brightness offsets.
     const c = f.contrast ?? 1;
     const icept = ((f.brightness ?? 0) + 0.5 * (1 - c)).toFixed(4);
-    const fn = (ch: string) => `<feFunc${ch} type="linear" slope="${c}" intercept="${icept}"/>`;
+    const fn = (ch: string) => `<feFunc${ch} type="linear" slope="${num(c)}" intercept="${icept}"/>`;
     prims.push(`<feComponentTransfer>${fn('R')}${fn('G')}${fn('B')}</feComponentTransfer>`);
   }
-  if (f.saturation !== undefined) prims.push(`<feColorMatrix type="saturate" values="${f.saturation}"/>`);
-  if (f.hue) prims.push(`<feColorMatrix type="hueRotate" values="${f.hue}"/>`);
+  if (f.saturation !== undefined) prims.push(`<feColorMatrix type="saturate" values="${num(f.saturation)}"/>`);
+  if (f.hue) prims.push(`<feColorMatrix type="hueRotate" values="${num(f.hue)}"/>`);
   if (f.grayscale) prims.push('<feColorMatrix type="saturate" values="0"/>');
-  if (f.blur) prims.push(`<feGaussianBlur stdDeviation="${f.blur}"/>`);
+  if (f.blur) prims.push(`<feGaussianBlur stdDeviation="${num(f.blur)}"/>`);
   if (!prims.length) return { def: '', ref: '' };
   return { def: `<filter id="${id}" x="-5%" y="-5%" width="110%" height="110%">${prims.join('')}</filter>`, ref: ` filter="url(#${id})"` };
 }
@@ -322,7 +323,7 @@ function imageNode(o: ImageObject, b: Box, ctx: InterpolateContext, defs: string
   const f = imageFilterDef(o, `f-${o.id.replace(/[^\w-]/g, '')}`);
   if (f.def) defs.push(f.def);
   const par = fit === 'fill' ? 'none' : fit === 'cover' ? 'xMidYMid slice' : 'xMidYMid meet';
-  return `<image href="${esc(src)}" x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" preserveAspectRatio="${par}"${o.opacity !== undefined ? ` opacity="${o.opacity}"` : ''}${f.ref}/>`;
+  return `<image href="${esc(src)}" x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" preserveAspectRatio="${par}"${o.opacity !== undefined ? ` opacity="${num(o.opacity)}"` : ''}${f.ref}/>`;
 }
 
 /** Black or white, whichever reads better on the given background. */
@@ -451,9 +452,12 @@ export function renderSVG(doc: LabelDocument, options: RenderOptions = {}): stri
   const gapX = px(g.gapX), gapY = px(g.gapY), mL = px(g.left), mT = px(g.top);
   const width = px(g.width);
   const height = px(g.height);
+  const pageBg = doc.page.background ?? '#ffffff';
+  const parsedBg = parseColor(pageBg);
+  const bgIsWhite = (parsedBg.r === 255 && parsedBg.g === 255 && parsedBg.b === 255) || pageBg.trim().toLowerCase() === 'white';
   const bg = doc.page.invert
-    ? (doc.page.background && doc.page.background !== '#ffffff' ? doc.page.background : '#000000')
-    : (doc.page.background ?? '#ffffff');
+    ? (pageBg && !bgIsWhite ? esc(pageBg) : '#000000')
+    : esc(pageBg);
 
   const { defs, body } = renderLabelContent(doc, options);
   let content: string;

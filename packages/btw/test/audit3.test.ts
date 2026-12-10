@@ -57,4 +57,39 @@ describe('BTXML', () => {
     const job = parseBTXML('<XMLScript Version="2.0"><Command><Print><Format>a</Format><PrintSetup><IdenticalCopiesOfLabel>abc</IdenticalCopiesOfLabel></PrintSetup></Print></Command></XMLScript>');
     expect(job.copies).toBe(1);
   });
+  it('an absurd copy count is capped at the CLI ceiling instead of handed on uncapped', () => {
+    const job = parseBTXML('<XMLScript Version="2.0"><Command><Print><Format>a</Format><PrintSetup><IdenticalCopiesOfLabel>999999999</IdenticalCopiesOfLabel></PrintSetup></Print></Command></XMLScript>');
+    expect(job.copies).toBe(9999);
+  });
+});
+
+describe('truncated files', () => {
+  it('a file ending right after the mask is refused (missing container), not accepted as empty', () => {
+    const info = parseBTW(sample);
+    const cut = sample.subarray(0, info.mask.offset + info.mask.length);
+    expect(() => parseBTW(cut)).toThrow(/container is missing/);
+  });
+  it('a file cut inside the compressed container is refused instead of downgrading to raw bytes', () => {
+    const info = parseBTW(sample);
+    const head = sample.subarray(0, info.mask.offset + info.mask.length);
+    const stream = zlibSync(new Uint8Array(1000).fill(65)).subarray(0, 10);
+    const file = Buffer.concat([head, Buffer.from([0x00, 0x01]), Buffer.from(stream)]);
+    expect(() => parseBTW(file)).toThrow(/does not inflate/);
+  });
+  it('a stub PNG is rejected with a clean parse error, not a raw RangeError', () => {
+    const info = parseBTW(sample);
+    const head = sample.subarray(0, info.preview.offset - 4);
+    const len = Buffer.alloc(4);
+    len.writeUInt32LE(16);
+    const fake = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('IEND'), Buffer.from('IHDR'),
+    ]);
+    expect(() => parseBTW(Buffer.concat([head, len, fake]))).toThrow(/no valid dimensions/);
+  });
+  it('mask bounds larger than the preview are clamped instead of cropping outside it', () => {
+    const info = parseBTW(sample);
+    const doc = importBTW(info, 'Clamped', { bounds: { x: 0, y: 0, width: 999_999, height: 999_999 } });
+    expect(doc.objects[0]?.type).toBe('image');
+  });
 });

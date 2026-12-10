@@ -34,7 +34,9 @@ export function resolveLoadOrder(manifests: PluginManifest[], host: HostInfo): R
       const dep = byId.get(id);
       if (!dep) { if (!optional) fail(m.id, `requires plugin ${id} ${range}, which is not installed or not enabled`); continue; }
       if (!satisfies(dep.version, range)) { fail(m.id, `requires ${id} ${range}, but ${dep.version} is installed`); continue; }
-      list.push(id);
+      // The same dependency may be listed twice (required and optional): one edge only,
+      // or Kahn's in-degree below would never reach zero and the plugin would vanish.
+      if (!list.includes(id)) list.push(id);
     }
     deps.set(m.id, list);
   }

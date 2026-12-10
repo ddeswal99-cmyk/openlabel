@@ -44,7 +44,9 @@ export interface BtwInfo {
 }
 
 function pngInfo(data: Bytes, offset: number, length: number): { width: number; height: number; ppm?: number } {
-  if (latin1(data.subarray(offset + 12, offset + 16)) !== 'IHDR') return { width: 0, height: 0 };
+  // A PNG needs at least the signature and 16 bytes of IHDR chunk inside its declared
+  // length; reading dimensions from beyond it would fabricate them (or throw RangeError).
+  if (length < 24 || latin1(data.subarray(offset + 12, offset + 16)) !== 'IHDR' || readU32BE(data, offset + 8) < 13) return { width: 0, height: 0 };
   const width = readU32BE(data, offset + 16);
   const height = readU32BE(data, offset + 20);
   let ppm: number | undefined;
@@ -88,6 +90,7 @@ export function parseBTW(data: Bytes): BtwInfo {
   let pos = mask.offset + mask.length;
   while (pos + 4 <= data.length && readU32LE(data, pos) === 0) pos += 4;
   while (pos < data.length && data[pos] === 0) pos++;
+  if (pos >= data.length) throw new Error('BTW file ends after the mask PNG: the serialized container is missing (truncated file?)');
 
   let compressed = false;
   if (data[pos] === 0x00 && data[pos + 1] === 0x01) { pos += 2; compressed = true; }
@@ -95,9 +98,11 @@ export function parseBTW(data: Bytes): BtwInfo {
 
   let container: Bytes = data.subarray(pos);
   if (compressed) {
+    // A compressed marker with no output means the stream is cut off — refuse it instead
+    // of silently downgrading to the raw compressed bytes as if they were the container.
     const inflated = inflateContainer(container);
-    if (inflated) container = inflated;
-    else compressed = false;
+    if (!inflated) throw new Error('BTW container is marked compressed but does not inflate (truncated or corrupt file)');
+    container = inflated;
   }
 
   const header = latin1(data.subarray(0, p1 - 4)).replace(/\0+$/, '');

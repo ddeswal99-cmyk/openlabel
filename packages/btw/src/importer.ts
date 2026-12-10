@@ -34,7 +34,18 @@ function dataUrl(png: Bytes): string {
 export function importBTW(info: BtwInfo, name = 'Imported BarTender label', options: ImportOptions = {}): LabelDocument {
   const labelName = name?.trim() || 'Imported BarTender label';
   const previewDpi = options.previewDpi ?? DEFAULT_PREVIEW_DPI;
-  const bounds = options.bounds ?? { x: 0, y: 0, width: info.preview.width, height: info.preview.height };
+  // Bounds come from the mask image, whose dimensions need not match the preview's:
+  // clamp them to the preview so cropping can never read outside it.
+  const rawBounds = options.bounds ?? { x: 0, y: 0, width: info.preview.width, height: info.preview.height };
+  const bx = Math.min(Math.max(0, rawBounds.x), info.preview.width);
+  const by = Math.min(Math.max(0, rawBounds.y), info.preview.height);
+  const bounds = bx >= info.preview.width || by >= info.preview.height
+    ? { x: 0, y: 0, width: info.preview.width, height: info.preview.height }
+    : {
+      x: bx, y: by,
+      width: Math.max(1, Math.min(rawBounds.width, info.preview.width - bx)),
+      height: Math.max(1, Math.min(rawBounds.height, info.preview.height - by)),
+    };
   const estimated = templateSize(info) ?? {
     width: Math.round(bounds.width / previewDpi * 25.4 * 10) / 10,
     height: Math.round(bounds.height / previewDpi * 25.4 * 10) / 10,

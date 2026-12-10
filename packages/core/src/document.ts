@@ -9,6 +9,7 @@ import { newId } from './id.js';
 /** Largest printable label we accept. */
 export const MAX_DIMENSION_MM = 2000;
 import { mergeTemplateObjects, selectTemplate } from './templates.js';
+import { SHAPE_KINDS } from './shapes.js';
 import { defaultValues, valuesToRecord, type FormValues } from './forms.js';
 
 export class DocumentError extends Error {
@@ -53,7 +54,8 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
     if ((o.x !== undefined && !finite(o.x)) || (o.y !== undefined && !finite(o.y))) push(`Object ${id} has an invalid position`);
     if (o.unit !== undefined && !['mm', 'in', 'pt', 'px'].includes(o.unit as string)) push(`Object ${id}: unit must be mm, in, pt or px`);
     if (o.fontSize !== undefined && !(finite(o.fontSize) && o.fontSize > 0)) push(`Object ${id}: fontSize must be a positive number`);
-    for (const k of ['rotation', 'strokeWidth', 'radius', 'lineHeight', 'charSpacing'] as const) {
+    if (o.opacity !== undefined && !(finite(o.opacity) && (o.opacity as number) >= 0 && (o.opacity as number) <= 1)) push(`Object ${id}: opacity must be a number from 0 to 1`);
+    for (const k of ['rotation', 'strokeWidth', 'radius', 'lineHeight', 'charSpacing', 'x2', 'y2'] as const) {
       if (o[k] !== undefined && !finite(o[k])) push(`Object ${id}: ${k} must be a number`);
     }
     for (const k of ['strokeWidth', 'radius', 'lineHeight'] as const) {
@@ -64,14 +66,21 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
     if (o.type === 'barcode' && typeof o.data !== 'string') push(`Object ${id}: data must be a string`);
     if (o.type === 'barcode' && typeof o.symbology !== 'string') push(`Object ${id}: symbology must be a string`);
     if (o.type === 'image' && typeof o.src !== 'string') push(`Object ${id}: image src must be a string`);
+    if (o.type === 'shape' && o.shape !== undefined && !(SHAPE_KINDS as readonly string[]).includes(o.shape as string)) {
+      push(`Object ${id}: unknown shape kind ${String(o.shape)}`);
+    }
     if (o.type === 'shape' && o.shape === 'polygon' && o.points !== undefined) {
       // Destructuring a non-pair while drawing crashes the renderer, so a polygon must be pairs.
       if (!Array.isArray(o.points) || !o.points.every((p) => Array.isArray(p) && p.length >= 2 && finite(p[0]) && finite(p[1]))) {
         push(`Object ${id}: points must be a list of [x, y] pairs`);
       }
     }
+    if (o.type === 'text' && o.shrinkToFit && finite(o.minFontSize) && finite(o.fontSize) && (o.minFontSize as number) > (o.fontSize as number)) {
+      push(`Object ${id}: minFontSize must not exceed fontSize when shrinkToFit is on`);
+    }
     if (o.type === 'table') {
       if (!gridCount(o.columns) || !gridCount(o.rows) || o.columns === undefined || o.rows === undefined) push(`Object ${id}: table columns and rows must be whole numbers from 1 to ${MAX_GRID}`);
+      if (o.maxRows !== undefined && !(Number.isInteger(o.maxRows) && (o.maxRows as number) >= 0 && (o.maxRows as number) <= 10000)) push(`Object ${id}: maxRows must be a whole number from 0 to 10000`);
       if (o.cells !== undefined && !(Array.isArray(o.cells) && o.cells.every((r) => Array.isArray(r) && r.every((c) => typeof c === 'string')))) {
         push(`Object ${id}: cells must be an array of rows of strings`);
       }
@@ -168,6 +177,12 @@ export function validateDocument(doc: LabelDocument): string[] {
   } else (doc.templates ?? []).forEach((t, i) => {
     if (t.when !== undefined && typeof t.when !== 'string') errors.push(`templates[${i}].when must be a string`);
     checkObjects(t.objects, errors, `templates[${i}]: `);
+    // Template objects merge into the page: an id already used by a base object collides
+    // (duplicate DOM ids, bitmap/barcode maps keyed by id) whenever this template applies.
+    const baseIds = new Set((doc.objects as { id?: unknown }[]).map((o) => o.id));
+    for (const o of t.objects as { id?: unknown }[]) {
+      if (typeof o.id === 'string' && baseIds.has(o.id)) errors.push(`templates[${i}]: Duplicate object id: ${o.id} (also used by a base object)`);
+    }
   });
   if (doc.form !== undefined) {
     if (!isObj(doc.form) || !Array.isArray(doc.form.fields)) errors.push('form.fields must be an array');
@@ -210,7 +225,19 @@ export function validateDocument(doc: LabelDocument): string[] {
       });
     });
   }
-  if (doc.data !== undefined && !isObj(doc.data)) errors.push('data must be an object');
+  if (doc.metadata?.revisions !== undefined && !Array.isArray(doc.metadata.revisions)) errors.push('metadata.revisions must be an array');
+  if (doc.data !== undefined) {
+    if (!isObj(doc.data)) errors.push('data must be an object');
+    else {
+      const kinds = ['inline', 'csv', 'json', 'xml', 'xlsx', 'sqlite', 'sql', 'rest'];
+      if (doc.data.kind !== undefined && !kinds.includes(doc.data.kind as string)) errors.push(`data.kind must be one of ${kinds.join(', ')}`);
+      for (const k of ['path', 'url', 'query', 'connection', 'filter', 'sheet', 'delimiter', 'method'] as const) {
+        if (doc.data[k] !== undefined && typeof doc.data[k] !== 'string') errors.push(`data.${k} must be a string`);
+      }
+      if (doc.data.records !== undefined && !(Array.isArray(doc.data.records) && doc.data.records.every(isObj))) errors.push('data.records must be a list of objects');
+      if (doc.data.body !== undefined && !isObj(doc.data.body)) errors.push('data.body must be an object');
+    }
+  }
   return errors;
 }
 
@@ -220,7 +247,19 @@ export function cloneDocument(doc: LabelDocument): LabelDocument {
 
 /** Produce one resolved document per data record (applying templates, side and bindings). */
 export function resolveDocuments(doc: LabelDocument, records: Record<string, unknown>[], options: RenderOptions = {}): LabelDocument[] {
-  return records.map((record, index) => resolveRecord(doc, record, index, options));
+  return records.map((record, index) => resolveRecord(doc, record, index, { ...options, count: options.count ?? records.length }));
+}
+
+/** Escape braces in already-resolved text so re-rendering a resolved doc cannot interpolate record values twice. */
+function escapeBracesDeep<T>(value: T): T {
+  if (typeof value === 'string') return value.replace(/\{/g, '{{').replace(/\}/g, '}}') as T;
+  if (Array.isArray(value)) return value.map(escapeBracesDeep) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = escapeBracesDeep(v);
+    return out as T;
+  }
+  return value;
 }
 
 export function resolveRecord(doc: LabelDocument, record: Record<string, unknown>, index = 0, options: RenderOptions = {}): LabelDocument {
@@ -240,14 +279,18 @@ export function resolveRecord(doc: LabelDocument, record: Record<string, unknown
   };
   copy.objects = objects
     .filter((o) => !options.side || !o.side || o.side === options.side)
-    .map((o) => interpolateDeep(o, ctx) as LabelObject);
+    .map((o) => escapeBracesDeep(interpolateDeep(o, ctx)) as LabelObject);
+  // Templates are already merged into `objects`; keeping them would merge them AGAIN on render.
+  copy.templates = undefined;
   return copy;
 }
 
 /** Build a data record from submitted form values. */
 export function recordFromForm(doc: LabelDocument, values: FormValues): Record<string, unknown> {
   if (!doc.form) return values as Record<string, unknown>;
-  return { ...defaultValues(doc.form), ...valuesToRecord(doc.form, { ...defaultValues(doc.form), ...values }) };
+  // Defaults first, then the submitted values coerced once: an explicitly cleared field
+  // stays cleared (validation is what refuses a cleared REQUIRED field, consistently).
+  return valuesToRecord(doc.form, { ...defaultValues(doc.form), ...values });
 }
 
 export function documentSides(doc: LabelDocument): Side[] {

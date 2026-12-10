@@ -76,7 +76,7 @@ function run(cmd: string, args: string[]): Promise<void> {
 }
 
 export async function printWindows(bytes: Buffer, printer: string, raw: boolean, ext = 'prn'): Promise<void> {
-  const stamp = `${process.pid}-${Date.now()}`;
+  const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const file = join(tmpdir(), `openlabel-${stamp}.${ext}`);
   const scriptFile = join(tmpdir(), `openlabel-raw-${stamp}.ps1`);
   const cmd = windowsPrintCommand(printer, file, raw, scriptFile);

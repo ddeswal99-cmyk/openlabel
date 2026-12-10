@@ -40,17 +40,41 @@ export function parseColor(value: string | undefined, fallback: RGB = { r: 0, g:
   }
   const cmyk = /^cmyk\(([^)]+)\)$/.exec(v);
   if (cmyk) {
-    const parts = cmyk[1]!.split(',').map((s) => Number(s.trim()));
-    const scale = (n: number) => (n > 1 ? n / 100 : n);
-    const rgbv = cmykToRgb(scale(parts[0] ?? 0), scale(parts[1] ?? 0), scale(parts[2] ?? 0), scale(parts[3] ?? 0));
-    return { r: rgbv.r, g: rgbv.g, b: rgbv.b, a: parts[4] !== undefined ? parts[4] : undefined };
+    const scale = (s: string | undefined): number | undefined => {
+      if (s === undefined) return undefined;
+      const t = s.trim();
+      const n = parseFloat(t);
+      if (!Number.isFinite(n)) return undefined;
+      return Math.min(1, Math.max(0, t.endsWith('%') || n > 1 ? n / 100 : n));
+    };
+    const raw = cmyk[1]!.split(/[\s,/]+/).filter(Boolean);
+    const [c, m, y, k] = [scale(raw[0]), scale(raw[1]), scale(raw[2]), scale(raw[3])];
+    if (c === undefined || m === undefined || y === undefined || k === undefined) return fallback;
+    const rgbv = cmykToRgb(c, m, y, k);
+    const a = raw.length > 4 ? scale(raw[4]) : undefined;
+    if (raw.length > 4 && a === undefined) return fallback;
+    return { r: rgbv.r, g: rgbv.g, b: rgbv.b, a };
   }
   return fallback;
 }
 
 export function rgbToHex({ r, g, b }: RGB): string {
-  const h = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  const h = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.min(255, Math.round(n))) : 0).toString(16).padStart(2, '0');
   return `#${h(r)}${h(g)}${h(b)}`;
+}
+
+/**
+ * A colour string that is safe to interpolate into an SVG attribute verbatim: a CSS
+ * named colour (letters only), a hex literal, or an rgb()/cmyk() made only of numbers,
+ * percent signs and separators. Anything else (quotes, markup, expressions) is not.
+ */
+export function isSafeColorString(v: unknown): v is string {
+  if (typeof v !== 'string') return false;
+  const s = v.trim();
+  return /^[a-zA-Z]+$/.test(s)
+    || /^#[0-9a-fA-F]{3,8}$/.test(s)
+    || /^rgba?\([\d.,%/\s-]+\)$/i.test(s)
+    || /^cmyk\([\d.,%/\s-]+\)$/i.test(s);
 }
 
 export function invertRgb(c: RGB): string {
@@ -60,7 +84,7 @@ export function invertRgb(c: RGB): string {
 /** Return a color suitable for the given invert flag. */
 export function applyInvert(color: string | undefined, invert: boolean, fallback = '#000000'): string {
   const base = typeof color === 'string' ? color : fallback;
-  if (!invert) return base;
+  if (!invert) return isSafeColorString(base) ? base : fallback;
   if (base === 'none' || base === 'transparent') return base;
   return invertRgb(parseColor(base));
 }

@@ -15,8 +15,6 @@ export interface InterpolateContext {
   counters?: Record<string, number>;
 }
 
-const TOKEN = /\{([^{}]+)\}/g;
-
 /** User-authored token arguments are untrusted: bound them so a typo cannot throw or allocate a huge string. */
 const MAX_PAD = 1024;
 const clampInt = (value: unknown, min: number, max: number, fallback: number): number => {
@@ -24,9 +22,15 @@ const clampInt = (value: unknown, min: number, max: number, fallback: number): n
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
 };
 
+const hasOwn = (o: unknown, k: string): boolean => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+const ownValue = (o: unknown, k: string): unknown => (hasOwn(o, k) ? (o as Record<string, unknown>)[k] : undefined);
+
 function toStringValue(v: unknown): string {
   if (v === null || v === undefined) return '';
-  if (typeof v === 'object') return JSON.stringify(v);
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v === 'object') {
+    try { return JSON.stringify(v) ?? ''; } catch { return ''; }
+  }
   return String(v);
 }
 
@@ -122,9 +126,10 @@ function evalToken(token: string, ctx: InterpolateContext): string {
   if (t.startsWith('$serial[') && t.endsWith(']')) {
     const a = parseArgs(t.slice(8, -1));
     const index = ctx.index ?? 0;
-    const start = a.key !== undefined && ctx.counters?.[a.key] !== undefined
-      ? ctx.counters[a.key]! : Number(a.start ?? 1);
-    const step = Number(a.step ?? 1);
+    const counterValue = a.key !== undefined ? ownValue(ctx.counters, a.key) : undefined;
+    const numOr = (v: string | undefined, fb: number): number => { const n = Number(v ?? fb); return Number.isFinite(n) ? n : fb; };
+    const start = counterValue !== undefined ? Number(counterValue) : numOr(a.start, 1);
+    const step = numOr(a.step, 1);
     const base = Number(a.base ?? 10);
     const n = start + index * step;
     let value = pad(toBase(n, base), Number(a.pad ?? 0), a.padchar ?? '0');
@@ -137,12 +142,12 @@ function evalToken(token: string, ctx: InterpolateContext): string {
   }
   if (t.startsWith('$var:') || t.startsWith('$var[')) {
     const name = t.startsWith('$var:') ? t.slice(5) : parseArgs(t.slice(5, -1))._;
-    return name ? (ctx.variables?.[name] ?? '') : '';
+    return name ? String(ownValue(ctx.variables, name) ?? '') : '';
   }
   if (t.startsWith('$t:') || t.startsWith('$t[')) {
     const key = t.startsWith('$t:') ? t.slice(3) : parseArgs(t.slice(3, -1))._;
     if (!key) return '';
-    const entry = ctx.phrases?.[key];
+    const entry = ownValue(ctx.phrases, key) as Record<string, string> | undefined;
     if (!entry) return key;
     const loc = ctx.locale ?? 'en';
     const text = entry[loc] ?? entry[loc.split(/[-_]/)[0]!] ?? entry.en ?? entry[Object.keys(entry)[0]!] ?? key;
@@ -158,9 +163,9 @@ function evalToken(token: string, ctx: InterpolateContext): string {
   // --- fields & modifiers ----------------------------------------------------
   const parts = t.split('|').map((p) => p.trim());
   const name = parts[0]!;
-  const source = ctx.record && name in ctx.record
-    ? ctx.record[name]
-    : ctx.defaults?.[name] ?? ctx.variables?.[name];
+  const source = hasOwn(ctx.record, name)
+    ? ctx.record![name]
+    : (ownValue(ctx.defaults, name) ?? ownValue(ctx.variables, name));
   let value = toStringValue(source);
 
   for (const mod of parts.slice(1)) {
@@ -183,7 +188,7 @@ function evalToken(token: string, ctx: InterpolateContext): string {
         value = value.slice(a, b);
         break;
       }
-      case 'left': value = value.slice(0, Number(arg)); break;
+      case 'left': { const n = Number(arg); value = n > 0 ? value.slice(0, n) : ''; break; }
       case 'right': { const n = Number(arg); value = n > 0 ? value.slice(-n) : ''; break; }
       case 'mid': {
         const [a, l] = arg.split(',').map(Number);
@@ -201,7 +206,7 @@ function evalToken(token: string, ctx: InterpolateContext): string {
         if (!Number.isNaN(n)) value = n.toFixed(clampInt(arg || 2, 0, 100, 2));
         break;
       }
-      case 'json': value = JSON.stringify(source); break;
+      case 'json': { try { value = JSON.stringify(source) ?? ''; } catch { value = ''; } break; }
       default: break;
     }
   }
@@ -213,8 +218,15 @@ function newIdValue(): string {
   return g.crypto?.randomUUID?.() ?? `id-${Math.random().toString(36).slice(2)}`;
 }
 
+const TOKEN_OR_ESCAPE = /\{\{|\}\}|\{([^{}]+)\}/g;
+
+/** `{{` and `}}` are literal braces (so resolved documents can be re-rendered safely). */
 export function interpolate(template: string, ctx: InterpolateContext = {}): string {
-  return template.replace(TOKEN, (_m, token: string) => evalToken(token, ctx));
+  return template.replace(TOKEN_OR_ESCAPE, (m, token?: string) => {
+    if (m === '{{') return '{';
+    if (m === '}}') return '}';
+    return evalToken(token!, ctx);
+  });
 }
 
 export function interpolateDeep<T>(value: T, ctx: InterpolateContext = {}): T {

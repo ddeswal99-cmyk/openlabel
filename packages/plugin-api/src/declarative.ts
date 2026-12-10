@@ -165,6 +165,13 @@ function propertyErrors(p: unknown, where: string): string[] {
   if (p.description !== undefined && !str(p.description, 300)) e.push(`${where}.description must be a short string`);
   if (p.default !== undefined && !fits(p.default)) e.push(`${where}.default must be a ${p.type}`);
   if (p.enum !== undefined && !(Array.isArray(p.enum) && p.enum.length > 0 && p.enum.length <= 100 && p.enum.every(fits))) e.push(`${where}.enum must list ${p.type} values`);
+  // The default must itself satisfy the declared constraints (same rule as configuration properties).
+  if (p.default !== undefined && fits(p.default)) {
+    if (Array.isArray(p.enum) && !(p.enum as unknown[]).includes(p.default)) e.push(`${where}.default is not one of its enum values`);
+    if (typeof p.default === 'number' && typeof p.minimum === 'number' && p.default < p.minimum) e.push(`${where}.default is below minimum ${p.minimum}`);
+    if (typeof p.default === 'number' && typeof p.maximum === 'number' && p.default > p.maximum) e.push(`${where}.default is above maximum ${p.maximum}`);
+    if (typeof p.default === 'string' && Number.isInteger(p.maxLength) && p.default.length > (p.maxLength as number)) e.push(`${where}.default is longer than maxLength ${p.maxLength}`);
+  }
   for (const k of ['minimum', 'maximum'] as const) if (p[k] !== undefined && !(typeof p[k] === 'number' && Number.isFinite(p[k]))) e.push(`${where}.${k} must be a number`);
   if (p.maxLength !== undefined && !(Number.isInteger(p.maxLength) && num(p.maxLength, 1, 100000))) e.push(`${where}.maxLength must be a positive whole number`);
   if (p.format !== undefined && !(p.type === 'string' && (p.format === 'color' || p.format === 'multiline'))) e.push(`${where}.format must be color or multiline (string properties only)`);

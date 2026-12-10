@@ -119,9 +119,11 @@ export function pluginIdOf(qualifiedId: unknown): string | undefined {
 
 /** Record that a plugin's core contributions are registered in this runtime. */
 export function markPluginLoaded(id: string, pluginVersion: string, name = id): Disposable {
-  loaded.set(id, { version: pluginVersion, name });
+  const entry = { version: pluginVersion, name };
+  loaded.set(id, entry);
   registryChanged();
-  return toDisposable(() => { if (loaded.get(id)?.version === pluginVersion) { loaded.delete(id); registryChanged(); } });
+  // Identity-scoped: disposing an older registration must not unload a newer one.
+  return toDisposable(() => { if (loaded.get(id) === entry) { loaded.delete(id); registryChanged(); } });
 }
 export const loadedPluginVersion = (id: string): string | undefined => loaded.get(id)?.version;
 export const loadedPlugins = (): { id: string; version: string; name: string }[] =>
@@ -147,7 +149,12 @@ export function setObjectTypeRenderer(type: string, renderer: ObjectTypeRenderer
   if (typeof renderer?.render !== 'function') throw new Error(`Object type "${type}" needs a render(object, env) function`);
   entry.renderer = renderer;
   registryChanged();
-  return toDisposable(() => { if (entry.renderer === renderer) { entry.renderer = undefined; registryChanged(); } });
+  // Act on the LIVE entry for this type (redefining the type carries the renderer onto a
+  // new entry object; disposing via the captured one would leak it there).
+  return toDisposable(() => {
+    const cur = objectTypes.get(type);
+    if (cur && cur.renderer === renderer) { cur.renderer = undefined; registryChanged(); }
+  });
 }
 
 export const getObjectType = (type: string): RegisteredObjectType | undefined => objectTypes.get(type);
@@ -203,6 +210,8 @@ type Gs1Owner = (ai: string) => string | undefined;
 let gs1Owner: Gs1Owner = () => undefined;
 /** @internal gs1.ts reports which plugin owns an AI (avoids an import cycle). */
 export const setGs1OwnerLookup = (fn: Gs1Owner): void => { gs1Owner = fn; };
+/** The plugin owning a GS1 AI in this runtime, if any registration knows it. */
+export const gs1PluginOwner = (ai: string): string | undefined => gs1Owner(ai);
 
 function allObjects(doc: LabelDocument): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
@@ -290,11 +299,24 @@ export function setPluginLoader(fn: PluginLoader | undefined): void { loader = f
  * runtime's loader (a no-op where everything loads at startup). Resolves with what is still
  * missing; render code then draws placeholders and printing refuses those objects.
  */
+const loadingPlugins = new Map<string, Promise<void>>();
+
 export async function ensurePluginsFor(doc: LabelDocument): Promise<MissingPlugin[]> {
   let missing = missingPlugins(doc);
   const wanted = missing.filter((m) => !m.loadedVersion).map((m) => m.id);
   if (wanted.length && loader) {
-    try { await loader(wanted); } catch { /* reported as missing below */ }
+    // Concurrent callers (overlapping renders/exports) share one load per plugin.
+    const jobs = wanted.map((id) => {
+      let p = loadingPlugins.get(id);
+      if (!p) {
+        p = (async () => { try { await loader!([id]); } catch { /* reported as missing below */ } })();
+        const tracked = p;
+        p = tracked.finally(() => { if (loadingPlugins.get(id) === p) loadingPlugins.delete(id); });
+        loadingPlugins.set(id, p);
+      }
+      return p;
+    });
+    await Promise.all(jobs);
     missing = missingPlugins(doc);
   }
   return missing;
@@ -307,6 +329,7 @@ export const pluginName = (id: string): string => loaded.get(id)?.name ?? id;
 export function resetRegistries(): void {
   objectTypes.clear();
   loaded.clear();
+  loadingPlugins.clear();
   resetHooks.forEach((fn) => fn());
   registryChanged();
 }

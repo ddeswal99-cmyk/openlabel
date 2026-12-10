@@ -1,5 +1,6 @@
 import type { DataSource, LabelDocument } from './types.js';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, sep } from 'node:path';
 import { evaluateCondition } from './expr.js';
 
 export interface LoadOptions {
@@ -61,6 +62,20 @@ function resolvePathImpl(p: string, baseDir: string, sandbox?: string): string {
     }
     const full = (root.startsWith('/') ? '/' : '') + parts.join('/');
     if (full !== root && !full.startsWith(`${root}/`)) throw new Error(`Data path is outside the allowed directory: ${p}`);
+    // Lexical containment is not enough: a symlink inside the sandbox must not escape it.
+    // Resolve the existing prefix for real and re-check against the real sandbox root.
+    const realOrSelf = (x: string): string => { try { return realpathSync(x); } catch { return x; } };
+    const rootReal = realOrSelf(root);
+    let existing = full;
+    const rest: string[] = [];
+    while (!existsSync(existing)) {
+      const parent = dirname(existing);
+      if (parent === existing) break;
+      rest.unshift(basename(existing));
+      existing = parent;
+    }
+    const realTarget = join(realOrSelf(existing), ...rest);
+    if (realTarget !== rootReal && !realTarget.startsWith(rootReal + sep)) throw new Error(`Data path is outside the allowed directory: ${p}`);
     return full;
   }
   return abs ? p : `${baseDir}/${p}`;
@@ -74,6 +89,85 @@ const decodeXml = (v: string) => v.replace(/&(#x[0-9a-f]+|#\d+|\w+);/gi, (m, e: 
   }
   return XML_ENTITIES[e] ?? m;
 });
+
+/** Every record from a source must be a plain object; anything else is a clean error, not garbage keys. */
+function asRecords(v: unknown, what: string): RecordData[] {
+  const list = Array.isArray(v) ? v : [v];
+  for (const r of list) if (!isObj(r)) throw new Error(`${what} must return object records`);
+  return list as RecordData[];
+}
+
+/** Spreadsheet cell → plain record value (formula result, rich-text runs joined, dates as ISO text). */
+function cellValue(v: unknown): unknown {
+  if (v === null || v === undefined) return '';
+  if (v instanceof Date) return v.toISOString();
+  if (Array.isArray(v)) return v.map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text: unknown }).text) : '')).join('');
+  if (typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    if (Array.isArray(o.richText)) return cellValue(o.richText);
+    if ('result' in o) return cellValue(o.result);
+    if ('text' in o && 'hyperlink' in o) return String(o.text);
+    return '';
+  }
+  return v;
+}
+
+/** Remove SQL string literals, quoted identifiers and comments (block comments nest in PostgreSQL). */
+export function stripSqlNoise(sql: string): string {
+  let out = '';
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i]!;
+    if ((c === '-' && sql[i + 1] === '-') || c === '#') { while (i < sql.length && sql[i] !== '\n') i++; continue; }
+    if (c === '/' && sql[i + 1] === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < sql.length && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; }
+        else if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; }
+        else i++;
+      }
+      continue;
+    }
+    if (c === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === '\\') { i += 2; continue; }
+        if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue; } i++; break; }
+        i++;
+      }
+      out += ' ';
+      continue;
+    }
+    if (c === '"' || c === '`') { i++; while (i < sql.length && sql[i] !== c) i++; i++; out += ' '; continue; }
+    if (c === '$') {
+      const m = /^\$[A-Za-z_][A-Za-z_0-9]*\$|^\$\$/.exec(sql.slice(i));
+      if (m) {
+        const end = sql.indexOf(m[0], i + m[0].length);
+        if (end >= 0) { i = end + m[0].length; out += ' '; continue; }
+      }
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Enforce the "SELECT only" contract on a query a document supplies: it must start with
+ * SELECT/WITH (literals and comments stripped first), be a single statement, and contain
+ * no write/DDL keywords outside literals — so `WITH … DELETE`, `SELECT …; DELETE …` and
+ * friends are refused before any host callback or driver sees them.
+ */
+export function assertSelectOnly(query: string, what = 'SQL source query'): void {
+  const stripped = stripSqlNoise(query).trim();
+  if (!/^(select|with)\b/i.test(stripped)) throw new Error(`${what} must be a SELECT`);
+  const body = stripped.endsWith(';') ? stripped.slice(0, -1) : stripped;
+  if (body.includes(';')) throw new Error(`${what} must be a single SELECT statement`);
+  if (/\b(insert|update|delete|drop|create|alter|replace|truncate|grant|revoke|copy|call|execute|vacuum|attach|detach|pragma|merge)\b/i.test(body)) {
+    throw new Error(`${what} must be a SELECT`);
+  }
+}
 
 interface XmlNode { name: string; attrs: Record<string, string>; children: XmlNode[]; text: string }
 
@@ -120,7 +214,7 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
   const resolvePath = (p: string, b: string) => resolvePathImpl(p, b, o.sandbox);
   if (!source) return [{}];
   switch (source.kind) {
-    case 'inline': return source.records?.length ? source.records : [{}];
+    case 'inline': return source.records === undefined ? [{}] : asRecords(source.records, 'Inline records');
     case 'csv': {
       if (!source.path) return [{}];
       return parseDelimited(readFileSync(resolvePath(source.path, baseDir), 'utf8'), source.delimiter ?? ',');
@@ -128,7 +222,7 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
     case 'json': {
       if (!source.path) return [{}];
       const parsed = JSON.parse(readFileSync(resolvePath(source.path, baseDir), 'utf8'));
-      return Array.isArray(parsed) ? parsed : [parsed];
+      return asRecords(parsed, `JSON data source ${source.path}`);
     }
     case 'xml': {
       if (!source.path) return [{}];
@@ -143,55 +237,69 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
       if (!ws) throw new Error(`Worksheet not found: ${source.sheet ?? '(first sheet)'}`);
       const headerRow = ws.getRow(1);
       const headers: string[] = [];
-      headerRow.eachCell((cell, col) => { headers[col] = String(cell.value ?? `col${col}`); });
+      headerRow.eachCell((cell, col) => { const hv = cellValue(cell.value); headers[col] = hv === '' ? `col${col}` : String(hv); });
       const out: RecordData[] = [];
       ws.eachRow((row, rn) => {
         if (rn === 1) return;
         const rec: RecordData = {};
-        row.eachCell((cell, col) => { rec[headers[col] ?? `col${col}`] = cell.value ?? ''; });
+        row.eachCell((cell, col) => { rec[headers[col] ?? `col${col}`] = cellValue(cell.value); });
         out.push(rec);
       });
       return out;
     }
     case 'sqlite': {
       if (!source.path || !source.query) return [{}];
-      if (!/^\s*(select|with)\b/i.test(source.query)) throw new Error('SQLite query must be a SELECT');
+      assertSelectOnly(source.query, 'SQLite query');
       const file = resolvePath(source.path, baseDir);
       if ((globalThis as { Bun?: unknown }).Bun) {
         const { Database } = await import(/* @vite-ignore */ 'bun:sqlite' as string);
         const db = new Database(file, { readonly: true });
-        try { return db.query(source.query).all() as RecordData[]; } finally { db.close(); }
+        try { return asRecords(db.query(source.query).all(), 'SQLite source'); } finally { db.close(); }
       }
       const { DatabaseSync } = await import('node:sqlite');
       const db = new DatabaseSync(file, { readOnly: true });
-      try { return db.prepare(source.query).all() as RecordData[]; }
+      try { return asRecords(db.prepare(source.query).all(), 'SQLite source'); }
       finally { db.close(); }
     }
     case 'sql': {
       if (!source.connection || !source.query) throw new Error('sql source needs a connection and a query');
       if (!o.sql) throw new Error('SQL connections are not available here (configure OPENLABEL_DB_<NAME> on the server)');
-      if (!/^\s*(select|with)\b/i.test(source.query)) throw new Error('SQL source query must be a SELECT');
-      return o.sql(source.connection, source.query);
+      assertSelectOnly(source.query, 'SQL source query');
+      return asRecords(await o.sql(source.connection, source.query), 'SQL source');
     }
     case 'rest': {
-      if (!source.url) return source.records ?? [{}];
-      if (o.allowHosts) {
-        const host = new URL(source.url).hostname;
-        if (!o.allowHosts.includes(host)) throw new Error(`REST host not allowed: ${host}`);
-      }
+      if (!source.url) return source.records === undefined ? [{}] : asRecords(source.records, 'REST records');
       // An allow-listed host can still hang forever; bound the load so a render/print cannot stall.
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10_000);
       let parsed: unknown;
       try {
-        const res = await fetch(source.url, {
-          method: source.method ?? 'GET',
-          headers: { 'content-type': 'application/json', ...(source.headers ?? {}) },
-          body: source.body ? JSON.stringify(source.body) : undefined,
-          signal: controller.signal,
-        });
-        if (!res.ok) throw new Error(`REST source ${source.url} failed: ${res.status}`);
-        parsed = await res.json();
+        // Follow redirects manually, re-validating the allow-list at every hop: an
+        // allowed host redirecting to an internal address must not bypass it.
+        let url = source.url;
+        for (let hop = 0; ; hop++) {
+          let host: string;
+          try { host = new URL(url).hostname; } catch { throw new Error(`Invalid REST URL: ${url}`); }
+          if (o.allowHosts && !o.allowHosts.includes(host)) throw new Error(`REST host not allowed: ${host}`);
+          const res = await fetch(url, {
+            method: source.method ?? 'GET',
+            headers: { 'content-type': 'application/json', ...(source.headers ?? {}) },
+            body: source.body ? JSON.stringify(source.body) : undefined,
+            signal: controller.signal,
+            redirect: 'manual',
+          });
+          if (res.status >= 300 && res.status < 400) {
+            const location = res.headers.get('location');
+            await res.body?.cancel().catch(() => undefined);
+            if (!location) throw new Error(`REST source ${source.url} answered HTTP ${res.status} without a Location`);
+            if (hop >= 5) throw new Error(`REST source ${source.url} redirected too many times`);
+            url = new URL(location, url).toString();
+            continue;
+          }
+          if (!res.ok) throw new Error(`REST source ${source.url} failed: ${res.status}`);
+          parsed = await res.json();
+          break;
+        }
       } catch (e) {
         if (controller.signal.aborted) throw new Error(`REST source ${source.url} timed out after 10s`);
         throw e;
@@ -199,10 +307,10 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
         clearTimeout(timer);
       }
       const records = Array.isArray(parsed) ? parsed : (isObj(parsed) && Array.isArray(parsed.records) ? parsed.records : [parsed]);
-      return records;
+      return asRecords(records, 'REST source');
     }
     default:
-      return [{}];
+      throw new Error(`Unsupported data source kind: ${String(source.kind)}`);
   }
 }
 
@@ -215,11 +323,11 @@ export function loadRecords(source: DataSource | undefined, baseDir = process.cw
   }
   if (source.kind === 'json' && source.path) {
     const parsed = JSON.parse(readFileSync(resolvePath(source.path, baseDir), 'utf8'));
-    return Array.isArray(parsed) ? parsed : [parsed];
+    return asRecords(parsed, `JSON data source ${source.path}`);
   }
   if (source.kind === 'xml' && source.path) return xmlRecords(readFileSync(resolvePath(source.path, baseDir), 'utf8'));
-  if (source.kind === 'inline') return source.records?.length ? source.records : [{}];
-  return source.records ?? [{}];
+  if (source.kind === 'inline') return source.records === undefined ? [{}] : asRecords(source.records, 'Inline records');
+  return source.records === undefined ? [{}] : asRecords(source.records, 'Inline records');
 }
 
 /**

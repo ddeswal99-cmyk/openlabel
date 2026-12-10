@@ -20,7 +20,13 @@ export function parseScaleReading(line: string): ScaleReading | undefined {
   if (lastDot >= 0 && lastComma >= 0) {
     // Both present: the later one is the decimal mark, the other groups thousands.
     num = lastDot > lastComma ? num.replace(/,/g, '') : num.replace(/\./g, '').replace(',', '.');
-  } else num = num.replace(',', '.');
+  } else if (lastComma >= 0) {
+    // One comma is a decimal mark ("1,5"); several are thousands grouping ("1,234,567").
+    num = num.indexOf(',') === lastComma ? num.replace(',', '.') : num.replace(/,/g, '');
+  } else if (lastDot >= 0 && num.indexOf('.') !== lastDot) {
+    // Several dots can only be thousands grouping ("1.234.567" = 1234567).
+    num = num.replace(/\./g, '');
+  }
   const value = Number(num);
   if (!Number.isFinite(value)) return undefined;
   const unstable = /^(US|S\s*D|\?)|\bUS\b|\bMOTION\b/i.test(raw) || /\?/.test(raw);

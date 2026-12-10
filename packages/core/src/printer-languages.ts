@@ -17,7 +17,7 @@ import { interpolate, type InterpolateContext } from './interpolate.js';
 import { mediaSensing, normalizeCopies, normalizeDpi, sheetGrid, toMm } from './units.js';
 import { isKnownSymbology, resolveSymbology } from './symbologies.js';
 import { getAi } from './gs1.js';
-import { getObjectType, isBuiltinObjectType, isKnownObjectType, loadedPluginVersion, pluginIdOf, pluginName } from './registry.js';
+import { getObjectType, isBuiltinObjectType, isKnownObjectType, loadedPluginVersion, missingPlugins, pluginIdOf, pluginName } from './registry.js';
 import { getSymbol } from './shapes.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
 import { bitmapToEplGW, bitmapToTsplBitmap, bitmapToZplGF } from './encoders.js';
@@ -60,6 +60,9 @@ export function needsBitmapFor(o: LabelObject, format: 'zpl' | 'epl' | 'tspl' | 
  * format + content hash), so same-id objects with different content never collide.
  */
 export function bitmapCacheKey(o: LabelObject, dpi: number, format: 'zpl' | 'epl' | 'tspl' | 'tspl2'): string | undefined {
+  // A plugin renderer may read record fields through env.text() in ways the object
+  // itself does not show, so its bitmaps are never shared across records.
+  if (pluginIdOf(o.type)) return undefined;
   if (o.type === 'table' && o.repeat === 'records') return undefined;
   const hasInterpolation = (v: unknown): boolean =>
     typeof v === 'string' ? /\{[^{}\n]+\}/.test(v)
@@ -69,10 +72,7 @@ export function bitmapCacheKey(o: LabelObject, dpi: number, format: 'zpl' | 'epl
   const s = JSON.stringify(o);
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = (((h << 5) + h) + s.charCodeAt(i)) >>> 0;
-  // Plugin output depends on the plugin's code as well as the object: include its version.
-  const plugin = pluginIdOf(o.type);
-  const pv = plugin ? `|${plugin}@${loadedPluginVersion(plugin) ?? '?'}` : '';
-  return `${o.id}@${dpi}:${format}#${s.length}.${h.toString(36)}${pv}`;
+  return `${o.id}@${dpi}:${format}#${s.length}.${h.toString(36)}`;
 }
 
 /**
@@ -101,10 +101,18 @@ export function undrawableReason(o: LabelObject, doc?: LabelDocument): string | 
     return plugin ? needs(plugin, `object type '${o.type}'`) : `${name} (unknown object type '${o.type}')`;
   }
   if (o.type === 'symbol') {
-    const plugin = pluginIdOf(o.symbol);
-    if (plugin && !getSymbol(o.symbol)) return needs(plugin, `symbol '${o.symbol}'`);
+    const symbolId = (o as { symbol?: unknown }).symbol;
+    if (typeof symbolId === 'string' && symbolId && !getSymbol(symbolId)) {
+      const plugin = pluginIdOf(symbolId);
+      return plugin ? needs(plugin, `symbol '${symbolId}'`) : `${name} (unknown symbol '${symbolId}')`;
+    }
   }
   return undefined;
+}
+
+/** Document-level plugin problems (missing or wrong version) not already named per-object. */
+function missingPluginReasons(doc: LabelDocument, already: string[]): string[] {
+  return missingPlugins(doc).filter((m) => !already.some((r) => r.includes(m.id))).map((m) => m.reason);
 }
 
 /**
@@ -112,14 +120,16 @@ export function undrawableReason(o: LabelObject, doc?: LabelDocument): string | 
  * Exports refuse these (a built-in unknown type keeps its old behaviour: drawn blank, lint warns).
  */
 export function missingPluginObjects(doc: LabelDocument, options: RenderOptions = {}): string[] {
-  return prepare(doc, options).objects
+  const reasons = prepare(doc, options).objects
     .filter((o) => pluginIdOf(o.type) || (o.type === 'symbol' && pluginIdOf(o.symbol)))
     .map((o) => undrawableReason(o, doc)).filter((r): r is string => !!r);
+  return [...reasons, ...missingPluginReasons(doc, reasons)];
 }
 
 /** Visible objects this app cannot draw (unknown types, or plugin content whose plugin is missing). */
 export function unknownObjectTypes(doc: LabelDocument, options: RenderOptions = {}): string[] {
-  return prepare(doc, options).objects.map((o) => undrawableReason(o, doc)).filter((r): r is string => !!r);
+  const reasons = prepare(doc, options).objects.map((o) => undrawableReason(o, doc)).filter((r): r is string => !!r);
+  return [...reasons, ...missingPluginReasons(doc, reasons)];
 }
 
 /** BWIPP symbologies with no native command in each printer language (they must never fall back to Code 128). */
@@ -162,11 +172,21 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
       } else if (format === 'tspl' && s.bwip === 'code39ext' && !CODE39_STANDARD_DATA.test(interpolate(o.data, ctx))) {
         // Manual: TSPL BARCODE "39" is standard Code 39 only; full ASCII is TSPL2's "39".
         gaps.push(`${name} (${s.label}) full-ASCII data has no native TSPL command ("39" is standard Code 39; use TSPL2)`);
+      } else if (s.gs1 && format === 'zpl' && interpolate(o.data, ctx).includes('>8')) {
+        gaps.push(`${name} data contains ">8", which ZPL reads as a GS1 separator — the element string would be corrupted`);
+      } else if (s.gs1 && (format === 'tspl' || format === 'tspl2') && interpolate(o.data, ctx).includes('~1')) {
+        gaps.push(`${name} data contains "~1", which ${format.toUpperCase()} reads as a GS1 separator — the element string would be corrupted`);
       } else if (rot !== 0 && format === 'epl' && ['qrcode', 'datamatrix', 'pdf417', 'azteccode', 'maxicode'].includes(s.bwip)) {
         gaps.push(`${name} (${s.label}) rotation is not supported by EPL 2D barcode commands`);
       } else if (rot !== 0 && (format === 'tspl' || format === 'tspl2') && s.bwip === 'maxicode') {
         gaps.push(`${name} (${s.label}) rotation is not supported by ${format.toUpperCase()} MAXICODE`);
       }
+    }
+    if (o.type === 'text' && format === 'epl') {
+      // EPL's A command anchors text at its top-left; there is no justification or
+      // word-wrap command, so aligned/wrapped text would print in the wrong place.
+      if ((o.align ?? 'left') !== 'left') gaps.push(`${name} (text alignment) cannot be reproduced by EPL; use PDF or PNG`);
+      else if (o.wrap) gaps.push(`${name} (wrapped text) cannot be reproduced by EPL; use PDF or PNG`);
     }
     if (o.type === 'shape' && o.shape === 'line') {
       const r = ((o.rotation ?? 0) % 360 + 360) % 360;

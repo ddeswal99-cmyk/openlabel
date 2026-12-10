@@ -67,10 +67,11 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   ]);
 }
 
-interface Active { store: DisposableStore; module?: CorePluginModule }
+interface Active { store: DisposableStore; module?: CorePluginModule; version: string }
 
 export class CorePluginHost {
   private active = new Map<string, Active>();
+  private inflight = new Map<string, { promise: Promise<void>; token: object }>();
   constructor(private host: CorePluginContext['host'], private logger: (pluginId: string) => CoreLogger) {}
 
   isActive(id: string): boolean { return this.active.has(id); }
@@ -78,10 +79,25 @@ export class CorePluginHost {
   /**
    * Register a plugin's data and, when it has core code, import and activate it. On any error
    * the plugin's registrations are rolled back and the error is thrown (the caller reports it);
-   * other plugins are unaffected.
+   * other plugins are unaffected. Concurrent loads of the same plugin share one activation;
+   * loading a different version while one is active is an explicit error, never a silent no-op.
    */
   async load(data: CorePluginData, importCode?: () => Promise<unknown>, timeoutMs = ACTIVATION_TIMEOUT_MS): Promise<void> {
-    if (this.active.has(data.id)) return;
+    const active = this.active.get(data.id);
+    if (active) {
+      if (active.version !== data.version) throw new Error(`Plugin ${data.id} is already loaded at version ${active.version} (requested ${data.version})`);
+      return;
+    }
+    const running = this.inflight.get(data.id);
+    if (running) return running.promise;
+    const token = {};
+    const promise = this.loadOnce(data, importCode, timeoutMs, token)
+      .finally(() => { if (this.inflight.get(data.id)?.promise === promise) this.inflight.delete(data.id); });
+    this.inflight.set(data.id, { promise, token });
+    return promise;
+  }
+
+  private async loadOnce(data: CorePluginData, importCode: (() => Promise<unknown>) | undefined, timeoutMs: number, token: object): Promise<void> {
     const store = new DisposableStore();
     try {
       if (data.symbols.length) store.add(registerSymbols(data.id, data.symbols.map((s) => ({ id: s.id.slice(data.id.length + 1), label: s.label, d: s.d, solid: s.solid }))));
@@ -112,7 +128,8 @@ export class CorePluginHost {
         if (missing.length) this.logger(data.id).warn(`declared object types without a renderer: ${missing.join(', ')}`);
       }
       store.add(markPluginLoaded(data.id, data.version, data.name));
-      this.active.set(data.id, { store, module });
+      if (this.inflight.get(data.id)?.token !== token) { store.dispose(); return; } // unload() ran while this load was in flight
+      this.active.set(data.id, { store, module, version: data.version });
     } catch (e) {
       store.dispose();
       throw e;
@@ -121,6 +138,7 @@ export class CorePluginHost {
 
   /** Unload one plugin (or all): run `deactivate`, then dispose every registration. */
   async unload(id?: string): Promise<void> {
+    if (id) this.inflight.delete(id); else this.inflight.clear();
     for (const pid of id ? [id] : [...this.active.keys()].reverse()) {
       const a = this.active.get(pid);
       if (!a) continue;

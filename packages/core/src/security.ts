@@ -16,6 +16,7 @@ export function encryptDocument(plaintext: string, password: string): string {
 export function decryptDocument(payload: string, password: string): string {
   if (!payload.startsWith(MAGIC)) throw new Error('Not an encrypted OpenLabel document');
   const raw = Buffer.from(payload.slice(MAGIC.length), 'base64');
+  if (raw.length < 44) throw new Error('Invalid encrypted payload: too short (damaged or truncated)');
   const salt = raw.subarray(0, 16);
   const iv = raw.subarray(16, 28);
   const tag = raw.subarray(28, 44);
@@ -23,7 +24,11 @@ export function decryptDocument(payload: string, password: string): string {
   const key = scryptSync(password, salt, 32);
   const decipher = createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  try {
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    throw new Error('Could not decrypt the document (wrong password or damaged payload)');
+  }
 }
 
 export function isEncrypted(payload: string): boolean {
@@ -61,12 +66,25 @@ export const sha256 = (data: string | Uint8Array): string => createHash('sha256'
 
 /** Stable JSON (sorted keys) so a document hash does not depend on key order. */
 export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const o = value as Record<string, unknown>;
-    return `{${Object.keys(o).sort().filter((k) => o[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
+  const seen = new Set<object>();
+  const enc = (v: unknown): string => {
+    if (typeof v === 'bigint') throw new TypeError('canonicalJson: BigInt is not JSON-serializable');
+    if (Array.isArray(v)) {
+      if (seen.has(v)) throw new TypeError('canonicalJson: circular structure is not JSON-serializable');
+      seen.add(v);
+      try { return `[${v.map(enc).join(',')}]`; } finally { seen.delete(v); }
+    }
+    if (v && typeof v === 'object') {
+      if (seen.has(v)) throw new TypeError('canonicalJson: circular structure is not JSON-serializable');
+      seen.add(v);
+      try {
+        const o = v as Record<string, unknown>;
+        return `{${Object.keys(o).sort().filter((k) => o[k] !== undefined).map((k) => `${JSON.stringify(k)}:${enc(o[k])}`).join(',')}}`;
+      } finally { seen.delete(v); }
+    }
+    return JSON.stringify(v) ?? 'null';
+  };
+  return enc(value);
 }
 
 export interface AuditEntry {
@@ -98,25 +116,34 @@ export class AuditLog {
   private seq = 0;
 
   constructor(private limit = 5000, initial: AuditEntry[] = [], private onAppend?: (e: AuditEntry) => void) {
-    for (const e of initial) { this.entries.push(e); this.head = e.hash; this.seq = e.seq; }
+    // Defensive copies, well-shaped entries only, trimmed to the limit; the sequence
+    // continues past the largest retained seq so numbers are never reused.
+    const valid = (initial ?? []).filter((e) => !!e && Number.isFinite(e.seq) && typeof e.hash === 'string' && typeof e.prev === 'string');
+    const kept = this.limit > 0 ? valid.slice(-this.limit) : [];
+    for (const e of kept) this.entries.push({ ...e });
+    if (kept.length) this.head = kept[kept.length - 1]!.hash;
+    if (valid.length) this.seq = Math.max(...valid.map((e) => e.seq));
   }
 
   record(entry: Omit<AuditEntry, 'at' | 'seq' | 'prev' | 'hash'>): AuditEntry {
     const base = { seq: this.seq + 1, at: new Date().toISOString(), ...entry, prev: this.head };
     const full: AuditEntry = { ...base, hash: entryHash(base) };
+    // Persist first: if onAppend fails, nothing is committed in memory either (no
+    // half-committed entry, no consumed sequence number, chain stays intact).
+    this.onAppend?.({ ...full });
     this.seq = full.seq;
     this.head = full.hash;
     this.entries.push(full);
     if (this.entries.length > this.limit) this.entries.splice(0, this.entries.length - this.limit);
-    this.onAppend?.(full);
-    return full;
+    return { ...full };
   }
 
   list(limit = 100): AuditEntry[] {
     // slice(-0), slice(-NaN) and slice(-(-1)) all return MORE than asked for; only a positive
-    // whole number can be a meaningful page size.
+    // whole number can be a meaningful page size. Callers get copies: mutating a returned
+    // entry must not rewrite the log's history.
     const n = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
-    return n ? this.entries.slice(-n).reverse() : [];
+    return n ? this.entries.slice(-n).reverse().map((e) => ({ ...e })) : [];
   }
 
   /** Check hashes and links of every retained entry. */

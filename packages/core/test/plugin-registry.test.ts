@@ -87,14 +87,13 @@ describe('plugin object types', () => {
     await expect(printLabel(d, 'epl', { transport: 'file', path: '/dev/null' })).rejects.toThrow(/cannot be printed as EPL/);
   });
 
-  it('bitmap cache key changes with the plugin version', () => {
+  it('plugin object bitmaps are never cached across records (a renderer may read record fields)', () => {
     load();
     const o = { ...docWithSeal().objects[0]!, caption: 'Fixed' } as LabelObject;
-    const k1 = bitmapCacheKey(o, 203, 'tspl');
-    expect(k1).toMatch(/\|acme\.seal@1\.2\.0$/);
+    expect(bitmapCacheKey(o, 203, 'tspl')).toBeUndefined();
     resetRegistries();
     markPluginLoaded('acme.seal', '1.3.0');
-    expect(bitmapCacheKey(o, 203, 'tspl')).not.toBe(k1);
+    expect(bitmapCacheKey(o, 203, 'tspl')).toBeUndefined();
   });
 
   it('validates plugin object properties against the declared schema', () => {

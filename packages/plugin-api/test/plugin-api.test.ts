@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
-  DisposableStore, PLUGIN_API_VERSION, compatibilityErrors, isSafeRelativePath, pluginDrift, resolveLoadOrder,
+  DisposableStore, PLUGIN_API_VERSION, compatibilityErrors, declarativeErrors, isSafeRelativePath, pluginDrift, resolveLoadOrder,
   satisfies, isValidRange, toDisposable, validateManifest, type PluginManifest,
 } from '../src/index.js';
 
@@ -83,6 +83,19 @@ describe('validateManifest', () => {
     expect(errs({ configuration: { properties: { pin: { type: 'integer', secret: true } } } })).toMatch(/secret must be a string/);
     expect(errs({ configuration: { properties: { flag: { type: 'boolean', secret: true } } } })).toMatch(/secret must be a string/);
   });
+  it('object type property defaults must satisfy their own enum, bounds and length', () => {
+    const man = base({ main: { core: 'c.mjs' }, contributes: { objectTypes: [{ id: 't', label: 'T', width: 10, height: 10, properties: {
+      count: { type: 'integer', minimum: 5, default: 2 },
+      mode: { type: 'string', enum: ['a', 'b'], default: 'c' },
+      name: { type: 'string', maxLength: 3, default: 'toolong' },
+      fine: { type: 'string', enum: ['a'], default: 'a' },
+    } }] } });
+    const errs = declarativeErrors(man as never).join(' | ');
+    expect(errs).toMatch(/count\.default is below minimum 5/);
+    expect(errs).toMatch(/mode\.default is not one of its enum values/);
+    expect(errs).toMatch(/name\.default is longer than maxLength 3/);
+    expect(errs).not.toMatch(/fine\.default/);
+  });
   it('code contributions need the matching runtime entry', () => {
     expect(errs({ contributes: { objectTypes: [{ id: 'seal' }] } })).toMatch(/needs main\.core/);
     expect(errs({ contributes: { tools: [{ id: 'seal' }] } })).toMatch(/needs main\.web/);
@@ -126,6 +139,11 @@ describe('resolveLoadOrder', () => {
   it('orders dependencies first, deterministically', () => {
     const r = resolveLoadOrder([m('z.app', '1.0.0', { 'a.lib': '^1' }), m('a.lib'), m('b.other')], host);
     expect(r.order).toEqual(['a.lib', 'b.other', 'z.app']);
+    expect(r.disabled).toEqual([]);
+  });
+  it('a dependency listed as both required and optional still loads (and is not lost)', () => {
+    const r = resolveLoadOrder([m('z.app', '1.0.0', { 'a.lib': '^1', 'a.lib?': '^1' }), m('a.lib')], host);
+    expect(r.order).toEqual(['a.lib', 'z.app']);
     expect(r.disabled).toEqual([]);
   });
   it('disables missing/mismatched/incompatible plugins and cascades to dependents', () => {

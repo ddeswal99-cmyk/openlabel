@@ -59,7 +59,8 @@ function tokenize(src: string, ctx: InterpolateContext): Tok[] {
 
 export function truthy(v: string): boolean {
   const s = v.trim().toLowerCase();
-  return s !== '' && s !== '0' && s !== 'false' && s !== 'no';
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s) !== 0;
+  return s !== '' && s !== 'false' && s !== 'no';
 }
 
 function compare(a: string, op: string, b: string): boolean {
@@ -85,6 +86,7 @@ export function evaluateCondition(expr: string, ctx: InterpolateContext = {}): b
   if (!toks.length) return false;
   if (toks.every((t) => t.t === 'v')) return truthy(toks.map((t) => t.v).join(' '));
   let p = 0;
+  let depth = 0;
   const peek = () => toks[p];
   const isOp = (v: string) => { const t = peek(); return t?.t === 'op' && t.v === v; };
 
@@ -92,10 +94,13 @@ export function evaluateCondition(expr: string, ctx: InterpolateContext = {}): b
     const t = toks[p++];
     if (!t) throw new Error(`Unexpected end of expression: ${expr}`);
     if (t.t === 'op' && t.v === '(') {
-      const r = or();
-      if (!isOp(')')) throw new Error(`Missing ) in expression: ${expr}`);
-      p++;
-      return r;
+      if (++depth > 200) throw new Error(`Expression is nested too deeply: ${expr.slice(0, 60)}…`);
+      try {
+        const r = or();
+        if (!isOp(')')) throw new Error(`Missing ) in expression: ${expr}`);
+        p++;
+        return r;
+      } finally { depth--; }
     }
     if (t.t === 'op') throw new Error(`Unexpected '${t.v}' in expression: ${expr}`);
     return t.v;
@@ -110,7 +115,14 @@ export function evaluateCondition(expr: string, ctx: InterpolateContext = {}): b
     }
     return typeof a === 'boolean' ? a : truthy(a);
   };
-  const not = (): boolean => { if (isOp('!')) { p++; return !not(); } return cmp(); };
+  const not = (): boolean => {
+    if (isOp('!')) {
+      p++;
+      if (++depth > 200) throw new Error(`Expression is nested too deeply: ${expr.slice(0, 60)}…`);
+      try { return !not(); } finally { depth--; }
+    }
+    return cmp();
+  };
   const and = (): boolean => { let r = not(); while (isOp('&&')) { p++; const n = not(); r = r && n; } return r; };
   const or = (): boolean => { let r = and(); while (isOp('||')) { p++; const n = and(); r = r || n; } return r; };
 

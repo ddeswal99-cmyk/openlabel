@@ -255,9 +255,14 @@ describe('passwords, audit chain, permissions', () => {
     const log = new AuditLog(100);
     for (let i = 0; i < 5; i++) log.record({ action: 'print', detail: `job ${i}` });
     expect(log.verify()).toEqual({ ok: true, entries: 5 });
+    // Mutating a listed copy cannot rewrite history (list hands out copies)…
     const entries = log.list(10);
     (entries.find((e) => e.seq === 3) as { detail: string }).detail = 'edited';
-    expect(log.verify()).toMatchObject({ ok: false, brokenAt: 3 });
+    expect(log.verify()).toEqual({ ok: true, entries: 5 });
+    // …but editing the persisted entries is detected when they are reloaded.
+    const tampered = log.list(10).reverse();
+    (tampered.find((e) => e.seq === 3) as { detail: string }).detail = 'edited';
+    expect(new AuditLog(100, tampered).verify()).toMatchObject({ ok: false, brokenAt: 3 });
   });
   it('audit log resumes a persisted chain', () => {
     const first = new AuditLog(100); first.record({ action: 'a' }); first.record({ action: 'b' });

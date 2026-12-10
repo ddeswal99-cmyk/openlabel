@@ -2,6 +2,7 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { parseDocument } from './document.js';
 import type { LabelDocument } from './types.js';
 
@@ -35,14 +36,20 @@ export interface SocketOptions {
   host?: string;
   /** Receives each complete line; return a response string to echo back. */
   onLine: (line: string, socket: Socket) => Promise<string | void> | string | void;
+  /** Called for each accepted connection (e.g. to track sockets for shutdown). */
+  onConnection?: (socket: Socket) => void;
 }
 
 /** Listen on a TCP port and treat every line as a print trigger (socket integration). */
 export async function startSocketTrigger(options: SocketOptions): Promise<Server> {
   const server = createServer((socket: Socket) => {
+    options.onConnection?.(socket);
     let buffer = '';
+    // Decode incrementally: a multi-byte UTF-8 character split across TCP chunks must
+    // not turn into replacement characters.
+    const decoder = new StringDecoder('utf8');
     socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
+      buffer += decoder.write(chunk);
       let idx: number;
       while ((idx = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, idx).trim();
