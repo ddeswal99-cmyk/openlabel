@@ -99,6 +99,7 @@ export function DataTab() {
             // Reset so choosing the same file again fires a change event.
             input.value = '';
             if (!file) return;
+            const docIdAtStart = s().doc.id;
             try {
               const text = (await file.text()).replace(/^\uFEFF/, '');
               let rows: Record<string, unknown>[];
@@ -111,6 +112,7 @@ export function DataTab() {
                 rows = list as Record<string, unknown>[];
               } else rows = parseCsv(text);
               if (!rows.length) { s().toast(`${file.name} contains no records`, 'error'); return; }
+              if (s().doc.id !== docIdAtStart) { s().toast(`Load of ${file.name} discarded: the label changed while it was being read.`, 'error'); return; }
               // Patch the doc first with the same array, then setRecords: the store recognises
               // the identical array and does not spend a second undo step re-applying it.
               s().patchDoc({ data: { kind: 'inline', name: file.name, records: rows } }, 'data');
@@ -162,9 +164,11 @@ function DataSourcePanel({ source }: { source?: DataSource }) {
       {ds.kind !== 'inline' && (
         <button class="btn" onClick={async () => {
           const docAtStart = s().doc;
+          const recordsAtStart = s().records;
           try {
             const res = await api<{ count: number; records: Record<string, unknown>[] }>('/api/data/query', { document: docAtStart });
-            if (s().doc !== docAtStart) return; // switched labels mid-query: these records belong to the old one
+            if (s().doc !== docAtStart) { s().toast('Load discarded: the label changed while the query was running.', 'error'); return; }
+            if (s().records !== recordsAtStart) { s().toast('Records changed while loading; the load was discarded — click Load again to replace them.', 'error'); return; }
             s().setRecords(res.records);
             s().toast(`Loaded ${res.count} record(s)`, 'success');
           } catch (e) { s().toast(`Data source failed: ${(e as Error).message}`, 'error'); }

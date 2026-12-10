@@ -1,6 +1,6 @@
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, type FSWatcher } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -175,6 +175,10 @@ export function buildServer(options: ServerOptions = {}) {
       req.user = match[1].name;
     } else {
       if (!isLoopback(req.ip)) return reply.code(401).send({ error: 'Remote access requires OPENLABEL_TOKENS' });
+      // Loopback-admin is only safe for genuinely local names: a DNS-rebinding page
+      // resolves its domain to 127.0.0.1 but arrives with its own Host header.
+      const hostName = (req.headers.host ?? '').toLowerCase().replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1');
+      if (!['localhost', '127.0.0.1', '::1'].includes(hostName)) return reply.code(403).send({ error: 'Invalid Host header' });
       req.role = 'admin';
       req.user = 'local';
     }
@@ -328,6 +332,8 @@ export function buildServer(options: ServerOptions = {}) {
     if (drift.length) {
       store.auditLog().record({ user, action: 'print:plugin-drift', documentId: doc.id, detail: drift.join('; ').slice(0, 500) });
     }
+    const validPort = (p: unknown): boolean => p === undefined || (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535);
+    if (!validPort(body.port) || (body.failover ?? []).some((t) => !validPort(t.port))) throw new HttpError(400, 'port must be an integer from 1 to 65535');
     pluginEvents.emit('print:before', { documentId: doc.id, format, records: records.length, user });
     let job: PrintJobRecord;
     try {
@@ -335,7 +341,10 @@ export function buildServer(options: ServerOptions = {}) {
         transport, host: body.host, port: body.port, printer: body.printer,
         path: transport === 'file' ? (body.path ?? `${(doc.name || 'label').replace(/[^\w.-]+/g, '-')}.${format}`) : undefined,
         copies: body.copies, dpi: body.dpi, records, failover: body.failover, fileRoot: outputDir,
-        index: reprint ? reprint.index : counterStart(doc, records.length),
+        // Serials are reserved inside printLabel only after preflight passes, so a
+        // refused job never burns numbers; reprints reuse the original index verbatim.
+        index: reprint?.index,
+        allocateIndex: reprint ? undefined : () => counterStart(doc, records.length),
         now: reprint?.now,
       });
     } catch (e) {
@@ -371,18 +380,25 @@ export function buildServer(options: ServerOptions = {}) {
   app.get('/health', async () => ({ ok: true, name: 'openlabel', version: OPENLABEL_VERSION, boot: bootId }));
   app.get('/api/symbologies', async () => SYMBOLOGIES);
   /** Built-in templates plus any `*.json` label documents in <data>/templates. */
-  const allTemplates = (): TemplateEntry[] => {
-    const custom: TemplateEntry[] = [];
-    if (existsSync(userTemplatesDir)) {
-      for (const f of readdirSync(userTemplatesDir).filter((n) => n.endsWith('.json')).slice(0, 500)) {
-        try {
-          const id = `user:${f.replace(/\.json$/, '')}`;
-          custom.push(userTemplate(id, assertDocument(JSON.parse(readFileSync(join(userTemplatesDir, f), 'utf8')))));
-        } catch { /* ignore invalid template files */ }
-      }
+  // Cached by the files' (name,size,mtime) signature: re-reading/parsing up to 500
+  // template files on every viewer-accessible GET was a cheap CPU/IO amplifier.
+  let customTemplatesCache: { sig: string; entries: TemplateEntry[] } | undefined;
+  const customTemplates = (): TemplateEntry[] => {
+    if (!existsSync(userTemplatesDir)) return [];
+    const names = readdirSync(userTemplatesDir).filter((n) => n.endsWith('.json')).slice(0, 500);
+    const sig = names.map((n) => { try { const s = statSync(join(userTemplatesDir, n)); return `${n}:${s.size}:${s.mtimeMs}`; } catch { return n; } }).join('|');
+    if (customTemplatesCache?.sig === sig) return customTemplatesCache.entries;
+    const entries: TemplateEntry[] = [];
+    for (const f of names) {
+      try {
+        const id = `user:${f.replace(/\.json$/, '')}`;
+        entries.push(userTemplate(id, assertDocument(JSON.parse(readFileSync(join(userTemplatesDir, f), 'utf8')))));
+      } catch { /* ignore invalid template files */ }
     }
-    return [...TEMPLATE_LIBRARY, ...plugins.getTemplates(), ...custom];
+    customTemplatesCache = { sig, entries };
+    return entries;
   };
+  const allTemplates = (): TemplateEntry[] => [...TEMPLATE_LIBRARY, ...plugins.getTemplates(), ...customTemplates()];
   app.get('/api/templates', async () => allTemplates().map(({ id, name, description }) => ({ id, name, description })));
   app.get('/api/templates/:id', async (req) => {
     const entry = allTemplates().find((t) => t.id === (req.params as { id: string }).id);
@@ -696,6 +712,11 @@ export function buildServer(options: ServerOptions = {}) {
     if (bytes.length > 12 * 1024 * 1024) throw new HttpError(413, 'Font is larger than 12 MB');
     const family = fontFamilyOf(bytes);
     if (!family) throw new HttpError(400, 'Not a valid TrueType/OpenType font');
+    // Replacing a family under a new filename must remove the old file, or both stay
+    // listed and the browser registers two faces for one family (old glyphs can win).
+    for (const f of listFonts(fontsDir)) {
+      if (f.custom && f.family === family && f.file && f.file !== join(fontsDir, name)) rmSync(f.file, { force: true });
+    }
     writeFileSync(join(fontsDir, name), bytes);
     addFontDir(fontsDir);
     store.auditLog().record({ user: req.user, action: 'font-added', detail: `${family} (${name})` });
@@ -745,6 +766,11 @@ export function buildServer(options: ServerOptions = {}) {
     async (c, rows) => {
       await doPrint({ documentId: c.documentId, format: c.format, records: rows, failover: c.target ? [c.target] : undefined }, `monitor:${c.id}`);
     });
+  // Restart monitors persisted by a previous run (seen keys persisted alongside, so
+  // rows printed before the restart are not reprinted).
+  for (const cfg of monitors.savedConfigs()) {
+    void monitors.start(cfg).catch((e) => console.warn(`OpenLabel: could not restart monitor ${cfg.id}: ${e instanceof Error ? e.message : String(e)}`));
+  }
   app.get('/api/monitors', async (req) => { need(req, 'operator'); return monitors.list(); });
   app.post('/api/monitors/start', async (req) => {
     need(req, 'admin');
@@ -913,7 +939,9 @@ export function buildServer(options: ServerOptions = {}) {
           const records = Array.isArray(msg) ? msg : (msg.records as Record<string, unknown>[] | undefined) ?? [msg];
           const docId = !Array.isArray(msg) && typeof msg.documentId === 'string' ? msg.documentId : o.documentId;
           if (!docId) return 'ERR no documentId';
-          return await triggerPrint({ documentId: docId, format: o.format, target: o.target }, records, 'socket') ? 'OK' : 'ERR print failed';
+          const p = triggerPrint({ documentId: docId, format: o.format, target: o.target }, records, 'socket');
+          trackPrint(p); // tracked so shutdown drains socket prints too, not just file-drop
+          return await p ? 'OK' : 'ERR print failed';
         } catch (e) {
           return `ERR ${e instanceof Error ? e.message : String(e)}`;
         }
@@ -954,13 +982,10 @@ export function buildServer(options: ServerOptions = {}) {
     watchers.delete(id);
     return { stopped: !!w };
   });
-  app.post('/api/socket/start', async (req) => {
-    need(req, 'admin');
-    const body = req.body as Trigger & { port?: unknown; host?: unknown };
-    if (typeof body.port !== 'number' || !Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
-      throw new HttpError(400, 'port must be an integer from 1 to 65535');
-    }
-    if (body.host !== undefined && typeof body.host !== 'string') throw new HttpError(400, 'host must be a string');
+  // Serialized: concurrent starts (same-port restarts) must not interleave
+  // close/launch/restore and orphan a bound trigger nobody can stop.
+  let socketStartChain: Promise<unknown> = Promise.resolve();
+  const startSocketImpl = async (body: Trigger & { port: number; host?: string }): Promise<{ port: number }> => {
     // Each line: a JSON record, a JSON array of records, or {"documentId":…, "records":[…]}
     // Bind the new trigger BEFORE closing the old one so a failed replacement (port in
     // use) does not destroy a working trigger — except when replacing on the SAME port:
@@ -996,6 +1021,17 @@ export function buildServer(options: ServerOptions = {}) {
     socketClientSets.set(launched.srv, launched.clients);
     await closeSocketServer(prev);
     return { port: body.port };
+  };
+  app.post('/api/socket/start', async (req) => {
+    need(req, 'admin');
+    const body = req.body as Trigger & { port?: unknown; host?: unknown };
+    if (typeof body.port !== 'number' || !Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+      throw new HttpError(400, 'port must be an integer from 1 to 65535');
+    }
+    if (body.host !== undefined && typeof body.host !== 'string') throw new HttpError(400, 'host must be a string');
+    const run = socketStartChain.then(() => startSocketImpl(body as Trigger & { port: number; host?: string }));
+    socketStartChain = run.catch(() => undefined);
+    return run;
   });
   app.post('/api/socket/stop', async (req) => {
     need(req, 'admin');
@@ -1031,15 +1067,16 @@ export function buildServer(options: ServerOptions = {}) {
 
   app.addHook('onClose', async () => {
     store.off('change', onStoreChange);
-    await plugins.dispose();
     await monitors.stopAll();
     for (const w of watchers.values()) w.close();
-    // Drain file-drop prints still in flight (bounded) so a restart does not abandon
-    // a job halfway through the old store's print.
-    await Promise.race([
-      Promise.allSettled([...inflightPrints]),
-      new Promise((r) => setTimeout(r, 5000)),
-    ]);
+    // Drain tracked prints (file-drop + socket) still in flight BEFORE disposing
+    // plugins, so a draining job needing a plugin renderer doesn't fail on unload.
+    // Bounded, and re-snapshots so prints tracked after the first snapshot also drain.
+    const drainDeadline = Date.now() + 5000;
+    while (inflightPrints.size && Date.now() < drainDeadline) {
+      await Promise.allSettled([...inflightPrints]);
+    }
+    await plugins.dispose();
     await closeSocketServer(socketServer);
     socketServer = undefined;
     socketPort = undefined;

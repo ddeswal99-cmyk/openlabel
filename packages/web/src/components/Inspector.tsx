@@ -119,6 +119,7 @@ function PagePanel() {
   const maxDim = MAX_DIMENSION_MM / toMm(1, p.unit);
   const minDim = 1 / toMm(1, p.unit); // one millimetre, expressed in the page's unit
   const [pw, setPw] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
   const media = mediaSensing(p);
   const mediaGap = p.media?.gap ?? +(media.gapMm / toMm(1, p.unit)).toFixed(4);
   // Printer setup (page.printer): unset = keep the printer's own setting (BarTender driver style).
@@ -215,9 +216,20 @@ function PagePanel() {
         <div class="grid2">
           <Field label="Print password"><input type="password" autoComplete="new-password" value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></Field>
           <div class="btn-row" style="align-self:end;margin:0 0 8px">
-            <button class="btn small" disabled={!pw} onClick={async () => {
-              try { const r = await api<{ hash: string }>('/api/security/hash', { password: pw }); patchDoc({ security: { ...doc.security, printPassword: r.hash } }, 'security'); setPw(''); useStore.getState().toast('Print password set (stored as a hash)', 'success'); }
+            <button class="btn small" disabled={!pw || pwBusy} onClick={async () => {
+              if (pwBusy) return;
+              setPwBusy(true);
+              const docIdAtStart = doc.id;
+              const hadPassword = !!doc.security?.printPassword;
+              try {
+                const r = await api<{ hash: string }>('/api/security/hash', { password: pw });
+                const live = useStore.getState().doc;
+                if (live.id !== docIdAtStart) { useStore.getState().toast('Password discarded: the label changed while it was being hashed.', 'error'); return; }
+                if (hadPassword && !live.security?.printPassword) { useStore.getState().toast('Password discarded: it was removed while being hashed.', 'error'); return; }
+                patchDoc({ security: { ...live.security, printPassword: r.hash } }, 'security'); setPw(''); useStore.getState().toast('Print password set (stored as a hash)', 'success');
+              }
               catch (e) { useStore.getState().toast(`Could not set password: ${(e as Error).message}`, 'error'); }
+              finally { setPwBusy(false); }
             }}>Set</button>
             {doc.security?.printPassword && <button class="btn small danger" onClick={() => patchDoc({ security: undefined }, 'security')}>Remove</button>}
           </div>
@@ -459,11 +471,12 @@ function LayersTab() {
     e.preventDefault();
     if (!selectedSet.has(o.id)) s().select(o.id);
     const st = s();
+    const menuIds = st.selected; // captured at right-click: menu actions must not follow later selection changes
     const items: CtxMenuItem[] = [
       { label: 'Edit properties', icon: 'design', onClick: () => st.set({ editorFor: o.id }) },
       { separator: true },
-      { label: 'Duplicate', icon: 'copy', shortcut: 'Ctrl+D', onClick: () => st.duplicateSelected() },
-      { label: 'Copy', shortcut: 'Ctrl+C', onClick: () => st.copy() },
+      { label: 'Duplicate', icon: 'copy', shortcut: 'Ctrl+D', onClick: () => { st.select(menuIds); st.duplicateSelected(); } },
+      { label: 'Copy', shortcut: 'Ctrl+C', onClick: () => { st.select(menuIds); st.copy(); } },
       { separator: true },
       { label: 'Bring forward', icon: 'up', onClick: () => st.reorder(o.id, 'up') },
       { label: 'Send backward', icon: 'down', onClick: () => st.reorder(o.id, 'down') },
@@ -477,7 +490,7 @@ function LayersTab() {
       },
       { label: o.locked ? 'Unlock' : 'Lock', icon: o.locked ? 'unlock' : 'lock', onClick: () => st.updateObject(o.id, { locked: !o.locked }) },
       { separator: true },
-      { label: 'Delete', icon: 'trash', shortcut: 'Del', danger: true, disabled: o.locked, onClick: () => st.removeSelected() },
+      { label: 'Delete', icon: 'trash', shortcut: 'Del', danger: true, disabled: o.locked, onClick: () => { st.select(menuIds); st.removeSelected(); } },
     ];
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };

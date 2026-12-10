@@ -84,6 +84,9 @@ const AUTOSAVE_BACKUP_KEY = 'openlabel:autosave:unreadable';
 const REMOTE_KEY = 'openlabel:remote';
 const SAVED_SNAPSHOT_KEY = 'openlabel:saved-snapshot';
 
+/** Set by the Print dialog while a job is submitting; App reads it to block dialog-switch shortcuts mid-print (switching would unmount the dialog and lose the busy guard, allowing a duplicate job). */
+export const printSubmit = { inFlight: false };
+
 /** JSON fingerprint for dirty-by-equality checks (null when unserializable). */
 const docKey = (d: LabelDocument): string | null => { try { return JSON.stringify(d); } catch { return null; } };
 /** The document as last saved to the library (or opened); null = never saved (recovered/imported). */
@@ -141,7 +144,9 @@ export const useStore = create<State>((set, get) => {
   const apply = (next: LabelDocument, key?: string) => set((s) => {
     const doc = syncRequires(next);
     if (doc === s.doc) return {};
-    if (s.txn) return { doc, dirty: isDirty(doc) };
+    // Mid-transaction every drag frame lands here: dirty:true without stringifying the
+    // whole document per frame; commit()/cancelTxn() recompute equality at the end.
+    if (s.txn) return { doc, dirty: true };
     // A no-op edit (identical values, missing object id, alignment that changes
     // nothing) must not spend an undo step, clear redo, or dirty the document.
     if (docKey(doc) !== null && docKey(doc) === docKey(s.doc)) return {};
@@ -161,14 +166,16 @@ export const useStore = create<State>((set, get) => {
     doc.data?.kind === 'inline' && Array.isArray(doc.data.records) ? (doc.data.records.length ? doc.data.records : [{}]) : undefined;
 
   const restored = restore();
-  // A restored autosave is clean only when it still equals the last saved/opened
-  // snapshot (persisted on save/open): otherwise every reopen after a clean save
-  // would show unsaved changes forever, until the next save.
+  // The last saved/opened snapshot is persisted (on save/open) and restored as the
+  // dirty baseline: a clean save reopens clean, and reverting edits by hand returns
+  // to clean instead of staying dirty for the whole session.
   const restoredKey = docKey(restored.doc);
   const persistedSnap = readLocal(SAVED_SNAPSHOT_KEY);
-  savedSnapshot = restored.hadAutosave
-    ? (persistedSnap && persistedSnap === restoredKey ? persistedSnap : null)
-    : restoredKey;
+  // Keep the persisted snapshot as the baseline even when the autosave differs from it:
+  // dirty is then doc-vs-saved equality for the whole session (edit → dirty, manually
+  // revert to the saved content → clean again, across reloads too). A snapshot from a
+  // different document can only read as dirty, which is the safe direction.
+  savedSnapshot = restored.hadAutosave ? (persistedSnap ?? null) : restoredKey;
   return {
     doc: restored.doc,
     selected: [],
@@ -423,15 +430,16 @@ export function flushAutosave(): boolean {
   return writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc));
 }
 
-/** Reload the page after flushing the autosave, e.g. once the server restarted with new plugins. */
-export function reloadApp(): void {
+/** Reload the page after flushing the autosave, e.g. once the server restarted with new plugins. False when the reload was cancelled. */
+export function reloadApp(): boolean {
   // Never reload over an unflushed edit: if the autosave write fails, stay put and say so.
   if (!flushAutosave()) {
     useStore.getState().toast('Could not autosave before reloading (browser storage unavailable) — reload cancelled so your label is not lost. Download a .label.json copy instead.', 'error');
-    return;
+    return false;
   }
   reloading = true;
   location.reload();
+  return true;
 }
 
 if (typeof window !== 'undefined') {

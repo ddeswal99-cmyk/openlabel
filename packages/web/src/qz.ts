@@ -177,13 +177,21 @@ const securityKey = (s: QzSettings) => JSON.stringify([s.certMode, s.certPem, s.
 export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
   const qz = await loadQz();
   const key = securityKey(s);
-  while (connectPromise && connectKey !== key) await connectPromise.catch(() => undefined);
-  if (connectPromise) {
-    const joined = connectPromise;
-    const genAtJoin = connectGen;
-    const qz = await joined;
-    if (genAtJoin !== connectGen) throw new Error('QZ connection cancelled (disconnected)');
-    return qz;
+  const gen0 = connectGen;
+  // Loop: wait out a different-settings attempt, join a same-settings one, or break to
+  // start our own. A disconnect anywhere in the wait invalidates this caller entirely —
+  // it must not resurrect the connection the user just tore down.
+  for (;;) {
+    if (connectGen !== gen0) throw new Error('QZ connection cancelled (disconnected)');
+    const cur = connectPromise;
+    if (cur && connectKey === key) {
+      const joinedGen = connectGen;
+      const joinedQz = await cur;
+      if (joinedGen !== connectGen) throw new Error('QZ connection cancelled (disconnected)');
+      return joinedQz;
+    }
+    if (cur) { await cur.catch(() => undefined); continue; }
+    break;
   }
   if (qz.websocket.isActive() && key === appliedSecurityKey) return qz;
   // Assign the shared promise synchronously (before any await) so concurrent callers —
@@ -226,9 +234,12 @@ export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
   connectPromise = attempt;
   try {
     const qz = await attempt;
-    if (gen !== connectGen) { // disconnectQz raced us: tear down what we just brought up
-      await qz.websocket.disconnect().catch(() => undefined);
-      appliedSecurityKey = '';
+    if (gen !== connectGen) { // disconnectQz raced us: tear down what we just brought up,
+      // but only while this attempt is still the current one — never tear down a newer attempt's connection.
+      if (connectPromise === attempt) {
+        await qz.websocket.disconnect().catch(() => undefined);
+        appliedSecurityKey = '';
+      }
       throw new Error('QZ connection cancelled (disconnected)');
     }
     return qz;
@@ -365,7 +376,7 @@ export interface QzPrintJob {
   settings: QzSettings;
 }
 
-async function printToPrinter(qz: QzTrayApi, job: QzPrintJob, printerName: string, list: Record<string, unknown>[]): Promise<number> {
+async function printToPrinter(qz: QzTrayApi, job: QzPrintJob, printerName: string, list: Record<string, unknown>[], fromIndex = 0): Promise<number> {
   const { doc, format, copies, dpi, settings } = job;
   const jobName = doc.name || 'OpenLabel label';
   if (format === 'pdf' || format === 'png') {
@@ -376,16 +387,23 @@ async function printToPrinter(qz: QzTrayApi, job: QzPrintJob, printerName: strin
       interpolation: 'nearest-neighbor',
       ...(settings.forceRaw ? { forceRaw: true } : {}),
     });
-    for (const record of list) {
+    for (let i = fromIndex; i < list.length; i++) {
+      const record = list[i]!;
       const bytes = format === 'pdf' ? await buildPdfBytes(doc, record, list, dpi) : await buildPngBytes(doc, record, list, dpi);
       const data = [{ type: 'pixel', format, flavor: 'base64', data: bytesToBase64(bytes) }];
-      await qz.print(config, data);
+      try {
+        await qz.print(config, data);
+      } catch (e) {
+        // Tag how many records this job already printed, so failover resumes at the
+        // failed record instead of reprinting 1…N on the backup printer.
+        throw Object.assign(e instanceof Error ? e : new Error(String(e)), { printedRecords: i });
+      }
     }
     return list.length * copies;
   }
   const parts: Uint8Array[] = [];
   const bitmapCache = new Map<string, Bitmap1>();
-  for (const record of list) parts.push(await buildPrinterBytes(doc, format, record, list, dpi, copies, bitmapCache));
+  for (let i = fromIndex; i < list.length; i++) parts.push(await buildPrinterBytes(doc, format, list[i]!, list, dpi, copies, bitmapCache));
   const configOpts: Record<string, unknown> = { jobName };
   if (settings.forceRaw) configOpts.forceRaw = true;
   if (settings.spool && format !== 'epl') {
@@ -417,11 +435,16 @@ export async function printViaQz(job: QzPrintJob): Promise<{ labels: number; pri
   }
   if (!unique.length) throw new Error('No QZ printer selected (connect to QZ Tray and pick a printer, or leave the name empty to use the system default)');
   const errors: string[] = [];
+  let resumeAt = 0;
   for (const printerName of unique) {
     try {
-      const labels = await printToPrinter(qz, job, printerName, list);
-      return { labels, printer: printerName };
-    } catch (e) { errors.push(`${printerName}: ${e instanceof Error ? e.message : String(e)}`); }
+      await printToPrinter(qz, job, printerName, list, resumeAt);
+      return { labels: list.length * job.copies, printer: printerName };
+    } catch (e) {
+      const done = (e as { printedRecords?: unknown })?.printedRecords;
+      if (typeof done === 'number') resumeAt = Math.max(resumeAt, done);
+      errors.push(`${printerName}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   throw new Error(`QZ Tray printing failed — ${errors.join(' · ')}`);
 }

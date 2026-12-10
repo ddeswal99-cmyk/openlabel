@@ -98,7 +98,7 @@ export function initPluginRuntime(c: DeclarativeContributions): void {
     last = doc;
     // A templated symbol id ({field}) names no plugin statically: load every known
     // plugin so the resolved symbol's owner is active whichever record supplies it.
-    if (hasTemplatedSymbol(doc)) void Promise.all([...byId.keys()].map((id) => loadPlugin(id)));
+    if (hasTemplatedSymbol(doc)) void Promise.all([...byId.entries()].filter(([, e]) => e.data.symbols.length > 0).map(([id]) => loadPlugin(id)));
     if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id))) void ensurePluginsFor(doc);
   };
   check(useStore.getState().doc);

@@ -37,7 +37,7 @@ export async function fontFaceCss(families: Iterable<string>): Promise<string> {
   const rules: string[] = [];
   for (const f of fonts.filter((f) => f.custom && f.file && wanted.has(f.family.toLowerCase()))) {
     try {
-      const res = await fetch(`/api/fonts/file/${encodeURIComponent(f.file!)}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+      const res = await fetch(`/api/fonts/file/${encodeURIComponent(f.file!)}`, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(20_000) : undefined });
       if (!res.ok) continue;
       const bytes = new Uint8Array(await res.arrayBuffer());
       let bin = '';
@@ -58,7 +58,7 @@ export async function ensureFontFaces(families?: Iterable<string>): Promise<void
     .filter((f) => f.custom && f.file && !loaded.has(f.file) && (!wanted || wanted.has(f.family.toLowerCase())))
     .map(async (f) => {
       try {
-        const res = await fetch(`/api/fonts/file/${encodeURIComponent(f.file!)}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+        const res = await fetch(`/api/fonts/file/${encodeURIComponent(f.file!)}`, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(20_000) : undefined });
         if (!res.ok) return;
         const face = new FontFace(f.family, await res.arrayBuffer());
         const loadedFace = await face.load();

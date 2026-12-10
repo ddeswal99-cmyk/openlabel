@@ -207,17 +207,48 @@ export class DocumentStore extends EventEmitter {
     this.counters = new CounterStore({ initial, onChange: () => this.writeAtomic(countersFile, JSON.stringify(this.counters.snapshot())) });
 
     const auditFile = join(dataDir, 'audit.jsonl');
+    // Stat-gated reseed: only re-read the audit file when another process changed it
+    // (our own appends update the key), so recording stays O(1) on a busy server.
+    const auditStatKey = (): string => {
+      try { const s = statSync(auditFile); return `${s.size}:${s.mtimeMs}`; } catch { return ''; }
+    };
+    let lastAuditStat = auditStatKey();
+    // Cross-process lock around reseed+append: the CLI and the server share this data
+    // dir, and interleaving inside that window would fork the chain (duplicate seqs).
+    const auditLockFile = join(dataDir, 'audit.lock');
+    const sleepMs = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+    const acquireAuditLock = (): void => {
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        try {
+          const fd = openSync(auditLockFile, 'wx');
+          writeFileSync(fd, `${process.pid}:${Date.now()}`);
+          closeSync(fd);
+          return;
+        } catch {
+          try { if (Date.now() - statSync(auditLockFile).mtimeMs > 10_000) rmSync(auditLockFile, { force: true }); } catch { /* raced release */ }
+          if (Date.now() > deadline) return; // proceed unheld rather than hang: reseed still bounds the damage
+          sleepMs(10);
+        }
+      }
+    };
+    const releaseAuditLock = (): void => { try { rmSync(auditLockFile, { force: true }); } catch { /* already gone */ } };
     this.audit = new AuditLog(AUDIT_KEEP, readAuditEntries(auditFile), (e) => {
       // Persistence is best-effort: a failed append (full/read-only disk) must not turn an
       // already-committed mutation into a reported failure. The entry stays in memory for
-      // this process; on restart the chain resumes from the last persisted entry.
-      try { appendFileSync(auditFile, `${JSON.stringify(e)}\n`, { mode: 0o600 }); }
+      // this process (seed() preserves it); on restart the chain resumes from disk.
+      try { appendFileSync(auditFile, `${JSON.stringify(e)}\n`, { mode: 0o600 }); lastAuditStat = auditStatKey(); }
       catch (err) { console.warn(`OpenLabel: could not persist audit entry (${err instanceof Error ? err.message : String(err)})`); }
     }, () => {
       // Another process sharing this data dir (the CLI) may have appended since we
       // seeded: refresh seq/head from disk so the chain continues instead of forking.
-      this.audit.seed(readAuditEntries(auditFile));
-    });
+      // A missing/unreadable file leaves the in-memory chain untouched.
+      const k = auditStatKey();
+      if (k && k !== lastAuditStat) {
+        lastAuditStat = k;
+        this.audit.seed(readAuditEntries(auditFile));
+      }
+    }, acquireAuditLock, releaseAuditLock);
 
     // Index documents by id. When duplicate copies of one id exist, the newest valid
     // copy wins (canonical filename breaks ties), so list() and get() cannot disagree
@@ -234,7 +265,7 @@ export class DocumentStore extends EventEmitter {
       }
       // A copy whose document is missing/misshapen must not win selection (and then fail
       // index.set below, hiding an older valid copy): treat it as corrupt and move on.
-      if (!s || typeof s.id !== 'string' || !s.id || !s.document || typeof s.document !== 'object') { corrupt.add(f); continue; }
+      if (!s || typeof s.id !== 'string' || !s.id || !s.document || typeof s.document !== 'object' || Array.isArray(s.document)) { corrupt.add(f); continue; }
       const prev = found.get(s.id);
       const newer = !prev
         || (s.updatedAt ?? '') > (prev.stored.updatedAt ?? '')
@@ -352,7 +383,7 @@ export class DocumentStore extends EventEmitter {
   get(id: string): StoredDocument | undefined {
     if (!this.index.has(id)) return undefined;
     const normalize = (s: StoredDocument): StoredDocument => ({ ...s, rev: s.rev ?? s.revisions?.length ?? 0, status: s.status ?? 'draft', signatures: s.signatures ?? [] });
-    const usable = (s: StoredDocument): boolean => !!s && s.id === id && !!s.document && typeof s.document === 'object';
+    const usable = (s: StoredDocument): boolean => !!s && s.id === id && !!s.document && typeof s.document === 'object' && !Array.isArray(s.document);
     try {
       const s = JSON.parse(readFileSync(join(this.dir, documentFileName(id)), 'utf8')) as StoredDocument;
       if (usable(s)) return normalize(s);

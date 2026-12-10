@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { TEMPLATE_LIBRARY, toMm, type RenderFormat } from '@openlabel/core';
-import { api, isReloading, loadPluginContributions, readLocal, storedToken, useStore, writeLocal } from './store';
+import { api, isReloading, loadPluginContributions, printSubmit, readLocal, storedToken, useStore, writeLocal } from './store';
 import { EXPORT_FORMATS, exportDocument, importFile, saveJson } from './io';
 import { useLanguages, useT } from './i18n';
 import { loadPlugin, startPluginRuntime } from './pluginHooks';
@@ -89,6 +89,7 @@ function Designer() {
     const x0 = e.clientX;
     splitWRef.current = inspW;
     const move = (ev: PointerEvent) => {
+      if (ev.buttons === 0) { up(); return; } // released outside the window: don't stick to the mouse
       const w = Math.min(560, Math.max(260, inspW + (x0 - ev.clientX)));
       splitWRef.current = w;
       workspaceRef.current?.style.setProperty('--inspw', `${w}px`);
@@ -152,8 +153,8 @@ function Designer() {
       const st = s();
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
-      if (mod && key === 's') { e.preventDefault(); if (st.txn) return; st.set({ dialog: 'library' }); return; }
-      if (mod && key === 'p') { e.preventDefault(); if (st.txn) return; st.set({ dialog: 'print' }); return; }
+      if (mod && key === 's') { e.preventDefault(); if (st.txn || (st.dialog === 'print' && printSubmit.inFlight)) return; st.set({ dialog: 'library' }); return; }
+      if (mod && key === 'p') { e.preventDefault(); if (st.txn || (st.dialog === 'print' && printSubmit.inFlight)) return; st.set({ dialog: 'print' }); return; }
       if (typing(e.target) || st.dialog) return;
       if (mod && key === 'z' && !e.shiftKey) { e.preventDefault(); st.undo(); }
       else if (mod && (key === 'y' || (key === 'z' && e.shiftKey))) { e.preventDefault(); st.redo(); }
@@ -253,6 +254,7 @@ function ObjectWindow() {
     e.preventDefault();
     const x0 = e.clientX, y0 = e.clientY, start = pos;
     const move = (ev: PointerEvent) => {
+      if (ev.buttons === 0) { up(); return; } // released outside the window: don't stick to the mouse
       setPos({
         x: Math.min(innerWidth - 120, Math.max(8, start.x + ev.clientX - x0)),
         y: Math.min(innerHeight - 80, Math.max(8, start.y + ev.clientY - y0)),
@@ -348,15 +350,17 @@ function TopBar() {
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenu(null); };
+    // Capture phase + stopPropagation: Escape closes ONLY the menu, not also the
+    // canvas selection/tool in the designer's own (bubble-phase) handler.
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); setMenu(null); } };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const arm = () => addEventListener('pointerdown', close, { once: true });
     timer = setTimeout(arm, 0);
-    addEventListener('keydown', onKey);
+    addEventListener('keydown', onKey, true);
     return () => {
       clearTimeout(timer);
       removeEventListener('pointerdown', close);
-      removeEventListener('keydown', onKey);
+      removeEventListener('keydown', onKey, true);
     };
   }, [menu]);
 
@@ -376,7 +380,7 @@ function TopBar() {
     <header class="topbar">
       <div class="brand"><span class="brand-mark"><Icon name="logo" size={18} /></span><span class="brand-name">OpenLabel</span></div>
       <div class="menu-wrap">
-        <button class="btn ghost" onClick={() => setMenu(menu === 'file' ? null : 'file')} aria-expanded={menu === 'file'} aria-haspopup="menu"><Icon name="folder" size={15} /> {t('File')}</button>
+        <button class="btn ghost" onPointerDown={(e) => e.stopPropagation()} onClick={() => setMenu(menu === 'file' ? null : 'file')} aria-expanded={menu === 'file'} aria-haspopup="menu"><Icon name="folder" size={15} /> {t('File')}</button>
         {menu === 'file' && (
           <div class="menu" role="menu" onPointerDown={(e) => e.stopPropagation()}>
             <button role="menuitem" onClick={() => { setMenu(null); s().newDocument(); }}><Icon name="file" size={15} /> {t('New label')}</button>
@@ -421,7 +425,7 @@ function TopBar() {
       </select>
       <IconButton icon={theme === 'dark' ? 'sun' : 'moon'} label="Toggle dark mode" onClick={() => s().set({ theme: theme === 'dark' ? 'light' : 'dark', pluginTheme: null })} />
       <div class="menu-wrap">
-        <button class="btn" disabled={exporting} onClick={() => setMenu(menu === 'export' ? null : 'export')} aria-expanded={menu === 'export'} aria-haspopup="menu"><Icon name="download" size={15} /> {exporting ? 'Exporting…' : t('Export')}</button>
+        <button class="btn" disabled={exporting} onPointerDown={(e) => e.stopPropagation()} onClick={() => setMenu(menu === 'export' ? null : 'export')} aria-expanded={menu === 'export'} aria-haspopup="menu"><Icon name="download" size={15} /> {exporting ? 'Exporting…' : t('Export')}</button>
         {menu === 'export' && (
           <div class="menu right" role="menu" onPointerDown={(e) => e.stopPropagation()}>
             {EXPORT_FORMATS.map(({ format, hint }) => (
@@ -538,7 +542,7 @@ function useLiveUpdates() {
         // The stream carries only future changes: catch up on saves made while disconnected.
         void api<{ rev: number }>(`/api/documents/${encodeURIComponent(id)}`).then((r) => {
           const st = useStore.getState();
-          if (st.remote && r.rev > st.remote.rev) st.set({ staleRev: Math.max(st.staleRev ?? 0, r.rev) });
+          if (st.remote?.id === id && r.rev > st.remote.rev) st.set({ staleRev: Math.max(st.staleRev ?? 0, r.rev) });
         }).catch(() => undefined);
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -567,7 +571,7 @@ function useLiveUpdates() {
               await reader.cancel().catch(() => undefined);
               return;
             }
-            if (e.rev !== undefined && st.remote && e.rev > st.remote.rev) st.set({ staleRev: Math.max(st.staleRev ?? 0, e.rev) });
+            if (e.rev !== undefined && st.remote?.id === id && e.rev > st.remote.rev) st.set({ staleRev: Math.max(st.staleRev ?? 0, e.rev) });
           }
         }
         throw new Error('event stream closed');

@@ -4,7 +4,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export interface MonitorConfig {
   id: string;
@@ -24,14 +24,20 @@ export interface MonitorState { config: MonitorConfig; lastRun?: string; lastErr
 type Fetch = (config: MonitorConfig) => Promise<Record<string, unknown>[]>;
 type Handle = (config: MonitorConfig, rows: Record<string, unknown>[]) => Promise<void>;
 
+const SEEN_LIMIT = 20_000;
+
 export class Monitors {
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private state = new Map<string, MonitorState>();
   private seen = new Map<string, Set<string>>();
+  /** Configs to restart after a server restart (persisted alongside the seen keys). */
+  private configs = new Map<string, MonitorConfig>();
   /** Polls in flight, by monitor id: generations of one monitor never poll concurrently. */
   private busy = new Set<string>();
+  private readonly configFile: string;
 
   constructor(private file: string, private fetchRows: Fetch, private handle: Handle) {
+    this.configFile = join(dirname(file), 'monitors-config.json');
     if (existsSync(file)) {
       try {
         const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
@@ -39,6 +45,37 @@ export class Monitors {
           if (Array.isArray(keys)) this.seen.set(id, new Set(keys.filter((k): k is string => typeof k === 'string')));
         }
       } catch { /* start fresh */ }
+    }
+    if (existsSync(this.configFile)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.configFile, 'utf8')) as unknown;
+        if (Array.isArray(raw)) for (const c of raw) {
+          if (!!c && typeof c === 'object' && typeof (c as MonitorConfig).id === 'string' && typeof (c as MonitorConfig).documentId === 'string' && typeof (c as MonitorConfig).keyField === 'string') {
+            this.configs.set((c as MonitorConfig).id, c as MonitorConfig);
+          }
+        }
+      } catch { /* no saved configs */ }
+    }
+  }
+
+  private persistConfigs(): void {
+    try {
+      mkdirSync(dirname(this.configFile), { recursive: true });
+      const tmp = `${this.configFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      writeFileSync(tmp, JSON.stringify([...this.configs.values()]));
+      renameSync(tmp, this.configFile);
+    } catch { /* persistence is best-effort */ }
+  }
+
+  /** Configs persisted by earlier runs — the server restarts these on boot. */
+  savedConfigs(): MonitorConfig[] { return [...this.configs.values()]; }
+
+  /** Keep the in-memory seen set bounded like the disk copy (oldest keys drop first). */
+  private trimSeen(keys: Set<string>): void {
+    while (keys.size > SEEN_LIMIT) {
+      const oldest = keys.values().next().value;
+      if (oldest === undefined) break;
+      keys.delete(oldest);
     }
   }
 
@@ -80,11 +117,13 @@ export class Monitors {
         // new generation's state.
         const cur = this.seen.get(id) ?? new Set<string>();
         for (const k of freshKeys) cur.add(k);
+        this.trimSeen(cur);
         this.seen.set(id, cur);
         this.persist();
         return toPrint.length;
       }
       for (const k of freshKeys) keys.add(k);
+      this.trimSeen(keys);
       this.seen.set(id, keys);
       this.persist();
       st.printed += toPrint.length;
@@ -101,9 +140,11 @@ export class Monitors {
   }
 
   async start(config: MonitorConfig): Promise<MonitorState> {
-    this.stop(config.id);
+    this.stop(config.id, false);
     const st: MonitorState = { config, printed: 0, seen: this.seen.get(config.id)?.size ?? 0 };
     this.state.set(config.id, st);
+    this.configs.set(config.id, config);
+    this.persistConfigs();
     // Run the first poll now so the returned state reports what actually happened.
     const printed = await this.poll(config.id);
     st.printed = printed;
@@ -118,18 +159,20 @@ export class Monitors {
     return st;
   }
 
-  stop(id: string): boolean {
+  stop(id: string, forget = true): boolean {
     const t = this.timers.get(id);
     if (t) clearInterval(t);
     this.timers.delete(id);
+    if (forget && this.configs.delete(id)) this.persistConfigs();
     return this.state.delete(id);
   }
 
   list(): MonitorState[] { return [...this.state.values()]; }
 
   async stopAll(): Promise<void> {
-    for (const id of [...this.state.keys()]) this.stop(id);
-    for (const id of [...this.timers.keys()]) this.stop(id);
+    // Shutdown only: configs stay persisted so the next boot restarts the monitors.
+    for (const id of [...this.state.keys()]) this.stop(id, false);
+    for (const id of [...this.timers.keys()]) this.stop(id, false);
     // Drain polls in flight (a print may be running) so shutdown/restart cannot
     // complete against the old store while they finish. Bounded.
     const deadline = Date.now() + 5000;

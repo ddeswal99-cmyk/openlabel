@@ -197,7 +197,10 @@ export function Modal({ title, onClose, children, footer, wide }: { title: strin
         .filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
       if (!items.length) return;
       const first = items[0]!, last = items[items.length - 1]!;
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      // Focus outside the dialog (e.g. a click on padding left it on <body>): pull Tab
+      // back inside instead of letting it walk the page behind the modal.
+      if (!boxRef.current.contains(document.activeElement)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+      else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     };
     addEventListener('keydown', k);

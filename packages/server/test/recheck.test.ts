@@ -428,6 +428,44 @@ describe('recheck round 3', () => {
     expect(seqs).toEqual([1, 2, 3, 4]);
   });
 
+  it('loopback-admin mode rejects foreign Host headers (DNS rebinding)', async () => {
+    const app = buildServer({ dataDir: tmp() });
+    const evil = await app.inject({ method: 'GET', url: '/api/documents', headers: { host: 'evil.example' } });
+    expect(evil.statusCode).toBe(403);
+    const local = await app.inject({ method: 'GET', url: '/api/documents', headers: { host: 'localhost:3100' } });
+    expect(local.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('refused prints do not burn serial counters; a real print advances them once', async () => {
+    const dir = tmp();
+    const app = buildServer({ dataDir: dir, tokens: TOKENS as never });
+    const call = (method: 'GET' | 'POST' | 'DELETE', url: string, token: string, payload?: unknown) =>
+      app.inject({ method, url, payload: payload as never, headers: { authorization: `Bearer ${token}` } });
+    const badDoc = { ...sampleLabel(), objects: [{ id: 'b', type: 'barcode', x: 5, y: 5, width: 40, height: 15, unit: 'mm', symbology: 'ean13', data: 'ABC', name: 'Bc' }] };
+    const refused = await call('POST', '/api/print', 'o', { document: badDoc, format: 'zpl', transport: 'file', path: 'x.zpl' });
+    expect(refused.statusCode).toBe(422);
+    const readCounters = () => { try { return JSON.parse(readFileSync(join(dir, 'counters.json'), 'utf8')) as Record<string, number>; } catch { return {}; } };
+    expect(readCounters()[`doc:${badDoc.id}`] ?? 0).toBe(0);
+    const goodDoc = sampleLabel();
+    const good = await call('POST', '/api/print', 'o', { document: goodDoc, format: 'zpl', transport: 'file', path: 'x.zpl' });
+    expect(good.statusCode).toBe(200);
+    expect(readCounters()[`doc:${goodDoc.id}`] ?? 0).toBeGreaterThan(0);
+    await app.close();
+  });
+
+  it('monitor configs persist across instances and forget on stop', async () => {
+    const file = join(tmp(), 'monitors.json');
+    const m1 = new Monitors(file, async () => [], async () => undefined);
+    await m1.start({ id: 'm1', documentId: 'd', keyField: 'id', intervalSec: 30 });
+    const m2 = new Monitors(file, async () => [], async () => undefined);
+    expect(m2.savedConfigs().map((c) => c.id)).toEqual(['m1']);
+    m2.stop('m1'); // never started in m2: forget still clears the persisted config
+    const m3 = new Monitors(file, async () => [], async () => undefined);
+    expect(m3.savedConfigs()).toEqual([]);
+    await m1.stopAll();
+  });
+
   it('a misshapen newest duplicate does not hide the older valid copy', () => {
     const dir = tmp();
     const store = new DocumentStore(dir);

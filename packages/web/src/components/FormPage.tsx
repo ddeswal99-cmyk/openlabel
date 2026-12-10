@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { defaultValues, recordFromForm, validateForm, type FormValues, type LabelDocument, type RenderOptions } from '@openlabel/core';
 import { ApiError, api, readLocal } from '../store';
 import { loadQzSettings, printViaQz } from '../qz';
@@ -37,8 +37,10 @@ export function FormPage({ id }: { id: string }) {
   const [needPassword, setNeedPassword] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const printSeq = useRef(0);
 
   useEffect(() => {
+    printSeq.current++; // invalidate any print still in flight for the previous document
     let live = true;
     // A new id must not present (or print) the previous document/values while loading.
     setDoc(null); setStatus(''); setValues({}); setErrors({}); setMessage(null); setLoadError(''); setPassword(''); setNeedPassword(false); setBusy(false);
@@ -92,6 +94,8 @@ export function FormPage({ id }: { id: string }) {
 
   const print = async () => {
     if (busy) return;
+    const seq = ++printSeq.current;
+    const live = () => printSeq.current === seq;
     const errs = validateForm(form!, values);
     setErrors(Object.fromEntries(errs.map((e) => [e.field, e.message])));
     if (errs.length) { setMessage({ ok: false, text: 'Please fix the highlighted fields.' }); return; }
@@ -104,18 +108,19 @@ export function FormPage({ id }: { id: string }) {
           doc: doc!, format: fmt, printer: String(cfg.printer || ''), copies, dpi: Number(cfg.dpi ?? 203),
           records: [record], settings: loadQzSettings(),
         });
-        setMessage({ ok: true, text: `Printed ${res.labels} label(s) → QZ Tray: ${res.printer}` });
+        if (live()) setMessage({ ok: true, text: `Printed ${res.labels} label(s) → QZ Tray: ${res.printer}` });
         return;
       }
       const job = await api<{ labels: number; target?: string; pluginDrift?: string[] }>('/api/print', {
         documentId: id, formValues: values, copies, format: cfg.format ?? 'zpl', dpi: cfg.dpi ?? 203, printPassword: password || undefined,
         failover: [{ transport, host: cfg.host || undefined, port: cfg.port || undefined, name: cfg.printer || undefined, path: cfg.path || undefined }],
       });
-      setMessage({ ok: true, text: `Printed ${job.labels} label(s) → ${job.target ?? transport}${job.pluginDrift?.length ? `. Warning — plugins changed since approval: ${job.pluginDrift.join('; ')}` : ''}` });
+      if (live()) setMessage({ ok: true, text: `Printed ${job.labels} label(s) → ${job.target ?? transport}${job.pluginDrift?.length ? `. Warning — plugins changed since approval: ${job.pluginDrift.join('; ')}` : ''}` });
     } catch (e) {
+      if (!live()) return;
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); setMessage({ ok: false, text: password ? 'Wrong print password.' : 'This label needs its print password.' }); }
       else setMessage({ ok: false, text: (e as Error).message });
-    } finally { setBusy(false); }
+    } finally { if (live()) setBusy(false); }
   };
 
   return (

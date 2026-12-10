@@ -52,7 +52,7 @@ export async function embedExternalResources(svg: string): Promise<string> {
   for (const href of hrefs) {
     if (/^data:/i.test(href)) continue;
     let res: Response;
-    try { res = await fetch(href); }
+    try { res = await fetch(href, { signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(20_000) : undefined }); }
     catch (e) { throw new Error(`Could not embed image ${href} in the export (${e instanceof Error ? e.message : String(e)}). Embed the image in the label instead.`); }
     if (!res.ok) throw new Error(`Could not embed image ${href} in the export (HTTP ${res.status}). Embed the image in the label instead.`);
     const bytes = new Uint8Array(await res.arrayBuffer());
@@ -155,11 +155,17 @@ export async function buildPrinterBytes(
 ): Promise<Uint8Array> {
   await assertDrawable(doc, record, records);
   const fn = format === 'zpl' ? toZPL : format === 'epl' ? toEPL : format === 'tspl2' ? toTSPL2 : toTSPL;
-  const gaps = printerLanguageGaps(doc, format, { record, records, dpi });
+  // Size native barcodes like the canvas draws them (same as the server's renderText);
+  // the fits also feed the gaps' box-overflow refusal.
+  const renderer = await loadRenderer();
+  const barcodeFits = renderer.barcodeFits(doc, { record, records, dpi });
+  const gaps = printerLanguageGaps(doc, format, { record, records, dpi, barcodeFits });
   if (gaps.length) throw new Error(`${gaps.join('; ')}. Use PDF or PNG.`);
+  // Same encodability gate as the server's renderText: invalid barcode data must
+  // refuse here too instead of shipping a native command the printer cannot encode.
+  const badBarcodes = renderer.barcodeErrors(doc, { record, records, dpi });
+  if (badBarcodes.length) throw new Error(badBarcodes.join('; '));
   const bitmaps = await buildBrowserBitmaps(doc, format, record, records, dpi, bitmapCache);
-  // Size native barcodes like the canvas draws them (same as the server's renderText).
-  const barcodeFits = (await loadRenderer()).barcodeFits(doc, { record, records, dpi });
   const text = fn(doc, { record, records, dpi, bitmaps, copies, barcodeFits });
   // EPL/TSPL text is a byte-string and may carry raw bitmap bytes: send the exact bytes.
   return format === 'zpl' ? new TextEncoder().encode(text) : printerBytes(text);

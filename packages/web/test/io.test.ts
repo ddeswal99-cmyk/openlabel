@@ -16,7 +16,7 @@ describe('embedExternalResources (raster export self-containment)', () => {
     vi.stubGlobal('fetch', fetchFn);
     const svg = '<svg><image href="https://example.com/logo.png" x="1"/></svg>';
     const out = await embedExternalResources(svg);
-    expect(fetchFn).toHaveBeenCalledWith('https://example.com/logo.png');
+    expect(fetchFn).toHaveBeenCalledWith('https://example.com/logo.png', expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(out).toContain('href="data:image/png;base64,AQID"');
     expect(out).not.toContain('example.com');
   });

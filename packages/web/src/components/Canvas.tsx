@@ -342,6 +342,11 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     if (pend && g && (g.kind === 'move' || g.kind === 'resize')) { applyDrag(g, pend.p, pend.mods); dragAppliedRef.current = true; }
   };
 
+  /** Capture can throw for a pointer the browser doesn't consider active (synthetic pens, some headless setups): the gesture must still start — events keep bubbling to the host. */
+  const capturePointer = (e: PointerEvent) => {
+    try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* fall back to bubbling */ }
+  };
+
   const onObjectDown = (e: PointerEvent, o: LabelObject) => {
     if (gestureRef.current) return; // a second pointer must not hijack the running gesture
     if (spaceRef.current || tool !== 'select' || e.button !== 0) return; // let pan see it
@@ -355,7 +360,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     if (!movable.length) return;
     const p = toPage(e);
     s.begin();
-    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    capturePointer(e);
     dragAppliedRef.current = false;
     setGesture({ kind: 'move', pid: e.pointerId, x0: p.x, y0: p.y, start: Object.fromEntries(movable.map((m) => [m.id, { x: mmOf(m.x, m.unit), y: mmOf(m.y, m.unit), w: mmOf(m.width, m.unit), h: mmOf(m.height, m.unit) }])) });
   };
@@ -363,10 +368,13 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const onHandleDown = (e: PointerEvent, o: LabelObject, handle: Handle) => {
     if (gestureRef.current) return; // a second pointer must not hijack the running gesture
     if (spaceRef.current) return; // pan instead
+    // Like onObjectDown: only primary-button drags with the select tool resize;
+    // anything else falls through (pan / object placement).
+    if (e.button !== 0 || tool !== 'select') return;
     e.stopPropagation();
     const p = toPage(e);
     st().begin();
-    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    capturePointer(e);
     dragAppliedRef.current = false;
     setGesture({ kind: 'resize', pid: e.pointerId, id: o.id, handle, x0: p.x, y0: p.y, box: { x: mmOf(o.x, o.unit), y: mmOf(o.y, o.unit), w: mmOf(o.width, o.unit), h: mmOf(o.height, o.unit) } });
   };
@@ -377,13 +385,13 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       const scroller = scrollRef.current;
       if (!scroller) return;
       e.preventDefault();
-      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+      capturePointer(e);
       setGesture({ kind: 'pan', pid: e.pointerId, x0: e.clientX, y0: e.clientY, sl: scroller.scrollLeft, st: scroller.scrollTop });
       return;
     }
     if (e.button !== 0) return;
     const p = toPage(e);
-    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    capturePointer(e);
     if (tool !== 'select') { setGesture({ kind: 'create', pid: e.pointerId, tool, x0: p.x, y0: p.y, x1: p.x, y1: p.y }); return; }
     if (!e.shiftKey) st().select(null);
     setGesture({ kind: 'marquee', pid: e.pointerId, x0: p.x, y0: p.y, x1: p.x, y1: p.y });
@@ -498,12 +506,16 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       const g = gestureRef.current;
-      if (!g || (g.kind !== 'move' && g.kind !== 'resize')) return;
+      if (!g) return;
+      // Consume Escape for EVERY gesture kind: move/resize roll back the transaction;
+      // create/marquee/pan simply end (nothing was committed yet — releasing the
+      // pointer afterwards must not create/select).
       e.stopPropagation();
       e.preventDefault();
       cancelPending();
       setGuides({});
-      st().cancelTxn();
+      if (g.kind === 'move' || g.kind === 'resize') st().cancelTxn();
+      dragAppliedRef.current = false;
       setGesture(null);
     };
     const onCancelEvent = () => {
@@ -555,8 +567,8 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     items.push(
       { label: 'Edit properties…', icon: 'design', onClick: () => s.set({ editorFor: o.id }) },
       { separator: true },
-      { label: 'Duplicate', icon: 'copy', shortcut: 'Ctrl+D', disabled: !selIds.length, onClick: () => s.duplicateSelected() },
-      { label: 'Copy', shortcut: 'Ctrl+C', disabled: !selIds.length, onClick: () => s.copy() },
+      { label: 'Duplicate', icon: 'copy', shortcut: 'Ctrl+D', disabled: !selIds.length, onClick: () => { s.select(selIds); s.duplicateSelected(); } },
+      { label: 'Copy', shortcut: 'Ctrl+C', disabled: !selIds.length, onClick: () => { s.select(selIds); s.copy(); } },
       { separator: true },
       { label: 'Bring forward', icon: 'up', onClick: () => s.reorder(o.id, 'up') },
       { label: 'Send backward', icon: 'down', onClick: () => s.reorder(o.id, 'down') },
@@ -566,12 +578,12 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     if (multi) {
       items.push(
         { separator: true },
-        { label: `Align ${selIds.length} objects: left`, onClick: () => s.align('left') },
-        { label: 'Align centre horizontally', onClick: () => s.align('hcenter') },
-        { label: 'Align right', onClick: () => s.align('right') },
-        { label: 'Align top', onClick: () => s.align('top') },
-        { label: 'Align centre vertically', onClick: () => s.align('vcenter') },
-        { label: 'Align bottom', onClick: () => s.align('bottom') },
+        { label: `Align ${selIds.length} objects: left`, onClick: () => { s.select(selIds); s.align('left'); } },
+        { label: 'Align centre horizontally', onClick: () => { s.select(selIds); s.align('hcenter'); } },
+        { label: 'Align right', onClick: () => { s.select(selIds); s.align('right'); } },
+        { label: 'Align top', onClick: () => { s.select(selIds); s.align('top'); } },
+        { label: 'Align centre vertically', onClick: () => { s.select(selIds); s.align('vcenter'); } },
+        { label: 'Align bottom', onClick: () => { s.select(selIds); s.align('bottom'); } },
       );
     }
     items.push(
@@ -583,7 +595,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
         onClick: () => s.updateObject(o.id, { visible: o.visible === false ? undefined : false }),
       },
       { separator: true },
-      { label: multi ? `Delete ${selIds.length} objects` : 'Delete', icon: 'trash', shortcut: 'Del', danger: true, disabled: allLocked, onClick: () => s.removeSelected() },
+      { label: multi ? `Delete ${selIds.length} objects` : 'Delete', icon: 'trash', shortcut: 'Del', danger: true, disabled: allLocked, onClick: () => { s.select(selIds); s.removeSelected(); } },
     );
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };

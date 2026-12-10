@@ -19,7 +19,9 @@ async function call<T>(base: string, token: string | undefined, path: string, bo
     signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
-  return res.json() as Promise<T>;
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > 50 * 1024 * 1024) throw new Error(`${path}: response exceeds 50 MB`);
+  return JSON.parse(new TextDecoder().decode(buf)) as T;
 }
 
 const statusRank = (s?: string): number => (s === 'approved' ? 3 : s === 'review' ? 2 : s === 'retired' ? 1 : 0);

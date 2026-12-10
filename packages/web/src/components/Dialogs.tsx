@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, sheetGrid, type LabelDocument, type StockPreset } from '@openlabel/core';
-import { ApiError, api, readLocal, reloadApp, removeLocal, repairMargins, storedToken, useStore, writeLocal } from '../store';
+import { ApiError, api, printSubmit, readLocal, reloadApp, removeLocal, repairMargins, storedToken, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
 import { disconnectQz, getQzPrinterStatus, launchQzTray, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
@@ -97,6 +97,9 @@ export function WizardDialog() {
       <button class="btn primary" disabled={creating} onClick={() => void create()}>{t('Create')}</button>
     </>}>
       <div class="wizard">
+        {/* Disabled while creating: the create closure captured the selections at click
+            time, so changing them mid-fetch must not silently create the old choice. */}
+        <fieldset disabled={creating} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: 'contents' }}>
         <div>
           <h3>1 · {t('Label stock')}</h3>
           <input type="search" placeholder={t('Search…')} value={query} onInput={(e) => setQuery((e.target as HTMLInputElement).value)} aria-label={t('Search…')} />
@@ -149,6 +152,7 @@ export function WizardDialog() {
             ))}
           </div>
         </div>
+        </fieldset>
       </div>
       <div class="wizard-preview" aria-live="polite">
         {preview ? (() => {
@@ -210,11 +214,14 @@ export function PrintDialog() {
   const [needPassword, setNeedPassword] = useState(false);
   const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
   const checkSeq = useRef(0);
+  const launchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => { if (launchTimer.current) clearTimeout(launchTimer.current); }, []);
   const [qzSettings, setQzSettings] = useState<QzSettings>(() => loadQzSettings());
   const [qzPrinters, setQzPrinters] = useState<string[]>([]);
   const [qzStatus, setQzStatus] = useState('Not connected');
   const [qzBusy, setQzBusy] = useState(false);
   const updQz = (p: Partial<QzSettings>) => {
+    checkSeq.current++; // QZ settings edits invalidate an in-flight status answer, like cfg edits
     setQzSettings((prev) => { const next = { ...prev, ...p }; saveQzSettings(next); return next; });
   };
   // Any config edit invalidates an in-flight printer check (its answer names the old host/port).
@@ -288,6 +295,7 @@ export function PrintDialog() {
   const submitQz = async () => {
     if (busy) return;
     setBusy(true);
+    printSubmit.inFlight = true;
     writeLocal('openlabel:print', JSON.stringify(cfg));
     const st = s();
     try {
@@ -308,13 +316,14 @@ export function PrintDialog() {
     } catch (e) {
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); st.toast('This label needs its print password', 'error'); }
       else st.toast(`Print failed: ${(e as Error).message}`, 'error');
-    } finally { setBusy(false); }
+    } finally { setBusy(false); printSubmit.inFlight = false; }
   };
 
   const submit = async () => {
     if (busy) return;
     if (active === 'qz') return submitQz();
     setBusy(true);
+    printSubmit.inFlight = true;
     writeLocal('openlabel:print', JSON.stringify(cfg));
     const st = s();
     const failover = [
@@ -337,7 +346,7 @@ export function PrintDialog() {
     } catch (e) {
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); st.toast(password ? 'Wrong print password' : 'This label needs its print password', 'error'); }
       else st.toast(`Print failed: ${(e as Error).message}`, 'error');
-    } finally { setBusy(false); }
+    } finally { setBusy(false); printSubmit.inFlight = false; }
   };
 
   // Closing while a job runs does not cancel it (the request continues), and a reopened
@@ -409,11 +418,11 @@ export function PrintDialog() {
             </Field>
           </div>
           <div class="btn-row">
-            <button class="btn small" disabled={qzBusy} onClick={() => void connectQz()}>{qzBusy ? 'Connecting…' : 'Connect to QZ Tray'}</button>
-            <button class="btn small" disabled={qzBusy} onClick={() => { launchQzTray(); setQzStatus('Launching QZ Tray…'); setTimeout(() => void connectQz(), 1500); }}>Launch QZ Tray</button>
-            <button class="btn small" disabled={qzBusy} onClick={async () => { if (qzBusy) return; setQzBusy(true); try { await disconnectQz(); setQzPrinters([]); setQzStatus('Disconnected'); } finally { setQzBusy(false); } }}>Disconnect</button>
-            <button class="btn small" disabled={qzBusy} onClick={async () => {
-              if (qzBusy) return;
+            <button class="btn small" disabled={qzBusy || busy} onClick={() => void connectQz()}>{qzBusy ? 'Connecting…' : 'Connect to QZ Tray'}</button>
+            <button class="btn small" disabled={qzBusy || busy} onClick={() => { launchQzTray(); setQzStatus('Launching QZ Tray…'); if (launchTimer.current) clearTimeout(launchTimer.current); launchTimer.current = setTimeout(() => void connectQz(), 1500); }}>Launch QZ Tray</button>
+            <button class="btn small" disabled={qzBusy || busy} onClick={async () => { if (qzBusy || busy) return; if (launchTimer.current) clearTimeout(launchTimer.current); setQzBusy(true); try { await disconnectQz(); setQzPrinters([]); setQzStatus('Disconnected'); } finally { setQzBusy(false); } }}>Disconnect</button>
+            <button class="btn small" disabled={qzBusy || busy} onClick={async () => {
+              if (qzBusy || busy) return;
               setQzBusy(true);
               try {
                 const name = await qzTestPrint(qzSettings, cfg.printer);
@@ -425,8 +434,8 @@ export function PrintDialog() {
               catch (e) { s().toast(`Test failed: ${(e as Error).message}`, 'error'); }
               finally { setQzBusy(false); }
             }}>Print test label</button>
-            <button class="btn small" disabled={qzBusy} onClick={async () => {
-              if (qzBusy) return;
+            <button class="btn small" disabled={qzBusy || busy} onClick={async () => {
+              if (qzBusy || busy) return;
               const seq = ++checkSeq.current;
               setQzBusy(true);
               setCheck(null);
@@ -552,10 +561,13 @@ export function LibraryDialog() {
       // while the save was in flight: only the exact document that was saved may be
       // marked clean / pointed at the new revision — never whatever is open now.
       const live = s();
-      if (live.doc.id === st.doc.id) {
+      if (live.doc === st.doc) {
         live.set({ remote: { id: st.doc.id, rev: r.rev }, staleRev: null });
-        if (live.doc === st.doc) live.markSaved();
+        live.markSaved();
       }
+      // Otherwise the open document changed (or was edited) during the save: leave its
+      // revision baseline alone — the next save re-learns the current server rev and
+      // conflicts properly instead of overwriting an intervening save.
       setConflict(null);
       s().toast(`Saved to library (revision ${r.rev})${r.status !== 'draft' ? ` · ${r.status}` : ''}`, 'success');
       void load();
@@ -595,7 +607,8 @@ export function LibraryDialog() {
       s().toast(`Signed: ${target.action}`, 'success');
       setSigning(null); setReason('');
       await load();
-      if (openRef.current === target.id) setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(target.id)}`)).signatures);
+      const freshSigs = (await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(target.id)}`)).signatures;
+      if (openRef.current === target.id) setSigs(freshSigs); // re-checked after the await: the user may have expanded another doc meanwhile
     } catch (e) { s().toast((e as Error).message, 'error'); }
     finally { setSignBusy(false); }
   };
@@ -741,7 +754,13 @@ export function PluginsDialog() {
   const [restarting, setRestarting] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const close = () => { if (!restarting) s().set({ dialog: null }); };
-  const load = () => api<PluginsState>('/api/plugins').then((r) => { setState(r); setError(''); }).catch((e) => setError((e as Error).message));
+  const loadSeq = useRef(0);
+  const load = () => {
+    const seq = ++loadSeq.current;
+    return api<PluginsState>('/api/plugins')
+      .then((r) => { if (loadSeq.current === seq) { setState(r); setError(''); } })
+      .catch((e) => { if (loadSeq.current === seq) setError((e as Error).message); });
+  };
   useEffect(() => { void load(); }, []);
 
   const install = async (name: string, content: string, replaceExisting = false) => {
@@ -777,7 +796,9 @@ export function PluginsDialog() {
       const before = await fetch('/health', { cache: 'no-store' }).then((r) => r.json() as Promise<{ boot?: string }>).catch(() => ({ boot: undefined }));
       await api('/api/server/restart', {});
       await waitForRestart(before.boot);
-      reloadApp();
+      // reloadApp refuses (and toasts) when the autosave flush fails: unblock the dialog
+      // instead of leaving it in "Restarting…" with every close path disabled.
+      if (!reloadApp()) setRestarting(false);
     } catch (e) {
       setRestarting(false);
       s().toast(`Restart failed: ${(e as Error).message}`, 'error');

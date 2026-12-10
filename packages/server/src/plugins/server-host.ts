@@ -246,7 +246,9 @@ export class ServerPluginHost {
         // (/x/:id → /x/:orderId) or a trailing slash is the SAME route to the router,
         // so re-registering either must override rather than fail the mount as a duplicate.
         const routeKey = (r: PluginRoute): string => {
-          const p = (r.path.replace(/\/+$/, '') || '/').split('/').map((s) => (s.startsWith(':') ? ':' : s)).join('/');
+          // Only PLAIN params merge (/x/:id ≡ /x/:orderId): a regex-constrained param
+          // (/x/:id(\d+)) coexists with the plain one in find-my-way and must not merge.
+          const p = (r.path.replace(/\/+$/, '') || '/').split('/').map((s) => (/^:[A-Za-z0-9_]+$/.test(s) ? ':' : s)).join('/');
           return `${r.method} ${p}`;
         };
         for (const batch of routeBatches.values()) {
