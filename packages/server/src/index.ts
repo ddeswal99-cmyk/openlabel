@@ -22,9 +22,10 @@ import { Connections } from './db.js';
 import { Mailer, mailConfigFromEnv, type MailConfig } from './mail.js';
 import { Monitors, type MonitorConfig } from './monitors.js';
 import { syncDocuments } from './sync.js';
-import { PluginError, PluginManager } from './plugins/manager.js';
+import { PluginError, PluginManager, type InstallCandidate } from './plugins/manager.js';
+import { PolicyError } from './plugins/policy.js';
 import { PluginRouteTable } from './plugins/dispatcher.js';
-import { pluginDrift, PLUGIN_API_VERSION } from '@openlabel/plugin-api';
+import { compareVersions, parseVersion, pluginDrift, PLUGIN_API_VERSION } from '@openlabel/plugin-api';
 import { ConfigError, HostEventBus, ServiceRegistry } from './plugins/server-host.js';
 import { FEATURE_KEYS, UserError, UserStore, noPluginContributions, toPublicUser as toPublic, type FeatureKey, type PublicUser, type SignupMode } from './users.js';
 
@@ -166,7 +167,8 @@ export function buildServer(options: ServerOptions = {}) {
     return out;
   };
   const setSessionCookie = (req: FastifyRequest, reply: FastifyReply, token: string) => {
-    const secure = req.protocol === 'https' ? '; Secure' : '';
+    // Behind a TLS-terminating proxy the request arrives as http: OPENLABEL_SECURE_COOKIES=1 forces Secure.
+    const secure = req.protocol === 'https' || process.env.OPENLABEL_SECURE_COOKIES === '1' ? '; Secure' : '';
     reply.header('set-cookie', `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secure}`);
   };
   const clearSessionCookie = (reply: FastifyReply) => {
@@ -179,7 +181,10 @@ export function buildServer(options: ServerOptions = {}) {
   const fontsDir = join(dataDir, 'fonts');
   mkdirSync(fontsDir, { recursive: true });
   addFontDir(fontsDir);
-  const loadOpts = { sandbox: dataDir, allowHosts: options.allowHosts ?? [], sql: (c: string, q: string) => connections.select(c, q) };
+  // File data sources may read the data directory, but never the server's own state in it
+  // (accounts and sessions, plugin code/secrets, stored documents, logs, counters, monitors).
+  const PRIVATE_DATA = /^(users\.json|counters\.json|deleted\.json|monitors[^/]*\.json|[^/]*\.jsonl|[^/]*\.lock|[^/]*\.tmp)$|^(plugins|plugin-data|documents|fonts|templates)(\/|$)|^\./;
+  const loadOpts = { sandbox: dataDir, sandboxDeny: (rel: string) => PRIVATE_DATA.test(rel), allowHosts: options.allowHosts ?? [], sql: (c: string, q: string) => connections.select(c, q) };
   const plugins = new PluginManager(dataDir, { version: OPENLABEL_VERSION, apiVersion: PLUGIN_API_VERSION }, options.plugins ?? process.env.OPENLABEL_PLUGINS !== 'off');
   /** Changes on every (re)start: lets a browser tell that an in-process restart finished. */
   const bootId = randomBytes(6).toString('hex');
@@ -296,6 +301,20 @@ export function buildServer(options: ServerOptions = {}) {
     if (!req.account || req.account.role === 'admin') return;
     if (!req.account.features[feature]) throw new HttpError(403, `The '${feature}' feature is disabled for your account`, 'FEATURE_DISABLED');
   };
+  /** Print destinations and the feature each one needs (on top of `printing`). */
+  const TRANSPORT_FEATURE: Record<string, FeatureKey> = { tcp: 'printNetwork', cups: 'printSystem', windows: 'printSystem', file: 'printFile', download: 'printDownload' };
+  const TRANSPORT_NAME: Record<string, string> = { tcp: 'network printers', cups: 'system printers', windows: 'system printers', file: 'saving print files on the server', download: 'downloading print files' };
+  const hasFeature = (req: FastifyRequest, feature: FeatureKey): boolean => !req.account || req.account.role === 'admin' || !!req.account.features[feature];
+  const needTransport = (req: FastifyRequest, transport: string) => {
+    const f = TRANSPORT_FEATURE[transport];
+    if (f && !hasFeature(req, f)) throw new HttpError(403, `Printing to ${TRANSPORT_NAME[transport]} is disabled for your account`, 'FEATURE_DISABLED');
+  };
+  /** Whether the caller may use one plugin: the plugins feature plus the account's plugin allow-list. */
+  const pluginAllowed = (req: FastifyRequest, pluginId: string): boolean => {
+    if (!req.account || req.account.role === 'admin') return true;
+    if (!req.account.features.plugins) return false;
+    return !req.account.pluginAllow || req.account.pluginAllow.includes(pluginId);
+  };
   const userError = (e: unknown): never => {
     if (e instanceof UserError) throw new HttpError(e.statusCode, e.message, e.code);
     throw e;
@@ -410,7 +429,8 @@ export function buildServer(options: ServerOptions = {}) {
   app.get('/api/users', async (req) => {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
     need(req, 'admin');
-    return { users: userStore.list(), settings: { signupMode: userStore.signupMode }, features: FEATURE_KEYS };
+    // Installed plugins, so per-user plugin allow-lists can be picked from them.
+    return { users: userStore.list(), settings: { signupMode: userStore.signupMode }, features: FEATURE_KEYS, plugins: plugins.list().map(({ id, displayName, version }) => ({ id, displayName, version })) };
   });
   app.post('/api/users', async (req) => {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
@@ -427,7 +447,7 @@ export function buildServer(options: ServerOptions = {}) {
     const { id } = req.params as { id: string };
     const target = userStore.byId(id);
     if (!target) throw new HttpError(404, 'User not found');
-    const body = req.body as { role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown };
+    const body = req.body as { role?: unknown; status?: unknown; features?: unknown; pluginAllow?: unknown; displayName?: unknown; email?: unknown };
     // Self-lockout guards: an admin must not demote/disable their own account (the store
     // separately refuses to strand the server without an active administrator).
     if (req.account && req.account.id === id) {
@@ -569,30 +589,71 @@ export function buildServer(options: ServerOptions = {}) {
   };
   const usedPluginIds = (doc: LabelDocument) => [...new Set([...Object.keys(doc.requires ?? {}), ...referencedPlugins(doc)])];
 
+  const PRINT_MIME: Record<string, string> = { zpl: 'application/octet-stream', epl: 'application/octet-stream', tspl: 'application/octet-stream', tspl2: 'application/octet-stream', pdf: 'application/pdf', png: 'image/png' };
+  /** A download's files: a safe base name with the format's extension, numbered per PNG image. */
+  const downloadFiles = (parts: Buffer[], format: string, path: string | undefined, docName: string) => {
+    const leaf = (path ?? '').split(/[\\/]/).pop() ?? '';
+    const base = (leaf.replace(/\.[^.]*$/, '') || docName || 'label').replace(/[^\w.-]+/g, '-').replace(/^[-.]+/, '').slice(0, 80) || 'label';
+    return parts.map((b, i) => ({ name: `${base}${parts.length > 1 ? `-${i + 1}` : ''}.${format}`, mime: PRINT_MIME[format] ?? 'application/octet-stream', data: b.toString('base64') }));
+  };
+
   /** `reprint` replays a stored job: same records, serial start and clock, no beforePrint rerun. */
-  const doPrint = async (body: PrintBody, user?: string, reprint?: { index: number; now: Date; plugins?: PrintJobRecord['plugins'] }) => {
-    const doc = docFrom(body);
+  /** Approval and print-password gates, judged on the STORED copy so an edited inline copy cannot bypass them. */
+  const guardOutput = (doc: LabelDocument, printPassword: string | undefined, user: string | undefined) => {
     const stored = store.get(doc.id);
-    // Security and approval are judged on the STORED copy, so an edited inline copy cannot bypass them.
     const guard = stored?.document ?? doc;
     if (options.requireApproval) {
       if (!stored || stored.status !== 'approved') throw new HttpError(403, `Document '${doc.name}' is not approved for printing`, 'NOT_APPROVED');
       if (hashDocument(stored.document) !== hashDocument(doc)) throw new HttpError(403, 'The document differs from the approved version', 'NOT_APPROVED');
     }
-    if (guard.security?.printPassword && !(body.printPassword && verifyPassword(body.printPassword, guard.security.printPassword))) {
+    if (guard.security?.printPassword && !(printPassword && verifyPassword(printPassword, guard.security.printPassword))) {
       store.auditLog().record({ user, action: 'print-denied', documentId: doc.id, detail: 'wrong or missing print password' });
       throw new HttpError(401, 'This label is protected: a print password is required', 'PRINT_PASSWORD');
     }
+    return stored;
+  };
+  /** Plugins a label uses must be usable by the caller (plugins feature + allow-list) to render or print it server-side. */
+  const needPluginsFor = (req: FastifyRequest | undefined, doc: LabelDocument) => {
+    if (!req) return;
+    const denied = usedPluginIds(doc).filter((id) => !pluginAllowed(req, id));
+    if (denied.length) throw new HttpError(403, `This label uses plugins that are not enabled for your account: ${denied.join(', ')}`, 'PLUGIN_NOT_ALLOWED');
+  };
+  const MAX_PRINT_RECORDS = Math.max(1, Number(process.env.OPENLABEL_MAX_PRINT_RECORDS) || 10_000);
+  /** Renders are reachable by every role: bounded so one request cannot occupy the server for minutes. */
+  const MAX_RENDER_RECORDS = 1000;
+  const MAX_RENDER_LABELS = 10_000;
+  /** Largest download answered inline (base64 in JSON); bigger jobs belong on a printer or the server. */
+  const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+
+  const doPrint = async (body: PrintBody, user?: string, reprint?: { index: number; now: Date; plugins?: PrintJobRecord['plugins']; fromDataSource?: boolean }, opts: { req?: FastifyRequest; download?: boolean } = {}) => {
+    const doc = docFrom(body);
+    needPluginsFor(opts.req, doc);
+    const stored = guardOutput(doc, body.printPassword, user);
     const format = body.format ?? 'zpl';
     if (!PRINT_FORMATS.has(format)) throw new HttpError(400, `Unsupported print format: ${format}`);
-    const transports = ['tcp', 'cups', 'windows', 'file'];
+    // `download` only exists for an interactive request that can receive the bytes.
+    const transports = ['tcp', 'cups', 'windows', 'file', ...(opts.download ? ['download'] : [])];
     if (body.transport !== undefined && !transports.includes(body.transport)) throw new HttpError(400, `transport must be one of ${transports.join(', ')}`);
     if (body.failover !== undefined) {
       if (!Array.isArray(body.failover) || !body.failover.every((t) => isRecord(t) && transports.includes(t.transport as string))) {
         throw new HttpError(400, `failover must be a list of printer targets with transport ${transports.join(', ')}`);
       }
     }
+    const wanted = body.failover?.length ? body.failover.map((t) => t.transport) : [body.transport ?? 'file'];
+    // A download is the job itself, not a printer: it cannot be one of several failover targets.
+    if (wanted.includes('download') && wanted.length > 1) throw new HttpError(400, 'A download cannot be combined with other printer targets');
+    // Every destination the job may reach (failover included) must be allowed for the caller.
+    if (opts.req) for (const tr of wanted) needTransport(opts.req, tr);
+    // Side-effecting automations (SQL writes, e-mail, webhooks) run only as an author saved them:
+    // below the designer role, an inline label brings no automations of its own (the stored
+    // copy's apply), and SQL actions need the data right.
+    const autoDoc: LabelDocument = opts.req && !hasPermission(opts.req.role, 'designer')
+      ? { ...doc, automations: stored?.document.automations } : doc;
+    if (opts.req && !hasFeature(opts.req, 'data') && (autoDoc.automations ?? []).some((au) => au.actions.some((x) => x.type === 'sql'))) {
+      throw new HttpError(403, 'This label runs SQL automations, which need the data feature', 'FEATURE_DISABLED');
+    }
     const first = await recordsFor(doc, body);
+    if (first.length > MAX_PRINT_RECORDS) throw new HttpError(413, `Too many records in one job (${first.length}; the limit is ${MAX_PRINT_RECORDS})`, 'TOO_MANY_RECORDS');
     // A reprint's records already went through beforePrint (computed fields are stored).
     const records = reprint ? first : first.map((r, i) => runBeforePrint(doc, r, i));
     const transport = body.transport ?? 'file';
@@ -610,6 +671,7 @@ export function buildServer(options: ServerOptions = {}) {
     if (!validPort(body.port) || (body.failover ?? []).some((t) => !validPort(t.port))) throw new HttpError(400, 'port must be an integer from 1 to 65535');
     pluginEvents.emit('print:before', { documentId: doc.id, format, records: records.length, user });
     let job: PrintJobRecord;
+    let output: Buffer[] | undefined;
     try {
       job = await printLabel(doc, format, {
         transport, host: body.host, port: body.port, printer: body.printer,
@@ -620,6 +682,12 @@ export function buildServer(options: ServerOptions = {}) {
         index: reprint?.index,
         allocateIndex: reprint ? undefined : () => counterStart(doc, records.length),
         now: reprint?.now,
+        onOutput: opts.download ? (parts) => {
+          // Refused before the job is recorded (no history, audit or automations for it).
+          const size = parts.reduce((n, b) => n + b.length, 0);
+          if (size > MAX_DOWNLOAD_BYTES) throw Object.assign(new Error(`The print file would be ${Math.round(size / 1048576)} MB; downloads are limited to ${MAX_DOWNLOAD_BYTES / 1048576} MB. Print fewer records or save it on the server.`), { code: 'PRINT_REFUSED' });
+          output = parts;
+        } : undefined,
       });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -627,7 +695,7 @@ export function buildServer(options: ServerOptions = {}) {
       // Client-caused refusals (bad document/target) are 422s, not printer outages:
       // no onError automations, alert mail or plugin failure events for a bad request.
       if (isPrintRefusal(e)) throw new HttpError(422, message);
-      for (const a of pendingActions(doc, 'onError', records[0] ?? {})) await runAction(doc, a, { ...(records[0] ?? {}), error: message }, user);
+      for (const a of pendingActions(autoDoc, 'onError', records[0] ?? {})) await runAction(autoDoc, a, { ...(records[0] ?? {}), error: message }, user);
       if (alertEmail && mailer.enabled) {
         void mailer.send({ to: alertEmail, subject: `OpenLabel print failed: ${doc.name}`, text: `${message}\n\nDocument: ${doc.id}\nUser: ${user ?? 'unknown'}` }).catch(() => undefined);
       }
@@ -635,20 +703,27 @@ export function buildServer(options: ServerOptions = {}) {
       throw new HttpError(502, message);
     }
     job.plugins = pluginsFor(doc);
+    if (user) job.user = user;
+    if (opts.req?.account) job.userId = opts.req.account.id;
+    if (body.allRecords || reprint?.fromDataSource) job.fromDataSource = true;
     store.printHistory().add(job);
     pluginEvents.emit('print:after', { documentId: doc.id, jobId: job.id, labels: job.labels, format, target: job.target, user, reprint: !!reprint });
     store.auditLog().record({ user, action: 'print', documentId: doc.id, detail: `${job.labels} label(s) → ${job.target ?? job.transport}` });
     const automationErrors: string[] = [];
     for (let i = 0; i < records.length; i++) {
       const rec = { ...records[i]!, job_id: job.id, labels: job.labels, printer: job.target ?? job.transport, user: user ?? '' };
-      for (const a of pendingActions(doc, 'afterPrint', rec, i)) {
-        const err = await runAction(doc, a, rec, user);
+      for (const a of pendingActions(autoDoc, 'afterPrint', rec, i)) {
+        const err = await runAction(autoDoc, a, rec, user);
         if (err) automationErrors.push(err);
       }
     }
     const { document: _d, records: _r, ...summary } = job;
-    return { ...summary, ...(automationErrors.length ? { automationErrors } : {}), ...(drift.length ? { pluginDrift: drift } : {}) };
+    const files = output ? downloadFiles(output, format, job.targetSpec?.path ?? body.path, doc.name) : undefined;
+    return { ...summary, ...(files ? { files } : {}), ...(automationErrors.length ? { automationErrors } : {}), ...(drift.length ? { pluginDrift: drift } : {}) };
   };
+
+  /** Endpoints that take a small JSON body (the global limit is sized for documents with images). */
+  const SMALL_BODY = { bodyLimit: 2 * 1024 * 1024 };
 
   // --- discovery ------------------------------------------------------------------
   app.get('/health', async () => ({ ok: true, name: 'openlabel', version: OPENLABEL_VERSION, boot: bootId }));
@@ -672,8 +747,7 @@ export function buildServer(options: ServerOptions = {}) {
     customTemplatesCache = { sig, entries };
     return entries;
   };
-  const pluginsGated = (req: FastifyRequest) => !!req.account && req.account.role !== 'admin' && !req.account.features.plugins;
-  const allTemplates = (req?: FastifyRequest): TemplateEntry[] => [...TEMPLATE_LIBRARY, ...(req && pluginsGated(req) ? [] : plugins.getTemplates()), ...customTemplates()];
+  const allTemplates = (req?: FastifyRequest): TemplateEntry[] => [...TEMPLATE_LIBRARY, ...plugins.getTemplates().filter((tp) => !req || pluginAllowed(req, tp.pluginId)), ...customTemplates()];
   app.get('/api/templates', async (req) => allTemplates(req).map(({ id, name, description }) => ({ id, name, description })));
   app.get('/api/templates/:id', async (req) => {
     const entry = allTemplates(req).find((t) => t.id === (req.params as { id: string }).id);
@@ -693,7 +767,7 @@ export function buildServer(options: ServerOptions = {}) {
     store.auditLog().record({ user: req.user, action: 'template-saved', detail: id });
     return { id: `user:${id}` };
   });
-  app.get('/api/stock', async (req) => [...STOCK_PRESETS, ...(pluginsGated(req) ? [] : plugins.getContributions().stockPresets)]);
+  app.get('/api/stock', async (req) => [...STOCK_PRESETS, ...plugins.getContributions().stockPresets.filter((s) => pluginAllowed(req, s.pluginId))]);
 
   // --- plugins (Phase 1: declarative) -----------------------------------------------------------
   // Changes are written immediately and take effect after a restart (POST /api/server/restart).
@@ -701,22 +775,43 @@ export function buildServer(options: ServerOptions = {}) {
     need(req, 'operator');
     needFeature(req, 'plugins');
     // One scan per request: restartRequired's getter rescans (and rehashes) every plugin.
-    const list = plugins.list();
-    return { safeMode: plugins.safeMode, restartRequired: list.some((p) => p.pending), canRestart: !!options.restart, plugins: list };
+    const all = plugins.list();
+    const admin = hasPermission(req.role, 'admin');
+    // Non-admins see the plugins they may use (and none of the policy internals beyond their status).
+    const list = admin ? all : all.filter((p) => pluginAllowed(req, p.id));
+    const policy = plugins.policy.get();
+    return {
+      safeMode: plugins.safeMode, restartRequired: list.some((p) => p.pending), canRestart: admin && !!options.restart, plugins: list,
+      admin, canInstall: canInstallPlugins(req), requireSigned: policy.requireSigned, allowUnapproved: policy.allowUnapproved,
+    };
   });
   app.get('/api/plugins/contributions', async (req) => {
     // Plugin-disabled accounts get an empty contribution set (their UI then shows no
-    // plugin tools/templates/themes instead of failing to load the designer).
+    // plugin tools/templates/themes instead of failing to load the designer); an
+    // allow-list narrows it to the account's plugins.
     if (req.account && req.account.role !== 'admin' && !req.account.features.plugins) return noPluginContributions();
-    return plugins.getContributions();
+    const c = plugins.getContributions();
+    if (!req.account || req.account.role === 'admin' || !req.account.pluginAllow) return c;
+    const ok = (x: { pluginId: string }) => pluginAllowed(req, x.pluginId);
+    return {
+      stockPresets: c.stockPresets.filter(ok), templates: c.templates.filter(ok), phrases: c.phrases.filter(ok), themes: c.themes.filter(ok),
+      symbols: c.symbols.filter(ok), gs1Ais: c.gs1Ais.filter(ok), objectTypes: c.objectTypes.filter(ok), printTransports: c.printTransports.filter(ok),
+      coreModules: c.coreModules.filter(ok),
+    };
   });
   // Plugin code and assets for the browser (public like the web UI: plugins are installed by an admin
   // and their code runs in every designer; data files such as templates are not served here).
   app.get('/plugin-assets/:id/*', async (req, reply) => {
     if (userStore) {
       const cookieToken = parseCookies(req.headers.cookie).get(SESSION_COOKIE);
-      const session = cookieToken ? userStore.verifySession(cookieToken) : undefined;
-      if (session && session.user.role !== 'admin' && !session.user.features.plugins) return reply.code(403).send({ error: 'Plugins access is disabled for your account' });
+      let token = cookieToken;
+      try { token = cookieToken ? decodeURIComponent(cookieToken) : undefined; } catch { token = cookieToken; }
+      const session = token ? userStore.verifySession(token) : undefined;
+      const { id: assetPlugin } = req.params as { id: string };
+      if (session && session.user.role !== 'admin'
+        && (!session.user.features.plugins || (session.user.pluginAllow && !session.user.pluginAllow.includes(assetPlugin)))) {
+        return reply.code(403).send({ error: 'This plugin is not enabled for your account' });
+      }
     }
     const { id, '*': rel } = req.params as { id: string; '*': string };
     const a = plugins.asset(id, rel);
@@ -725,7 +820,7 @@ export function buildServer(options: ServerOptions = {}) {
   });
   // --- server plugin runtime: routes under /api/plugins/<id>/…, host events, services --------------
   const pluginRoutes = new PluginRouteTable();
-  pluginRoutes.register(app, (req) => !req.account || req.account.role === 'admin' || req.account.features.plugins);
+  pluginRoutes.register(app, (req, pluginId) => pluginAllowed(req, pluginId));
   const pluginEvents = new HostEventBus(plugins.logs);
   const onStoreChange = (e: { id: string; rev?: number; status?: string; by?: string }) =>
     pluginEvents.emit('document:changed', { documentId: e.id, rev: e.rev, status: e.status, user: e.by });
@@ -741,6 +836,12 @@ export function buildServer(options: ServerOptions = {}) {
     });
   });
 
+  /** Admins, and accounts with the plugins + pluginInstall features (designer role or above). */
+  const canInstallPlugins = (req: FastifyRequest): boolean => {
+    if (!req.account) return hasPermission(req.role, 'admin');
+    if (req.account.role === 'admin') return true;
+    return hasPermission(req.account.role, 'designer') && req.account.features.plugins && req.account.features.pluginInstall;
+  };
   // Plugin settings (admin). Secrets are write-only: the response says which are set, never their values.
   const manifestFor = (id: unknown) => {
     const m = typeof id === 'string' ? plugins.installedManifest(id) : undefined;
@@ -767,12 +868,89 @@ export function buildServer(options: ServerOptions = {}) {
     return { id: manifestFor((req.query as { id?: unknown }).id).id, lines: plugins.logs.get(String((req.query as { id?: unknown }).id)) };
   });
   app.post('/api/plugins/install', async (req) => {
-    need(req, 'admin');
+    if (!canInstallPlugins(req)) throw new HttpError(403, 'Installing plugins is not enabled for your account', 'FEATURE_DISABLED');
     const body = req.body as { name?: unknown; content?: unknown; replace?: unknown };
     if (typeof body.name !== 'string' || typeof body.content !== 'string' || !body.content) throw new HttpError(400, 'name and content (base64) are required');
-    const info = plugins.install(body.name, Buffer.from(body.content, 'base64'), body.replace === true);
-    store.auditLog().record({ user: req.user, action: 'plugin-installed', detail: `${info.id} ${info.version}${body.replace === true ? ' (replaced)' : ''}` });
+    const admin = !req.account || req.account.role === 'admin';
+    const check = (c: InstallCandidate) => {
+      const approved = c.policy.approved.includes(c.manifest.id);
+      if (!approved) {
+        // Outside the approved list: the server-wide switch, and for non-admins their own right.
+        if (!c.policy.allowUnapproved) throw new HttpError(403, `${c.manifest.displayName} (${c.manifest.id}) is not on the approved plugin list, and installing other plugins is turned off on this server`, 'PLUGIN_NOT_APPROVED');
+        if (!admin && !req.account!.features.pluginInstallUnapproved) throw new HttpError(403, `${c.manifest.displayName} (${c.manifest.id}) is not on the approved plugin list; your account may only install approved plugins`, 'PLUGIN_NOT_APPROVED');
+      }
+      if (!admin) {
+        // Plugin code runs inside the server with full access, so a non-admin may only bring
+        // in code an administrator vouched for: signed by a trusted key. (Approval is by id,
+        // which says nothing about the files.) Declarative plugins carry no code.
+        const hasCode = !!(c.manifest.main?.core || c.manifest.main?.server || c.manifest.main?.web);
+        if ((hasCode || c.policy.requireSigned) && c.signature.status !== 'valid') {
+          throw new HttpError(403, `${c.manifest.id} ${c.signature.status === 'unsigned' ? 'is not signed' : `has an ${c.signature.status} signature`}; ${hasCode ? 'plugins with code' : 'plugins on this server'} need a signature from a trusted key unless an administrator installs them`, 'PLUGIN_UNSIGNED');
+        }
+        // No downgrades: an older (still validly signed) release must not replace a newer one.
+        const inc = parseVersion(c.manifest.version), cur = c.installedVersion ? parseVersion(c.installedVersion) : null;
+        if (c.exists && inc && cur && compareVersions(inc, cur) < 0) throw new HttpError(403, `${c.manifest.id} ${c.manifest.version} is older than the installed ${c.installedVersion}; only an administrator can downgrade`, 'PLUGIN_DOWNGRADE');
+      }
+    };
+    let info!: ReturnType<typeof plugins.install>;
+    try { info = plugins.install(body.name, Buffer.from(body.content, 'base64'), body.replace === true, check); }
+    catch (e) {
+      const code = (e as { code?: string }).code;
+      if (code === 'PLUGIN_NOT_APPROVED' || code === 'PLUGIN_UNSIGNED' || code === 'PLUGIN_DOWNGRADE') {
+        store.auditLog().record({ user: req.user, action: 'plugin-install-refused', detail: `${code}: ${(e as Error).message}`.slice(0, 400) });
+      }
+      throw e;
+    }
+    store.auditLog().record({ user: req.user, action: 'plugin-installed', detail: `${info.id} ${info.version}${body.replace === true ? ' (replaced)' : ''} sha256=${(info.sha256 ?? '?').slice(0, 16)}${info.signature ? ` [signature: ${info.signature}${info.signer ? ` by ${info.signer}` : ''}]` : ''}${info.approved ? '' : ' [not on the approved list]'}` });
     return info;
+  });
+
+  // Plugin policy (admin): approved list, install switch, signed-only mode, trusted keys, overrides.
+  const policyError = (e: unknown): never => {
+    if (e instanceof PolicyError) throw new HttpError(e.statusCode, e.message, e.code);
+    throw e;
+  };
+  const policyView = () => {
+    const p = plugins.policy.get();
+    return { ...p, trustedKeys: p.trustedKeys.map(({ id, name, addedAt, publicKey }) => ({ id, name, addedAt, publicKey })) };
+  };
+  app.get('/api/plugins/policy', async (req) => { need(req, 'admin'); return policyView(); });
+  app.post('/api/plugins/policy', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { approved?: unknown; allowUnapproved?: unknown; requireSigned?: unknown };
+    try { plugins.policy.update(body); } catch (e) { policyError(e); }
+    store.auditLog().record({ user: req.user, action: 'plugin-policy', detail: Object.entries(body).filter(([k]) => ['approved', 'allowUnapproved', 'requireSigned'].includes(k)).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(',') : String(v)}`).join('; ').slice(0, 500) });
+    return policyView();
+  });
+  app.post('/api/plugins/policy/keys', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { name?: unknown; publicKey?: unknown };
+    let key!: { id: string; name: string };
+    try { key = plugins.policy.addKey(body.name, body.publicKey); } catch (e) { policyError(e); }
+    store.auditLog().record({ user: req.user, action: 'plugin-key-trusted', detail: `${key.id} (${key.name})` });
+    return policyView();
+  });
+  app.post('/api/plugins/policy/keys/remove', async (req) => {
+    need(req, 'admin');
+    const id = (req.body as { id?: unknown }).id;
+    try { plugins.policy.removeKey(id); } catch (e) { policyError(e); }
+    store.auditLog().record({ user: req.user, action: 'plugin-key-removed', detail: String(id) });
+    return policyView();
+  });
+  app.post('/api/plugins/policy/override', async (req) => {
+    need(req, 'admin');
+    const body = req.body as { id?: unknown; allow?: unknown; sha256?: unknown };
+    if (typeof body.allow !== 'boolean') throw new HttpError(400, 'allow (boolean) is required');
+    const m = manifestFor(body.id);
+    // Allow exactly the build the admin reviewed: refuse if the files changed since the list was shown.
+    if (body.allow && typeof body.sha256 === 'string' && body.sha256 !== plugins.installedFingerprint(m.id)) {
+      throw new HttpError(409, `${m.id} changed since you looked at it; reload the plugin list and check it again`, 'PLUGIN_CHANGED');
+    }
+    // Pinned to the files as they are now: any later change needs a new decision.
+    const sha = plugins.installedHash(m.id);
+    try { plugins.policy.setOverride(m.id, sha, body.allow, req.user); } catch (e) { policyError(e); }
+    store.auditLog().record({ user: req.user, action: body.allow ? 'plugin-override-allowed' : 'plugin-override-removed', detail: `${m.id} ${m.version}${sha ? ` sha256=${sha.slice(0, 16)}` : ''}` });
+    return plugins.list().find((p) => p.id === m.id) ?? { id: m.id };
   });
   app.post('/api/plugins/enable', async (req) => {
     need(req, 'admin');
@@ -806,11 +984,14 @@ export function buildServer(options: ServerOptions = {}) {
   app.get('/api/connections', async (req) => { need(req, 'operator'); return connections.list(); });
   app.get('/api/printers', async (req) => {
     need(req, 'operator');
-    const system = await listSystemPrinters();
+    // Accounts without system printing see no system printer names.
+    const system = hasFeature(req, 'printing') && hasFeature(req, 'printSystem') ? await listSystemPrinters() : [];
     return { system, cups: system, platform: process.platform };
   });
   app.post('/api/printers/status', async (req) => {
     need(req, 'operator');
+    needFeature(req, 'printing');
+    needTransport(req, 'tcp');
     const body = req.body as { host?: unknown; port?: unknown; language?: 'zpl' | 'other' };
     if (typeof body.host !== 'string' || !body.host) throw new HttpError(400, 'host must be a non-empty string');
     const port = body.port ?? 9100;
@@ -826,7 +1007,7 @@ export function buildServer(options: ServerOptions = {}) {
     // A diagnostics label: the printer's own font is fine (and fastest) here.
     doc.page = { ...doc.page, printer: { ...doc.page.printer, nativeText: true } };
     doc.objects = doc.objects.map((o) => (o.id === 'title' ? { ...o, text: 'OpenLabel test' } : o));
-    return doPrint({ document: doc, format: body.format ?? 'zpl', transport: body.transport ?? 'tcp', host: body.host, port: body.port, printer: body.printer, record: { sku: 'TEST-0001' } }, req.user);
+    return doPrint({ document: doc, format: body.format ?? 'zpl', transport: body.transport ?? 'tcp', host: body.host, port: body.port, printer: body.printer, record: { sku: 'TEST-0001' } }, req.user, undefined, { req });
   });
   app.get('/api/stats', async (req) => {
     need(req, 'operator');
@@ -844,7 +1025,15 @@ export function buildServer(options: ServerOptions = {}) {
     if (!Object.prototype.hasOwnProperty.call(MIME, format)) throw new HttpError(400, `Unsupported format: ${format}`);
     // SVG renders are the designer's preview path; file exports are the gated feature.
     if (format !== 'svg') needFeature(req, 'export');
+    needPluginsFor(req, doc);
+    // Printer-language output is a print file: the same rights and gates as downloading one.
+    if (['zpl', 'epl', 'tspl', 'tspl2'].includes(format)) { needFeature(req, 'printing'); needTransport(req, 'download'); }
+    // A protected or unapproved label must not leave the server as a finished file.
+    if (format !== 'svg') guardOutput(doc, body.printPassword, req.user);
     const records = await recordsFor(doc, body);
+    if (records.length > MAX_RENDER_RECORDS || records.length * Math.max(1, Number(body.copies) || 1) > MAX_RENDER_LABELS) {
+      throw new HttpError(413, `Too many labels for one render (at most ${MAX_RENDER_RECORDS} records and ${MAX_RENDER_LABELS} labels); use printing to a file for large batches`, 'TOO_MANY_RECORDS');
+    }
     // Never export a label with plugin content silently left out: name the missing plugin.
     await ensurePluginsFor(doc);
     const missing = [...new Set(records.flatMap((record) => missingPluginObjects(doc, { record, records })))];
@@ -863,7 +1052,7 @@ export function buildServer(options: ServerOptions = {}) {
     return reply.type(MIME[format]).send(out);
   });
 
-  app.post('/api/validate', async (req) => {
+  app.post('/api/validate', SMALL_BODY, async (req) => {
     const doc = (req.body as { document?: LabelDocument }).document;
     if (!doc || typeof doc !== 'object') return { valid: false, errors: ['document is required'], warnings: [] };
     // Structure and semantics: conditions, barcode data, symbols, automations.
@@ -912,13 +1101,17 @@ export function buildServer(options: ServerOptions = {}) {
   });
 
   // --- centralized document store ---------------------------------------------------------
+  /** Stands in for a print-password hash sent to non-admins (an offline-crackable scrypt hash otherwise). */
+  const PASSWORD_PLACEHOLDER = 'stored:hidden';
+  const hidePrintPassword = (req: FastifyRequest, d: LabelDocument): LabelDocument =>
+    !d.security?.printPassword || hasPermission(req.role, 'admin') ? d : { ...d, security: { ...d.security, printPassword: PASSWORD_PLACEHOLDER } };
   app.get('/api/documents', async () => store.list());
   app.get('/api/documents/:id', async (req) => {
     const { id } = req.params as { id: string };
     const stored = store.get(id);
     if (!stored) throw new HttpError(404, 'Document not found');
     if ((req.query as { full?: string }).full) { need(req, 'admin'); return stored; }
-    return { ...stored, revisions: stored.revisions.map(({ at, by, note }) => ({ at, by, note })) };
+    return { ...stored, document: hidePrintPassword(req, stored.document), revisions: stored.revisions.map(({ at, by, note }) => ({ at, by, note })) };
   });
   app.get('/api/documents/:id/revisions/:n', async (req) => {
     // Full historical documents: same gate as ?full=1 above, or the revisions list
@@ -934,7 +1127,14 @@ export function buildServer(options: ServerOptions = {}) {
     needFeature(req, 'library');
     const body = req.body as { document?: unknown; note?: string; baseRev?: number; force?: boolean };
     // Record the plugins the label uses (doc.requires) so other installs know what it needs.
-    const stored = store.put(syncRequires(asDoc(body.document)), { by: req.user, note: body.note, baseRev: body.force ? undefined : body.baseRev });
+    const incoming = asDoc(body.document);
+    // A placeholder from a hidden hash keeps the stored password (it never round-trips to the client).
+    if (incoming.security?.printPassword === PASSWORD_PLACEHOLDER) {
+      const kept = store.get(incoming.id)?.document.security?.printPassword;
+      incoming.security = kept ? { ...incoming.security, printPassword: kept } : { ...incoming.security, printPassword: undefined };
+      if (!incoming.security.printPassword) delete incoming.security.printPassword;
+    }
+    const stored = store.put(syncRequires(incoming), { by: req.user, note: body.note, baseRev: body.force ? undefined : body.baseRev });
     return { id: stored.id, rev: stored.rev, revisions: stored.revisions.length, status: stored.status };
   });
   app.delete('/api/documents/:id', async (req) => {
@@ -984,7 +1184,7 @@ export function buildServer(options: ServerOptions = {}) {
     return store.auditLog().list(Number((req.query as { limit?: string }).limit ?? 100));
   });
   app.get('/api/audit/verify', async (req) => { need(req, 'admin'); return store.auditLog().verify(); });
-  app.post('/api/security/hash', async (req) => {
+  app.post('/api/security/hash', SMALL_BODY, async (req) => {
     need(req, 'designer'); // scrypt is synchronous CPU work: not for the viewer role
     const password = (req.body as { password?: unknown }).password;
     if (typeof password !== 'string' || !password) throw new HttpError(400, 'password must be a non-empty string');
@@ -1083,18 +1283,22 @@ export function buildServer(options: ServerOptions = {}) {
       throw new HttpError(400, 'intervalSec must be a number from 0 to 86400 (one day)');
     }
     if (!store.get(c.documentId)) throw new HttpError(404, `Document not found: ${c.documentId}`);
+    checkTriggerTarget(c);
     const state = await monitors.start({ intervalSec: 30, ...c } as MonitorConfig);
     return state;
   });
   app.post('/api/monitors/:id/poll', async (req) => {
     need(req, 'operator');
+    needFeature(req, 'printing');
+    const mon = monitors.list().find((m) => m.config.id === (req.params as { id: string }).id);
+    needTransport(req, mon?.config.target?.transport ?? 'file');
     return { printed: await monitors.poll((req.params as { id: string }).id) };
   });
   app.post('/api/monitors/:id/stop', async (req) => { need(req, 'admin'); return { stopped: monitors.stop((req.params as { id: string }).id) }; });
   app.delete('/api/monitors/:id', async (req) => { need(req, 'admin'); return { stopped: monitors.stop((req.params as { id: string }).id) }; });
 
   // --- forms, GS1, i18n, encryption ---------------------------------------------------------
-  app.post('/api/forms/validate', async (req) => {
+  app.post('/api/forms/validate', SMALL_BODY, async (req) => {
     const body = req.body as { form?: { fields: [] }; values?: Record<string, string | number | boolean> };
     if (!Array.isArray(body.form?.fields)) throw new HttpError(400, 'form with fields is required');
     // validateForm dereferences each field, so a malformed definition would be a 500 instead of a clear refusal.
@@ -1105,7 +1309,7 @@ export function buildServer(options: ServerOptions = {}) {
     if (body.values !== undefined && !isRecord(body.values)) throw new HttpError(400, 'values must be an object');
     return { errors: validateForm(body.form, body.values ?? {}) };
   });
-  app.post('/api/gs1/encode', async (req) => {
+  app.post('/api/gs1/encode', SMALL_BODY, async (req) => {
     const values = (req.body as { values?: unknown }).values ?? {};
     if (!isRecord(values) || !Object.values(values).every((v) => typeof v === 'string' || typeof v === 'number')) {
       throw new HttpError(400, 'values must map AIs to strings');
@@ -1113,17 +1317,17 @@ export function buildServer(options: ServerOptions = {}) {
     try { return { data: encodeGS1(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)]))) }; }
     catch (e) { throw new HttpError(400, (e as Error).message); }
   });
-  app.post('/api/gs1/parse', async (req) => {
+  app.post('/api/gs1/parse', SMALL_BODY, async (req) => {
     const data = (req.body as { data?: unknown }).data ?? '';
     if (typeof data !== 'string') throw new HttpError(400, 'data must be a string');
     try { return { values: parseGS1(data) }; }
     catch (e) { throw new HttpError(400, e instanceof Error ? e.message : String(e)); }
   });
-  app.post('/api/i18n/export', async (req) => {
+  app.post('/api/i18n/export', SMALL_BODY, async (req) => {
     const body = req.body as { phrases?: Record<string, Record<string, string>>; sourceLang?: string };
     return { tmx: toTMX(body.phrases ?? {}, { sourceLang: body.sourceLang }) };
   });
-  app.post('/api/i18n/import', async (req) => {
+  app.post('/api/i18n/import', SMALL_BODY, async (req) => {
     const tmx = (req.body as { tmx?: unknown }).tmx;
     if (tmx !== undefined && typeof tmx !== 'string') throw new HttpError(400, 'tmx must be a string');
     return { phrases: parseTMX(tmx ?? '') };
@@ -1152,23 +1356,47 @@ export function buildServer(options: ServerOptions = {}) {
     return { count: records.length, records: records.slice(0, 1000) };
   });
 
+  /** Unattended triggers print to a fixed target: refuse a bad one when it is configured, not on every run. */
+  const checkTriggerTarget = (c: { format?: unknown; target?: unknown }) => {
+    if (c.format !== undefined && !PRINT_FORMATS.has(c.format as PrintFormat)) throw new HttpError(400, `Unsupported print format: ${String(c.format)}`);
+    if (c.target === undefined) return;
+    const tgt = c.target as Record<string, unknown>;
+    if (!isRecord(tgt) || !['tcp', 'cups', 'windows', 'file'].includes(tgt.transport as string)) throw new HttpError(400, 'target.transport must be one of tcp, cups, windows, file');
+    if (tgt.transport === 'tcp' && (typeof tgt.host !== 'string' || !tgt.host)) throw new HttpError(400, 'A tcp target needs a host');
+    if (tgt.port !== undefined && !(typeof tgt.port === 'number' && Number.isInteger(tgt.port) && tgt.port >= 1 && tgt.port <= 65535)) throw new HttpError(400, 'target.port must be an integer from 1 to 65535');
+  };
+
   // --- printing -----------------------------------------------------------------------------
   app.post('/api/print', async (req) => {
     need(req, 'operator');
     needFeature(req, 'printing');
     if ((req.body as PrintBody).allRecords) needFeature(req, 'data');
-    return doPrint(req.body as PrintBody, req.user);
+    return doPrint(req.body as PrintBody, req.user, undefined, { req, download: true });
   });
-  app.get('/api/reprints', async (req) => { need(req, 'operator'); needFeature(req, 'printing'); return store.printHistory().list(Number((req.query as { limit?: string }).limit ?? 50)); });
+  /** Admins (and service/loopback callers with the admin role) see every job; others only their own. */
+  const ownsJob = (req: FastifyRequest, job: { user?: string; userId?: string }): boolean => {
+    if (hasPermission(req.role, 'admin')) return true;
+    if (req.account) return job.userId === req.account.id;
+    return !!job.user && job.user === req.user && !job.userId;
+  };
+  app.get('/api/reprints', async (req) => {
+    need(req, 'operator');
+    needFeature(req, 'printing');
+    const limit = Math.max(1, Math.min(200, Number((req.query as { limit?: string }).limit ?? 50) || 50));
+    return store.printHistory().list(200).filter((j) => ownsJob(req, j)).slice(0, limit);
+  });
   app.post('/api/reprints/:id', async (req) => {
     need(req, 'operator');
     needFeature(req, 'printing');
     const job = store.printHistory().find((req.params as { id: string }).id);
-    if (!job?.document || !job.targetSpec) throw new HttpError(404, 'Print job not found');
+    // Another user's job reads as missing: its records (and a download's bytes) are theirs.
+    if (!job?.document || !job.targetSpec || !ownsJob(req, job)) throw new HttpError(404, 'Print job not found');
+    if (job.fromDataSource) needFeature(req, 'data');
     return doPrint(
       { document: job.document, format: job.format, records: job.records, copies: job.copies, failover: [job.targetSpec], printPassword: (req.body as { printPassword?: string } | undefined)?.printPassword },
       req.user,
-      { index: job.index ?? 0, now: job.renderedAt ? new Date(job.renderedAt) : new Date(job.at), plugins: job.plugins },
+      { index: job.index ?? 0, now: job.renderedAt ? new Date(job.renderedAt) : new Date(job.at), plugins: job.plugins, fromDataSource: job.fromDataSource },
+      { req, download: true },
     );
   });
 
@@ -1234,6 +1462,7 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/watch/start', async (req) => {
     need(req, 'admin');
     const body = req.body as Trigger & { id?: unknown; directory?: unknown };
+    checkTriggerTarget(body);
     if (typeof body.documentId !== 'string' || !body.documentId || !store.get(body.documentId)) throw new HttpError(400, 'documentId of a stored document is required');
     if (body.id !== undefined && typeof body.id !== 'string') throw new HttpError(400, 'id must be a string');
     if (body.directory !== undefined && typeof body.directory !== 'string') throw new HttpError(400, 'directory must be a string');
@@ -1310,6 +1539,7 @@ export function buildServer(options: ServerOptions = {}) {
       throw new HttpError(400, 'port must be an integer from 1 to 65535');
     }
     if (body.host !== undefined && typeof body.host !== 'string') throw new HttpError(400, 'host must be a string');
+    checkTriggerTarget(body);
     const run = socketStartChain.then(() => startSocketImpl(body as Trigger & { port: number; host?: string }));
     socketStartChain = run.catch(() => undefined);
     return run;
@@ -1452,4 +1682,5 @@ export { DocumentStore } from './store.js';
 export { UserStore, UserError, FEATURE_KEYS, FEATURE_LABELS, generateTemporaryPassword, type PublicUser, type UserFeatures, type FeatureKey, type SignupMode } from './users.js';
 export { PluginManager, PluginError } from './plugins/manager.js';
 export { doctorPlugin, type DoctorReport } from './plugins/doctor.js';
+export { PluginPolicyStore, SIGNATURE_FILE, checkSignature, generateSigningKey, signPluginHash, signaturePayload, signatureHash, type PluginPolicy } from './plugins/policy.js';
 export { syncDocuments } from './sync.js';

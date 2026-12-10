@@ -11,13 +11,19 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import { hashPassword, sha256, verifyPassword, type Role } from '@openlabel/core/node';
-import { emptyContributions, type DeclarativeContributions } from '@openlabel/plugin-api';
+import { emptyContributions, isPluginId, type DeclarativeContributions } from '@openlabel/plugin-api';
 
 export type { Role };
 export type { DeclarativeContributions };
 
 /** Feature switches an admin can turn on/off per user. Enforced server-side (see index.ts). */
-export const FEATURE_KEYS = ['plugins', 'printing', 'export', 'data', 'library'] as const;
+export const FEATURE_KEYS = [
+  'plugins', 'printing', 'export', 'data', 'library',
+  // Print destinations (each also needs `printing`).
+  'printNetwork', 'printSystem', 'printFile', 'printDownload',
+  // Installing plugins (non-admins; see plugins/policy.ts).
+  'pluginInstall', 'pluginInstallUnapproved',
+] as const;
 export type FeatureKey = (typeof FEATURE_KEYS)[number];
 export type UserFeatures = Record<FeatureKey, boolean>;
 
@@ -27,11 +33,21 @@ export const FEATURE_LABELS: Record<FeatureKey, string> = {
   export: 'Export (PNG/PDF/etc. renders)',
   data: 'Data sources (database/REST queries)',
   library: 'Library (save documents and templates)',
+  printNetwork: 'Print to network printers (TCP/9100)',
+  printSystem: 'Print to system printers (CUPS/Windows)',
+  printFile: 'Save print files on the server',
+  printDownload: 'Download print files to the browser',
+  pluginInstall: 'Install plugins from the approved list',
+  pluginInstallUnapproved: 'Also install plugins outside the approved list',
 };
 
 /** Everyone gets everything except plugins, which run code in the browser: opt-in by an admin. */
-export const DEFAULT_FEATURES: UserFeatures = { plugins: false, printing: true, export: true, data: true, library: true };
-export const ALL_FEATURES: UserFeatures = { plugins: true, printing: true, export: true, data: true, library: true };
+export const DEFAULT_FEATURES: UserFeatures = {
+  plugins: false, printing: true, export: true, data: true, library: true,
+  printNetwork: true, printSystem: true, printFile: true, printDownload: true,
+  pluginInstall: false, pluginInstallUnapproved: false,
+};
+export const ALL_FEATURES: UserFeatures = Object.fromEntries(FEATURE_KEYS.map((k) => [k, true])) as UserFeatures;
 
 export type UserStatus = 'active' | 'disabled' | 'pending';
 export type SignupMode = 'open' | 'approval' | 'off';
@@ -45,6 +61,8 @@ export interface UserRecord {
   role: Role;
   status: UserStatus;
   features: UserFeatures;
+  /** Plugins this account may use (ids); absent = every installed plugin. Needs `features.plugins`. */
+  pluginAllow?: string[];
   mustChangePassword: boolean;
   failedAttempts: number;
   lockedUntil?: string;
@@ -61,6 +79,7 @@ export interface PublicUser {
   role: Role;
   status: UserStatus;
   features: UserFeatures;
+  pluginAllow?: string[];
   mustChangePassword: boolean;
   createdAt: string;
   lastLoginAt?: string;
@@ -92,6 +111,7 @@ export const noPluginContributions = (): DeclarativeContributions => emptyContri
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_MS = 15 * 60 * 1000;
+const RESERVED_USERNAMES = /^(local|plugin|cli|socket|token|system|unknown|anonymous|monitor.*|file-drop.*|(viewer|operator|designer|admin)-.*)$/;
 const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const ROLES: Role[] = ['viewer', 'operator', 'designer', 'admin'];
 const STATUSES: UserStatus[] = ['active', 'disabled', 'pending'];
@@ -100,6 +120,8 @@ export function validateUsername(raw: unknown): string {
   if (typeof raw !== 'string') throw new UserError(400, 'username is required');
   const username = raw.trim().toLowerCase();
   if (!USERNAME_RE.test(username)) throw new UserError(400, 'Username must be 3–32 characters: lowercase letters, digits, dot, underscore or hyphen, starting with a letter or digit');
+  // Names the server itself writes into the audit log and signatures must not be impersonated.
+  if (RESERVED_USERNAMES.test(username)) throw new UserError(400, `The username '${username}' is reserved`);
   return username;
 }
 
@@ -127,6 +149,18 @@ function validateFeatures(raw: unknown, base: UserFeatures = DEFAULT_FEATURES): 
     out[k] = v;
   }
   return out as UserFeatures;
+}
+
+/** `null` = every plugin; a list = only those ids. */
+function validatePluginAllow(raw: unknown): string[] | undefined {
+  if (raw === null) return undefined;
+  if (!Array.isArray(raw) || raw.length > 500) throw new UserError(400, 'pluginAllow must be null (all plugins) or a list of plugin ids');
+  const out = new Set<string>();
+  for (const v of raw) {
+    if (typeof v !== 'string' || !isPluginId(v)) throw new UserError(400, `pluginAllow: '${String(v)}' is not a plugin id`);
+    out.add(v);
+  }
+  return [...out].sort();
 }
 
 function validateRole(raw: unknown): Role {
@@ -175,7 +209,7 @@ export function toPublicUser(u: UserRecord): PublicUser {
   return {
     id: u.id, username: u.username, ...(u.displayName ? { displayName: u.displayName } : {}),
     ...(u.email ? { email: u.email } : {}), role: u.role, status: u.status,
-    features: { ...u.features }, mustChangePassword: u.mustChangePassword,
+    features: { ...u.features }, ...(u.pluginAllow ? { pluginAllow: [...u.pluginAllow] } : {}), mustChangePassword: u.mustChangePassword,
     createdAt: u.createdAt, ...(u.lastLoginAt ? { lastLoginAt: u.lastLoginAt } : {}),
   };
 }
@@ -223,6 +257,7 @@ export class UserStore {
           if (raw.qz === true) features.plugins = true;
           return features;
         })(),
+        pluginAllow: Array.isArray(u.pluginAllow) ? (u.pluginAllow as unknown[]).filter((x): x is string => typeof x === 'string' && isPluginId(x)) : undefined,
         mustChangePassword: u.mustChangePassword === true,
         failedAttempts: Number.isFinite(u.failedAttempts) ? Math.max(0, Math.floor(u.failedAttempts)) : 0,
         createdAt: typeof u.createdAt === 'string' ? u.createdAt : new Date().toISOString(),
@@ -281,7 +316,7 @@ export class UserStore {
     this.save();
   }
 
-  createUser(input: { username?: unknown; password?: unknown; role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown; mustChangePassword?: unknown }): PublicUser {
+  createUser(input: { username?: unknown; password?: unknown; role?: unknown; status?: unknown; features?: unknown; pluginAllow?: unknown; displayName?: unknown; email?: unknown; mustChangePassword?: unknown }): PublicUser {
     const username = validateUsername(input.username);
     if (this.byUsername(username)) throw new UserError(409, `Username '${username}' is already taken`, 'USERNAME_TAKEN');
     const password = validatePassword(input.password, username);
@@ -290,6 +325,7 @@ export class UserStore {
       id: randomUUID(), username, passwordHash: hashPassword(password),
       role: validateRole(input.role), status: validateStatus(input.status),
       features: validateFeatures(input.features),
+      ...(input.pluginAllow !== undefined && validatePluginAllow(input.pluginAllow) ? { pluginAllow: validatePluginAllow(input.pluginAllow) } : {}),
       ...(typeof input.displayName === 'string' && input.displayName.trim() ? { displayName: input.displayName.trim().slice(0, 120) } : {}),
       ...(validateEmail(input.email) ? { email: validateEmail(input.email) } : {}),
       // Admin-provisioned accounts can require a change at first sign-in (the password
@@ -450,7 +486,7 @@ export class UserStore {
     return this.users.filter((u) => u.role === 'admin' && u.status === 'active' && u.id !== exceptId).length;
   }
 
-  updateUser(id: string, patch: { role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown }): PublicUser {
+  updateUser(id: string, patch: { role?: unknown; status?: unknown; features?: unknown; pluginAllow?: unknown; displayName?: unknown; email?: unknown }): PublicUser {
     const user = this.byId(id);
     if (!user) throw new UserError(404, 'User not found');
     // Validate the WHOLE patch before touching the record: a refused patch must leave
@@ -461,6 +497,7 @@ export class UserStore {
     // Partial feature patches merge onto the user's current switches, never the defaults:
     // turning one feature off must not silently turn others back on.
     const features = patch.features !== undefined ? validateFeatures(patch.features, user.features) : user.features;
+    const pluginAllow = patch.pluginAllow !== undefined ? validatePluginAllow(patch.pluginAllow) : user.pluginAllow;
     let displayName: string | undefined;
     if (patch.displayName !== undefined) {
       if (patch.displayName !== null && typeof patch.displayName !== 'string') throw new UserError(400, 'displayName must be a string');
@@ -475,6 +512,7 @@ export class UserStore {
     user.role = role;
     user.status = status;
     user.features = features;
+    if (pluginAllow) user.pluginAllow = pluginAllow; else delete user.pluginAllow;
     if (patch.displayName !== undefined) { if (displayName) user.displayName = displayName; else delete user.displayName; }
     if (patch.email !== undefined) { if (email) user.email = email; else delete user.email; }
     user.updatedAt = new Date().toISOString();

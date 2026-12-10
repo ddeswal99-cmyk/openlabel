@@ -15,8 +15,11 @@ import { printerBytes } from './encoders.js';
 
 export type PrintFormat = 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
 
+/** `download`: nothing is sent; the job bytes go to `PrintOptions.onOutput` (the server returns them to the browser). */
+export type PrintTransport = 'tcp' | 'cups' | 'windows' | 'file' | 'download';
+
 export interface PrinterTarget {
-  transport: 'tcp' | 'cups' | 'windows' | 'file';
+  transport: PrintTransport;
   host?: string;
   port?: number;
   name?: string;
@@ -24,7 +27,7 @@ export interface PrinterTarget {
 }
 
 export interface PrintOptions extends RenderOptions {
-  transport?: 'tcp' | 'cups' | 'windows' | 'file';
+  transport?: PrintTransport;
   host?: string;
   port?: number;
   printer?: string;
@@ -41,6 +44,8 @@ export interface PrintOptions extends RenderOptions {
    * that must reproduce the original serials).
    */
   allocateIndex?: () => number;
+  /** Receives the rendered job (one buffer, or one per record for PNG) for a `download` target. */
+  onOutput?: (parts: Buffer[]) => void;
 }
 
 export interface PrintJobRecord {
@@ -60,6 +65,11 @@ export interface PrintJobRecord {
   /** First serial index and the clock used for dates, so a reprint shows the same values. */
   index?: number;
   renderedAt?: string;
+  /** Who printed it (user name, and account id when signed in): non-admins only see and reprint their own jobs. */
+  user?: string;
+  userId?: string;
+  /** The records came from the document's data source (a reprint needs the `data` right). */
+  fromDataSource?: boolean;
   /** Plugins the label used when it printed (`{id, version, sha256}`), so a reprint can warn if output may differ. */
   plugins?: { id: string; version: string; sha256: string }[];
 }
@@ -109,8 +119,13 @@ const numbered = (path: string, n: number, total: number) => (total < 2 ? path :
  * Copies: printer languages embed them (^PQ / P / PRINT) and PDF has one page per copy,
  * so those are sent once; a PNG is a single picture, so copies are requested per image.
  */
-async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number, target: PrinterTarget, fileRoot?: string): Promise<void> {
+async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number, target: PrinterTarget, fileRoot?: string, onOutput?: (parts: Buffer[]) => void): Promise<void> {
   const imageCopies = format === 'png' ? copies : 1;
+  if (target.transport === 'download') {
+    if (!onOutput) throw refused('Download transport is not available here');
+    onOutput(parts);
+    return;
+  }
   if (target.transport === 'tcp') {
     if (!target.host) throw refused('TCP transport requires a host');
     if (target.port !== undefined && (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535)) throw refused('TCP port must be an integer from 1 to 65535');
@@ -211,9 +226,9 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   let refusals = 0;
   for (const target of targets) {
     try {
-      await sendToTarget(parts, format, copies, target, options.fileRoot);
+      await sendToTarget(parts, format, copies, target, options.fileRoot, options.onOutput);
       // A PNG file holds one picture: copies only exist once it reaches a printer.
-      const fileImages = format === 'png' && target.transport === 'file';
+      const fileImages = format === 'png' && (target.transport === 'file' || target.transport === 'download');
       return {
         id: newJobId(),
         at: new Date().toISOString(),
@@ -221,7 +236,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
         documentName: doc.name,
         format,
         transport: target.transport,
-        target: target.host ? `${target.host}:${target.port ?? 9100}` : target.name ?? target.path,
+        target: target.host ? `${target.host}:${target.port ?? 9100}` : target.transport === 'download' ? `download${target.path ? `: ${target.path}` : ''}` : target.name ?? target.path,
         copies: fileImages ? 1 : copies,
         labels: records.length * (fileImages ? 1 : copies),
         records,

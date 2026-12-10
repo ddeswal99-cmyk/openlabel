@@ -400,7 +400,8 @@ plugin.command('list')
     if (opts.json) { console.log(JSON.stringify(list, null, 2)); return; }
     if (!list.length) { console.log('No plugins installed.'); return; }
     for (const p of list) {
-      console.log(`${p.id} ${p.version}  ${p.status}${p.code.length ? `  [full access: ${p.code.join('+')} code]` : ''}`);
+      console.log(`${p.id} ${p.version}  ${p.status}${p.code.length ? `  [full access: ${p.code.join('+')} code]` : ''}  [${p.signature ?? 'unsigned'}${p.signer ? ` by ${p.signer}` : ''}${p.override ? ', allowed by admin' : ''}]`);
+      if (p.blocked) console.log(`  ${p.blocked}`);
       if (p.contributes.length) console.log(`  adds ${p.contributes.join(', ')}`);
       for (const e of p.errors) console.log(`  error: ${e}`);
       for (const w of p.warnings) console.log(`  warning: ${w}`);
@@ -444,6 +445,85 @@ plugin.command('uninstall <id>')
     audit('plugin-uninstalled', id);
     console.log(`${id} removed.`);
     restartNote();
+  });
+
+plugin.command('keygen')
+  .description('Create an Ed25519 key pair for signing plugins (<name>.key stays private; trust <name>.pub on servers)')
+  .option('--out <name>', 'file name prefix', 'openlabel-plugin-signing')
+  .action(async (opts) => {
+    const { generateSigningKey } = await import('@openlabel/server');
+    const { writeFileSync, existsSync } = await import('node:fs');
+    const k = generateSigningKey();
+    if (existsSync(`${opts.out}.key`)) throw new Error(`${opts.out}.key already exists; pick another --out`);
+    writeFileSync(`${opts.out}.key`, k.privateKey, { mode: 0o600 });
+    writeFileSync(`${opts.out}.pub`, k.publicKey);
+    console.log(`Key ${k.keyId}: private key ${opts.out}.key (keep it secret), public key ${opts.out}.pub`);
+    console.log(`Trust it on a server: File → Plugins… → Policy → Trust key, or: openlabel plugin policy --trust ${opts.out}.pub --name "<name>"`);
+  });
+
+plugin.command('sign <dir>')
+  .description('Sign a plugin folder (writes openlabel-signature.json; sign after the last change, then zip the folder)')
+  .requiredOption('--key <file>', 'Ed25519 private key (PEM) from `openlabel plugin keygen`')
+  .action(async (dir, opts) => {
+    const { signatureHash, signPluginHash, SIGNATURE_FILE } = await import('@openlabel/server');
+    const { validateManifest } = await import('@openlabel/plugin-api');
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const r = validateManifest(JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8')));
+    if (!r.manifest) throw new Error(`plugin.json is invalid: ${r.errors.join('; ')}`);
+    const sha = signatureHash(dir);
+    const sig = signPluginHash(r.manifest.id, r.manifest.version, sha, readFileSync(opts.key, 'utf8'));
+    writeFileSync(join(dir, SIGNATURE_FILE), JSON.stringify(sig, null, 2));
+    console.log(`Signed ${r.manifest.id} ${r.manifest.version} (sha256 ${sha.slice(0, 16)}…) with key ${sig.keyId}`);
+  });
+
+const onOff = (v: string | undefined, name: string): boolean | undefined => {
+  if (v === undefined) return undefined;
+  if (v !== 'on' && v !== 'off') throw new Error(`${name} takes on or off`);
+  return v === 'on';
+};
+plugin.command('policy')
+  .description('Show or change the plugin policy (approved list, signed-only mode, trusted keys, overrides); applies at the next restart')
+  .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
+  .option('--require-signed <on|off>', 'run signed plugins only')
+  .option('--allow-unapproved <on|off>', 'allow installing plugins outside the approved list')
+  .option('--approve <ids...>', 'add plugin ids to the approved list')
+  .option('--unapprove <ids...>', 'remove plugin ids from the approved list')
+  .option('--trust <pubkey>', 'trust a public key file (PEM); needs --name')
+  .option('--name <name>', 'name for --trust')
+  .option('--untrust <keyId>', 'stop trusting a key')
+  .option('--allow <id>', 'allow the installed build of a plugin to run without a trusted signature')
+  .option('--disallow <id>', 'remove such an override')
+  .action(async (opts) => {
+    const { manager, audit } = await pluginManager(opts.dataDir);
+    const pol = manager.policy;
+    const { readFileSync } = await import('node:fs');
+    const cur = pol.get();
+    let approved = cur.approved;
+    if (opts.approve) approved = [...new Set([...approved, ...opts.approve])];
+    if (opts.unapprove) approved = approved.filter((x: string) => !opts.unapprove.includes(x));
+    const patch = { approved, requireSigned: onOff(opts.requireSigned, '--require-signed'), allowUnapproved: onOff(opts.allowUnapproved, '--allow-unapproved') };
+    const changed = opts.approve || opts.unapprove || patch.requireSigned !== undefined || patch.allowUnapproved !== undefined;
+    if (changed) { pol.update(patch); audit('plugin-policy', JSON.stringify({ ...patch, approved: approved.join(',') })); }
+    if (opts.trust) {
+      if (!opts.name) throw new Error('--trust needs --name');
+      const k = pol.addKey(opts.name, readFileSync(opts.trust, 'utf8'));
+      audit('plugin-key-trusted', `${k.id} (${k.name})`);
+    }
+    if (opts.untrust) { pol.removeKey(opts.untrust); audit('plugin-key-removed', opts.untrust); }
+    for (const [id, allow] of [[opts.allow, true], [opts.disallow, false]] as const) {
+      if (!id) continue;
+      if (!manager.installedManifest(id)) throw new Error(`Plugin not installed: ${id}`);
+      pol.setOverride(id, manager.installedHash(id), allow, 'cli');
+      audit(allow ? 'plugin-override-allowed' : 'plugin-override-removed', id);
+    }
+    const p = pol.get();
+    console.log(`Signed plugins only: ${p.requireSigned ? 'on' : 'off'}`);
+    console.log(`Install outside the approved list: ${p.allowUnapproved ? 'allowed' : 'refused'}`);
+    console.log(`Approved: ${p.approved.join(', ') || '(none)'}`);
+    console.log(`Trusted keys: ${p.trustedKeys.map((k) => `${k.name} [${k.id}]`).join(', ') || '(none)'}`);
+    console.log(`Overrides: ${p.overrides.map((o) => `${o.id} @${o.sha256.slice(0, 12)}`).join(', ') || '(none)'}`);
+    if (opts.trust || opts.untrust || opts.allow || opts.disallow || changed) restartNote();
   });
 
 plugin.command('doctor [target]')

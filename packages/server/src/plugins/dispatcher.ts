@@ -63,20 +63,22 @@ export class PluginRouteTable {
   has(pluginId: string): boolean { return this.routers.has(pluginId); }
 
   /** Register the single catch-all route. Call once, before `listen()`. `canUsePlugins`
-   *  is the host's per-account feature gate (false = the caller's plugins feature is off). */
-  register(app: FastifyInstance, canUsePlugins?: (req: FastifyRequest) => boolean): void {
+   *  is the host's per-account gate (false = plugins are off for the caller, or this plugin
+   *  is not on the account's allow-list). */
+  register(app: FastifyInstance, canUsePlugins?: (req: FastifyRequest, pluginId: string) => boolean): void {
     app.route({
       method: METHODS,
       url: '/api/plugins/:pluginId/*',
       handler: async (req, reply) => {
         const { pluginId, '*': rest } = req.params as { pluginId: string; '*': string };
+        // Gate before routing: a refused account must not learn which plugin routes exist.
+        if (canUsePlugins && !canUsePlugins(req, pluginId)) throw new RouteError(403, 'This plugin is not enabled for your account');
         const router = this.routers.get(pluginId);
         if (!router) throw new RouteError(404, `Plugin not active: ${pluginId}`);
         const found = router.find(req.method as HTTPMethod, `/${rest}`);
         if (!found) throw new RouteError(404, `No route ${req.method} /${rest} in plugin ${pluginId}`);
         const { route, role } = found.store as Handle;
         if (!hasPermission(req.role, role)) throw new RouteError(403, `Requires ${role} role`);
-        if (canUsePlugins && !canUsePlugins(req)) throw new RouteError(403, 'Plugins access is disabled for your account');
         const out = await route.handler({
           params: { ...(found.params as Record<string, string>) },
           query: (req.query ?? {}) as Record<string, unknown>,

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { defaultValues, recordFromForm, validateForm, type FormValues, type LabelDocument, type RenderOptions } from '@openlabel/core';
 import { ApiError, api, readLocal, useStore } from '../store';
+import { download } from '../io';
 import { availableTransports, ensureTransport, isPluginTransportId, normalizeTransportId, transportRender } from '../transports';
 import { Icon, NumberField } from '../ui';
 import { FormFields } from './FormFields';
@@ -11,7 +12,8 @@ type PrintCfg = Record<string, string | number>;
 function printTransport(cfg: PrintCfg): string {
   const raw = String(cfg.transport ?? '');
   if (raw === 'qz' || isPluginTransportId(raw)) return normalizeTransportId(raw); // browser-local plugin transport: handled in print() below, never sent to the server
-  if (cfg.transport === 'windows' || cfg.transport === 'cups' || cfg.transport === 'file') return cfg.transport;
+  if (cfg.transport === 'file') return cfg.fileMode === 'server' ? 'file' : 'download';
+  if (cfg.transport === 'windows' || cfg.transport === 'cups') return cfg.transport;
   return cfg.host ? 'tcp' : 'file';
 }
 
@@ -22,7 +24,8 @@ function printerLabel(cfg: PrintCfg): string {
     return `${label}: ${cfg.printer || '(system default)'}`;
   }
   if (t === 'tcp') return `${cfg.host}:${cfg.port ?? 9100}`;
-  if (t === 'file') return `file ${cfg.path || '(default name)'}`;
+  if (t === 'file') return `server file ${cfg.path || '(default name)'}`;
+  if (t === 'download') return `download ${cfg.path || '(default name)'}`;
   return String(cfg.printer || 'system default');
 }
 
@@ -118,11 +121,12 @@ export function FormPage({ id }: { id: string }) {
         if (live()) setMessage({ ok: true, text: `Printed ${res.labels} label(s) \u2192 ${def.label}: ${res.printer}` });
         return;
       }
-      const job = await api<{ labels: number; target?: string; pluginDrift?: string[] }>('/api/print', {
+      const job = await api<{ labels: number; target?: string; pluginDrift?: string[]; files?: { name: string; mime: string; data: string }[] }>('/api/print', {
         documentId: id, formValues: values, copies, format: cfg.format ?? 'zpl', dpi: cfg.dpi ?? 203, printPassword: password || undefined,
         failover: [{ transport, host: cfg.host || undefined, port: cfg.port || undefined, name: cfg.printer || undefined, path: cfg.path || undefined }],
       });
-      if (live()) setMessage({ ok: true, text: `Printed ${job.labels} label(s) → ${job.target ?? transport}${job.pluginDrift?.length ? `. Warning — plugins changed since approval: ${job.pluginDrift.join('; ')}` : ''}` });
+      for (const f of job.files ?? []) download(new Blob([Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0))], { type: f.mime }), f.name);
+      if (live()) setMessage({ ok: true, text: `${job.files ? 'Downloaded' : 'Printed'} ${job.labels} label(s) → ${job.target ?? transport}${job.pluginDrift?.length ? `. Warning — plugins changed since approval: ${job.pluginDrift.join('; ')}` : ''}` });
     } catch (e) {
       if (!live()) return;
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); setMessage({ ok: false, text: password ? 'Wrong print password.' : 'This label needs its print password.' }); }

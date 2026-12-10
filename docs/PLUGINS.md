@@ -20,7 +20,9 @@ In the designer: **File → Plugins…**
   Your open label is autosaved first.
 
 Managing plugins and restarting require the **admin** role (with `OPENLABEL_TOKENS`); every
-change is written to the audit log. Plugins live in `<data-dir>/plugins/<plugin id>/`
+change is written to the audit log. An admin can also let individual designers **install**
+plugins (`pluginInstall` / `pluginInstallUnapproved` in [USERS.md](USERS.md)); enabling,
+disabling, removing, settings and restarts stay admin-only. Plugins live in `<data-dir>/plugins/<plugin id>/`
 (default `~/.openlabel/plugins`), with enabled/disabled state in `plugins/state.json`.
 
 **Safe mode:** `openlabel serve --safe-mode` (or `OPENLABEL_PLUGINS=off`) starts without
@@ -32,6 +34,40 @@ designer page that needs it, `main.server` inside the server process — with th
 OpenLabel itself. The Plugins dialog marks such plugins **Full access**. Install only plugins
 you trust. (Isolation arrives in a later phase; until then declared `permissions` are
 disclosure, except `server.routes`, which a plugin must declare to register routes.)
+
+**Policy** (admin, **File → Plugins… → Policy**, or `openlabel plugin policy`), kept in
+`plugins/policy.json`:
+
+- **Approved plugins**: a list of plugin ids. With **Allow installing plugins outside the
+  approved list** off, any install or update of an unlisted plugin is refused, for admins too.
+  Non-admin installers are limited to the list unless their account also has
+  `pluginInstallUnapproved` and the switch is on.
+- **Run signed plugins only**: a plugin loads only when its folder carries a valid Ed25519
+  signature (`openlabel-signature.json`) from a **trusted key**. Others show as **Blocked**.
+  An admin can **Allow this version** of one plugin. That override is pinned to the plugin's
+  exact files (content sha256), so any change (an update, an edited file) blocks it again until
+  it is re-signed or allowed again. With signed-only on, non-admin installers can only install
+  validly signed plugins.
+- Non-admin installers can never install a plugin with **code** (`main.core`/`server`/`web`)
+  unless it is signed by a trusted key, whatever the switches say: an approved *id* says
+  nothing about the files, and plugin code runs with the server's full rights. They also
+  cannot downgrade an installed plugin. Refused installs are audited (`plugin-install-refused`).
+- Like other plugin changes, the policy decides what *runs* at the next restart; install
+  checks apply immediately.
+
+Signing, done by the plugin author or your release process:
+
+```
+openlabel plugin keygen --out acme-release      # acme-release.key (secret) + acme-release.pub
+openlabel plugin sign ./my-plugin --key acme-release.key   # after the last change; then zip the folder
+openlabel plugin policy --trust acme-release.pub --name "Acme release"   # or paste the .pub in the Policy panel
+openlabel plugin policy --require-signed on --approve acme.labels
+```
+
+The signature covers `openlabel-plugin-signature/v2`, the plugin id, version and a hash of every
+other file in the folder (length-prefixed path, size and sha256 per file; macOS `.DS_Store` /
+`__MACOSX` are skipped and symlinks make a folder unsignable). Adding the signature file does
+not change the plugin's fingerprint recorded with approvals and print jobs.
 
 **Settings, log:** a plugin with `configuration` gets a **Settings** form in the Plugins dialog
 (admin); changes apply immediately, without a restart. Secrets (`"secret": true`, always
@@ -48,6 +84,10 @@ openlabel plugin list [--json]
 openlabel plugin install acme.olplugin [--replace]
 openlabel plugin enable|disable|uninstall acme.labels
 openlabel plugin doctor [folder | plugin id] [--no-run]
+openlabel plugin keygen [--out name]
+openlabel plugin sign <folder> --key name.key
+openlabel plugin policy [--require-signed on|off] [--allow-unapproved on|off] [--approve id…] [--unapprove id…]
+                        [--trust key.pub --name "…"] [--untrust keyId] [--allow id] [--disallow id]
 ```
 
 `doctor` checks a plugin before you ship or install it: manifest, contributions, templates,

@@ -50,9 +50,49 @@ On top of roles, an admin can switch features **per user** (enforced server-side
 | `export` | File exports (PNG/PDF/JPG/… renders; SVG canvas preview stays on) |
 | `data` | Database/REST data-source queries |
 | `library` | Saving documents and templates to the library |
+| `printNetwork` | Printing to network printers (TCP/9100), printer status probe and test label |
+| `printSystem` | Printing to system printers (CUPS/Windows spooler); the printer list is empty without it |
+| `printFile` | **Save to server**: writing print files into the server's output folder |
+| `printDownload` | **Download**: getting the print file (ZPL/EPL/TSPL/PDF/PNG) in the browser |
+| `pluginInstall` | Installing plugins from the approved list (designer role or above). Plugins with code must be signed by a trusted key; no downgrades |
+| `pluginInstallUnapproved` | Also installing plugins outside the approved list (only while the server allows that) |
 
-New sign-ups default to everything **except** `plugins` (plugin code runs in the
-browser, so it is opt-in). Administrators always have full access and cannot be
+The print-destination switches apply on top of `printing`, to every target of a job
+(backup printers included) and to reprints. Plugin print transports (e.g. QZ Tray) follow
+the account's plugin access instead.
+
+**Plugin allow-list:** with `plugins` on, an account can be limited to some installed
+plugins (**Users → Permissions → Plugins this user may use**, or `pluginAllow` in
+`PATCH /api/users/:id`; `null` = all). Plugins outside the list contribute nothing to that
+user's designer (tools, templates, stock, themes, transports), and their browser code and
+server routes are refused. The server also refuses to render or print a label that uses a
+plugin outside the account's access (`PLUGIN_NOT_ALLOWED`), the same for accounts without
+`plugins`. Browser code under `/plugin-assets/` stays public like the web UI itself; it is
+refused only to a signed-in session that may not use that plugin.
+
+**Downloads** (`printDownload`) return the job in the response (up to 64 MB) and count as a
+print: serials advance, the job enters the print history and `afterPrint` automations run (the
+printer name in their record is `download: <file>`). `/api/render` to a printer language
+(ZPL/EPL/TSPL) needs `printing` + `printDownload`, and any non-SVG render of a label with a
+print password needs that password, like printing it.
+
+**Other server-side limits:**
+- Below the designer role, an inline label brings no automations of its own. The stored copy's
+  automations run, and SQL automations need `data`.
+- File data sources can read the data directory except the server's own state: `users.json`,
+  logs, counters, `plugins/`, `plugin-data/`, `documents/`, `fonts/` and `templates/`.
+- Renders are capped at 1000 records and 10 000 labels.
+- Print jobs are capped at 10 000 records; set `OPENLABEL_MAX_PRINT_RECORDS` to change it.
+- Form patterns that can backtrack exponentially are refused.
+- Print-password hashes are shown only to admins.
+- Usernames the server writes itself (`local`, `plugin`, …) are reserved.
+- Behind a TLS proxy, set `OPENLABEL_SECURE_COOKIES=1` so the session cookie is `Secure`.
+
+**Print history** is per user: non-admins see and reprint only their own jobs, and reprinting
+a job whose records came from the data source needs `data`.
+
+New sign-ups default to everything **except** `plugins`, `pluginInstall` and
+`pluginInstallUnapproved` (plugin code runs in the browser and the server, so it is opt-in). Administrators always have full access and cannot be
 feature-gated or locked out by these switches: an admin cannot disable, demote or
 delete their own account, and the last active administrator cannot be demoted,
 disabled or deleted at all.

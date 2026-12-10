@@ -7,6 +7,8 @@ export interface LoadOptions {
   baseDir?: string;
   /** When set, relative and absolute paths must resolve inside this directory. */
   sandbox?: string;
+  /** Paths inside the sandbox that must not be read (relative, '/'-separated), e.g. the server's own state files. */
+  sandboxDeny?: (relativePath: string) => boolean;
   /** When set, REST sources may only call these hostnames. */
   allowHosts?: string[];
   /** Runs a SELECT on a named server-side connection (Postgres, MySQL, SQLite). */
@@ -56,7 +58,7 @@ export function parseDelimited(text: string, delimiter: string): RecordData[] {
   });
 }
 
-function resolvePathImpl(p: string, baseDir: string, sandbox?: string): string {
+function resolvePathImpl(p: string, baseDir: string, sandbox?: string, deny?: (rel: string) => boolean): string {
   const abs = p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p);
   if (sandbox) {
     // Normalise to forward slashes: the joined candidate below uses '/', while a
@@ -83,6 +85,13 @@ function resolvePathImpl(p: string, baseDir: string, sandbox?: string): string {
     }
     const realTarget = join(realOrSelf(existing), ...rest);
     if (realTarget !== rootReal && !realTarget.startsWith(rootReal + sep)) throw new Error(`Data path is outside the allowed directory: ${p}`);
+    if (deny) {
+      // Judged on both the lexical and the real (symlink-resolved) path.
+      const rel = (x: string, r: string) => x.slice(r.length + 1).replace(/\\/g, '/');
+      if ((full !== root && deny(rel(full, root))) || (realTarget !== rootReal && deny(rel(realTarget, rootReal)))) {
+        throw new Error(`Data path is not readable as a data source: ${p}`);
+      }
+    }
     return full;
   }
   return abs ? p : `${baseDir}/${p}`;
@@ -262,7 +271,7 @@ function xmlRecords(xml: string): RecordData[] {
 export async function loadRecordsAsync(source: DataSource | undefined, opts: LoadOptions | string = {}): Promise<RecordData[]> {
   const o: LoadOptions = typeof opts === 'string' ? { baseDir: opts } : opts;
   const baseDir = o.baseDir ?? o.sandbox ?? process.cwd();
-  const resolvePath = (p: string, b: string) => resolvePathImpl(p, b, o.sandbox);
+  const resolvePath = (p: string, b: string) => resolvePathImpl(p, b, o.sandbox, o.sandboxDeny);
   if (!source) return [{}];
   switch (source.kind) {
     case 'inline': return source.records === undefined ? [{}] : asRecords(source.records, 'Inline records');

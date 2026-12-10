@@ -24,13 +24,15 @@ import {
 } from '@openlabel/plugin-api';
 import { CorePluginHost, assertDocument, corePluginData, type LabelDocument } from '@openlabel/core';
 import { PluginConfigStore, PluginLogs, ServerPluginHost, type ServerHostDeps } from './server-host.js';
+import { PluginPolicyStore, SIGNATURE_FILE, checkSignature, signatureHash, type PluginPolicy, type SignatureCheck, type SignatureStatus } from './policy.js';
 
 export const MAX_PLUGIN_UPLOAD = 20 * 1024 * 1024;
 const MAX_UNPACKED = 50 * 1024 * 1024;
 const MAX_FILES = 1000;
 const MAX_TEMPLATE_BYTES = 8 * 1024 * 1024;
 
-export type PluginStatus = 'active' | 'disabled' | 'error';
+/** `blocked`: refused by the plugin policy (signed plugins only). */
+export type PluginStatus = 'active' | 'disabled' | 'error' | 'blocked';
 
 export interface PluginInfo {
   id: string;
@@ -52,6 +54,22 @@ export interface PluginInfo {
   /** The version the running server loaded, when it differs (after an update). */
   loadedVersion?: string;
   sha256?: string;
+  /** Signature check against the trusted keys (see policy.ts). */
+  signature?: SignatureStatus;
+  signer?: string;
+  /** On the administrator's approved list. */
+  approved?: boolean;
+  /** An administrator allowed this exact build to run unsigned. */
+  override?: boolean;
+  /** Why the policy keeps it from running. */
+  blocked?: string;
+}
+
+/** What an install is checked against before the plugin is swapped in. */
+export interface InstallCandidate {
+  manifest: PluginManifest; sha256?: string; signature: SignatureCheck; exists: boolean; policy: PluginPolicy;
+  /** The installed plugin's version, when this is an update. */
+  installedVersion?: string;
 }
 
 export class PluginError extends Error {
@@ -71,15 +89,17 @@ const ASSET_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2',
 };
 
-interface Scanned { dir: string; manifest?: PluginManifest; errors: string[]; warnings: string[]; sha256?: string }
+interface Scanned { dir: string; manifest?: PluginManifest; errors: string[]; warnings: string[]; sha256?: string; /** What signatures and admin overrides pin (policy.ts). */ signHash?: string }
 
 const stateFile = (root: string) => join(root, 'state.json');
 
-/** Content fingerprint of a plugin folder (sorted relative paths + bytes). */
-function hashDir(dir: string): string {
+/** Content fingerprint of a plugin folder (sorted relative paths + bytes). The signature file
+ *  at the root is not part of it: it signs this very fingerprint. */
+export function hashDir(dir: string): string {
   const h = createHash('sha256');
   const walk = (d: string, rel: string) => {
     for (const name of readdirSync(d).sort()) {
+      if (!rel && name === SIGNATURE_FILE) continue;
       const full = join(d, name);
       const st = lstatSync(full);
       if (st.isSymbolicLink()) continue;
@@ -116,6 +136,8 @@ export class PluginManager {
   readonly logs: PluginLogs;
   /** Plugin settings and secrets (`plugins/config.json`). */
   readonly config: PluginConfigStore;
+  /** Approved list, signed-only mode, trusted keys and overrides (`plugins/policy.json`). */
+  readonly policy: PluginPolicyStore;
   private dataRoot: string;
 
   constructor(dataDir: string, private host: HostInfo, private enabled = true, log: (msg: string) => void = (m) => console.warn(m)) {
@@ -125,6 +147,7 @@ export class PluginManager {
     this.dataRoot = join(dataDir, 'plugin-data');
     mkdirSync(this.root, { recursive: true });
     this.config = new PluginConfigStore(join(this.root, 'config.json'));
+    this.policy = new PluginPolicyStore(join(this.root, 'policy.json'));
     // Leftovers of an install/uninstall interrupted by a crash.
     for (const d of readdirSync(this.root)) if (/^\.(staging|trash)-/.test(d)) rmSync(join(this.root, d), { recursive: true, force: true });
     if (enabled) this.load();
@@ -169,6 +192,7 @@ export class PluginManager {
       try { this.readTemplate(dir, t); } catch (e) { out.errors.push(`template "${t.id}": ${(e as Error).message}`); }
     }
     try { out.sha256 = hashDir(dir); } catch { /* unreadable folder: reported via errors above */ }
+    try { out.signHash = signatureHash(dir); } catch { /* symlink/unreadable: never validly signed */ }
     return out;
   }
 
@@ -193,12 +217,16 @@ export class PluginManager {
   /** Boot-time snapshot: validate everything, resolve dependencies, load declarative content. */
   private load(): void {
     const { disabled } = this.readState();
+    const policy = this.policy.get();
     const scanned = this.folders().map((name) => ({ name, s: this.scanDir(join(this.root, name)) }));
     const candidates: PluginManifest[] = [];
+    const blocked = new Map<string, string>();
     for (const { name, s } of scanned) {
       const m = s.manifest;
       if (m && m.id !== name) s.errors.push(`folder name "${name}" must equal the plugin id "${m.id}"`);
-      if (m && !s.errors.length && !disabled.includes(m.id)) candidates.push(m);
+      const why = m && !s.errors.length ? this.policy.blockReason(policy, m.id, s.signHash, checkSignature(s.dir, m.id, m.version, s.signHash, policy.trustedKeys)) : undefined;
+      if (m && why) blocked.set(m.id, why);
+      if (m && !s.errors.length && !why && !disabled.includes(m.id)) candidates.push(m);
     }
     const res = resolveLoadOrder(candidates, this.host);
     const why = new Map(res.disabled.map((d) => [d.id, d.reasons]));
@@ -206,7 +234,7 @@ export class PluginManager {
       const m = s.manifest;
       const id = m?.id ?? name;
       const errors = [...s.errors, ...(why.get(id) ?? [])];
-      const status: PluginStatus = errors.length ? 'error' : m && disabled.includes(m.id) ? 'disabled' : 'active';
+      const status: PluginStatus = errors.length ? 'error' : m && disabled.includes(m.id) ? 'disabled' : blocked.has(id) ? 'blocked' : 'active';
       this.bootInfo.set(id, this.info(m, id, status, errors, s.warnings, s.sha256));
     }
     for (const id of res.order) {
@@ -231,6 +259,7 @@ export class PluginManager {
   /** Installed plugins as they are on disk now, with what is waiting for a restart. */
   list(): PluginInfo[] {
     const { disabled } = this.readState();
+    const policy = this.policy.get();
     const out: PluginInfo[] = [];
     const seen = new Set<string>();
     for (const name of this.folders()) {
@@ -241,13 +270,20 @@ export class PluginManager {
       const isDisabled = !!s.manifest && disabled.includes(id);
       const errors = s.errors.length ? s.errors : boot?.status === 'error' && boot.sha256 === s.sha256 ? boot.errors : [];
       // A code failure of a still-loaded plugin stays visible (it was loaded, then rolled back).
-      const info = this.info(s.manifest, id, errors.length ? 'error' : isDisabled ? 'disabled' : 'active', errors, s.warnings, s.sha256);
+      const sig = s.manifest ? checkSignature(s.dir, id, s.manifest.version, s.signHash, policy.trustedKeys) : { status: 'unsigned' as const };
+      const blockedWhy = s.manifest && !errors.length ? this.policy.blockReason(policy, id, s.signHash, sig) : undefined;
+      const info = this.info(s.manifest, id, errors.length ? 'error' : isDisabled ? 'disabled' : blockedWhy ? 'blocked' : 'active', errors, s.warnings, s.sha256);
+      info.signature = sig.status;
+      if (sig.signer) info.signer = sig.signer;
+      info.approved = policy.approved.includes(id);
+      if (s.signHash && policy.overrides.some((o) => o.id === id && o.sha256 === s.signHash)) info.override = true;
+      if (blockedWhy) info.blocked = blockedWhy;
       if (this.enabled) {
         const wasLoaded = this.loaded.get(id);
         if (!boot) info.pending = 'install';
         else if (boot.sha256 !== s.sha256) { info.pending = 'update'; if (boot.version !== info.version) info.loadedVersion = boot.version; }
-        else if (isDisabled && wasLoaded) info.pending = 'disable';
-        else if (!isDisabled && !wasLoaded && boot.status === 'disabled') info.pending = 'enable';
+        else if ((isDisabled || blockedWhy) && wasLoaded) info.pending = 'disable';
+        else if (!isDisabled && !blockedWhy && !wasLoaded && (boot.status === 'disabled' || boot.status === 'blocked')) info.pending = 'enable';
       }
       out.push(info);
     }
@@ -297,6 +333,18 @@ export class PluginManager {
   /** Whether a plugin's code is running (core and, if it has one, server entry). */
   isRunning(id: string): boolean { return this.core.isActive(id); }
 
+  /** Signature hash of an installed plugin as it is on disk now (what an admin override pins). */
+  installedHash(id: string): string | undefined {
+    if (!isPluginId(id) || !existsSync(join(this.root, id))) return undefined;
+    try { return signatureHash(join(this.root, id)); } catch { return undefined; }
+  }
+
+  /** Content fingerprint (as shown in the plugin list) of an installed plugin now. */
+  installedFingerprint(id: string): string | undefined {
+    if (!isPluginId(id) || !existsSync(join(this.root, id))) return undefined;
+    try { return hashDir(join(this.root, id)); } catch { return undefined; }
+  }
+
   /** The manifest of an installed plugin (loaded or not), for settings and logs. */
   installedManifest(id: string): PluginManifest | undefined {
     if (!isPluginId(id) || !existsSync(join(this.root, id))) return undefined;
@@ -340,11 +388,11 @@ export class PluginManager {
     } catch { return undefined; }
   }
 
-  getTemplates(): { id: string; name: string; description: string; build: () => LabelDocument }[] {
-    const out: { id: string; name: string; description: string; build: () => LabelDocument }[] = [];
+  getTemplates(): { id: string; name: string; description: string; pluginId: string; build: () => LabelDocument }[] {
+    const out: { id: string; name: string; description: string; pluginId: string; build: () => LabelDocument }[] = [];
     for (const t of this.contributions.templates) {
       const doc = this.loaded.get(t.pluginId)?.templates.get(t.id);
-      if (doc) out.push({ id: t.id, name: t.name, description: t.description, build: () => structuredClone(doc) });
+      if (doc) out.push({ id: t.id, name: t.name, description: t.description, pluginId: t.pluginId, build: () => structuredClone(doc) });
     }
     return out;
   }
@@ -360,7 +408,7 @@ export class PluginManager {
    * staging folder, then swaps it in atomically. Refuses to overwrite an installed plugin unless
    * `replace` is set (the UI asks first).
    */
-  install(fileName: string, bytes: Uint8Array, replace = false): PluginInfo {
+  install(fileName: string, bytes: Uint8Array, replace = false, check?: (c: InstallCandidate) => void): PluginInfo {
     if (bytes.length > MAX_PLUGIN_UPLOAD) throw new PluginError(413, 'Plugin file is larger than 20 MB');
     const files = this.unpack(fileName, bytes);
     const staging = join(this.root, `.staging-${randomBytes(6).toString('hex')}`);
@@ -373,6 +421,13 @@ export class PluginManager {
       const s = this.scanDir(staging);
       if (!s.manifest || s.errors.length) throw new PluginError(422, `Invalid plugin: ${[...s.errors].join('; ')}`, 'INVALID_PLUGIN', { errors: s.errors });
       const target = join(this.root, s.manifest.id);
+      // Policy (approved list, signatures, the caller's rights) is judged on the staged files.
+      if (check) {
+        const policy = this.policy.get();
+        let installedVersion: string | undefined;
+        try { installedVersion = (JSON.parse(readFileSync(join(target, 'plugin.json'), 'utf8')) as { version?: string }).version; } catch { /* not installed */ }
+        check({ manifest: s.manifest, sha256: s.sha256, exists: existsSync(target), policy, installedVersion, signature: checkSignature(staging, s.manifest.id, s.manifest.version, s.signHash, policy.trustedKeys) });
+      }
       if (existsSync(target)) {
         let installed = '?';
         try { installed = (JSON.parse(readFileSync(join(target, 'plugin.json'), 'utf8')) as { version?: string }).version ?? '?'; } catch { /* unreadable */ }

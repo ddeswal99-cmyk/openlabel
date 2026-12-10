@@ -51,11 +51,23 @@ export function validateField(field: FormField, value: unknown): string | null {
   }
   if (field.pattern) {
     let re: RegExp;
+    // Patterns can come from an inline (caller-supplied) form: refuse the shapes that backtrack
+    // exponentially (a quantified group containing a quantifier, or backreferences) and bound
+    // the input, so validation cannot stall the server.
+    if (typeof field.pattern !== 'string' || field.pattern.length > 200 || isUnsafePattern(field.pattern)) {
+      return `${field.label ?? field.name} has an unsupported validation pattern (nested repetition or too long)`;
+    }
+    if (String(value).length > 1000) return `${field.label ?? field.name} is too long to validate (max 1000 characters)`;
     try { re = new RegExp(field.pattern); } catch { return `${field.label ?? field.name} has an invalid validation pattern`; }
     if (!re.test(String(value))) return `${field.label ?? field.name} does not match ${field.pattern}`;
   }
   return null;
 }
+
+/** Patterns that can backtrack exponentially: a repeated group anywhere while some group holds a
+ *  quantifier or alternation (`(a+)+`, `((a+))+`, `(a|aa)*`), or a backreference. Coarse on purpose. */
+const isUnsafePattern = (p: string): boolean =>
+  /\\[1-9]/.test(p) || (/\)\s*(?:[+*]|\{\d+,)/.test(p) && /\((?:[^)\\]|\\.)*(?:[+*|]|\{\d+,)/.test(p));
 
 export function validateForm(form: FormDef, values: FormValues): FormValidationError[] {
   const errors: FormValidationError[] = [];

@@ -295,7 +295,8 @@ describe('socket trigger and webhooks', () => {
         ...sampleLabel(),
         automations: [{ on: 'afterPrint', actions: [{ type: 'webhook', url: `http://127.0.0.1:${port}/hook` }] }],
       };
-      const printed = await s.call('POST', '/api/print', 'o', { document: doc, format: 'pdf', transport: 'file', path: 'hook-test.pdf' });
+      // A designer's inline label (operators' inline labels bring no automations of their own).
+      const printed = await s.call('POST', '/api/print', 'a', { document: doc, format: 'pdf', transport: 'file', path: 'hook-test.pdf' });
       expect(printed.statusCode).toBe(200);
       expect(printed.json().automationErrors.join()).toMatch(/redirects are not followed/);
       await s.app.close();

@@ -204,6 +204,7 @@ export function PrintDialog() {
   const [cfg, setCfg] = useState(() => {
     const c = saved('openlabel:print', {
       transport: 'tcp' as Transport, format: 'zpl' as PFormat, host: '', port: 9100, printer: '', path: '', backup: '', dpi: 203,
+      fileMode: 'download' as 'download' | 'server',
     });
     // The label's own printer resolution (page settings) wins: stretched barcodes are previewed at it.
     const pageDpi = useStore.getState().doc.page.printer?.dpi;
@@ -227,7 +228,19 @@ export function PrintDialog() {
   // Any config edit invalidates an in-flight printer check (its answer names the old host/port).
   const up = (p: Partial<typeof cfg>) => { checkSeq.current++; setCfg((prev) => ({ ...prev, ...p })); };
   const sysTransport: Transport = system.platform === 'win32' ? 'windows' : 'cups';
-  const active: Transport = cfg.transport === 'cups' || cfg.transport === 'windows' ? sysTransport : normalizeTransportId(cfg.transport);
+  // Print destinations the account may use (the server enforces the same switches).
+  const account = useStore((st) => st.account);
+  const can = (f: string) => !account || account.role === 'admin' || account.features[f] !== false;
+  const canDownload = can('printDownload');
+  const canServerFile = can('printFile');
+  const builtins = ([['tcp', t('Network printer'), can('printNetwork')], [sysTransport, t('System printer'), can('printSystem')], ['file', t('Save to file'), canDownload || canServerFile]] as const)
+    .filter(([, , ok]) => ok).map(([v, l]) => [v, l] as const);
+  // Plugin transports print from the browser (the server cannot gate them): offered only with printing on.
+  const plugins = can('printing') ? availableTransports() : [];
+  const wantedTransport: Transport = cfg.transport === 'cups' || cfg.transport === 'windows' ? sysTransport : normalizeTransportId(cfg.transport);
+  // A remembered destination the account can no longer use falls back to the first allowed one.
+  const active: Transport = builtins.some(([v]) => v === wantedTransport) || isPluginTransportId(wantedTransport)
+    ? wantedTransport : (builtins[0]?.[0] ?? plugins[0]?.id ?? wantedTransport);
   const isPlugin = isPluginTransportId(active);
   // Re-render when the server's transport contributions arrive/change.
   useStore((st) => st.plugins.printTransports);
@@ -306,27 +319,33 @@ export function PrintDialog() {
     } finally { setBusy(false); printSubmit.inFlight = false; }
   };
 
-  const submit = async () => {
-    if (busy) return;
+  const printDisabled = busy || (active === 'tcp' && !cfg.host) || (!builtins.length && !isPlugin);
+  const submit = async (fileMode: 'download' | 'server' = canDownload && (cfg.fileMode !== 'server' || !canServerFile) ? 'download' : 'server') => {
+    if (busy || (active !== 'file' && printDisabled)) return;
     if (isPlugin) return submitPluginTransport();
     setBusy(true);
     printSubmit.inFlight = true;
-    writeLocal('openlabel:print', JSON.stringify(cfg));
+    // Remember what was actually used (the form page prints with these settings).
+    writeLocal('openlabel:print', JSON.stringify({ ...cfg, transport: active, ...(active === 'file' ? { fileMode } : {}) }));
     const st = s();
+    const downloading = active === 'file' && fileMode === 'download';
     const failover = [
-      { transport: active, host: cfg.host || undefined, port: cfg.port, name: cfg.printer || undefined, path: cfg.path || undefined },
-      ...(cfg.backup ? cfg.backup.split(',').map((h) => h.trim()).filter(Boolean).map((h) => {
+      { transport: downloading ? 'download' : active, host: cfg.host || undefined, port: cfg.port, name: cfg.printer || undefined, path: cfg.path || undefined },
+      // Backup printers only apply to network printing (a remembered list must not follow a file/system job).
+      ...(active === 'tcp' && cfg.backup ? cfg.backup.split(',').map((h) => h.trim()).filter(Boolean).map((h) => {
         const [host, portText] = h.split(':');
         const port = Number(portText);
         return { transport: 'tcp' as const, host: host!.trim(), port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9100 };
       }) : []),
     ];
     try {
-      const job = await api<{ labels: number; target?: string; automationErrors?: string[]; pluginDrift?: string[] }>('/api/print', {
+      const job = await api<{ labels: number; target?: string; automationErrors?: string[]; pluginDrift?: string[]; files?: { name: string; mime: string; data: string }[] }>('/api/print', {
         document: st.doc, format: cfg.format, copies, dpi: cfg.dpi, failover, printPassword: password || undefined,
         ...(scope === 'current' ? { records: [st.records[st.activeRecord] ?? {}] } : scope === 'all' ? { records: st.records } : { allRecords: true }),
       });
-      st.toast(`Printed ${job.labels} label(s) → ${job.target ?? active}${job.automationErrors?.length ? ` (${job.automationErrors.length} automation warning(s))` : ''}`, job.automationErrors?.length ? 'info' : 'success');
+      for (const f of job.files ?? []) download(new Blob([Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0))], { type: f.mime }), f.name);
+      const where = downloading ? `downloaded ${job.files?.map((f) => f.name).join(', ') ?? ''}` : `→ ${job.target ?? active}`;
+      st.toast(`${downloading ? 'Rendered' : active === 'file' ? 'Saved' : 'Printed'} ${job.labels} label(s) ${where}${job.automationErrors?.length ? ` (${job.automationErrors.length} automation warning(s))` : ''}`, job.automationErrors?.length ? 'info' : 'success');
       // Printed, but the plugins that shape this label changed since it was approved (audited on the server).
       if (job.pluginDrift?.length) st.toast(`Plugin changes since approval — check the output: ${job.pluginDrift.join('; ')}`, 'error');
       st.set({ dialog: null });
@@ -342,13 +361,18 @@ export function PrintDialog() {
   return (
     <Modal title={t('Print')} onClose={close} footer={<>
       <button class="btn" disabled={busy} onClick={close}>{t('Cancel')}</button>
-      <button class="btn primary" disabled={busy || (active === 'tcp' && !cfg.host)} onClick={submit}><Icon name="print" size={15} /> {busy ? '…' : t('Print')}</button>
+      {active === 'file' ? <>
+        {canServerFile && <button class={`btn${canDownload ? '' : ' primary'}`} disabled={busy} title="Write the file into the server's output folder" onClick={() => void submit('server')}><Icon name="save" size={15} /> {t('Save to server')}</button>}
+        {canDownload && <button class="btn primary" disabled={busy} title="Download the printer file to this computer" onClick={() => void submit('download')}><Icon name="download" size={15} /> {busy ? '…' : t('Download')}</button>}
+      </> : (
+        <button class="btn primary" disabled={printDisabled} onClick={() => void submit()}><Icon name="print" size={15} /> {busy ? '…' : t('Print')}</button>
+      )}
     </>}>
       <div class="seg wide tabs" role="group" aria-label={t('Printer')}>
-        {([['tcp', t('Network printer')], [sysTransport, t('System printer')], ['file', t('Save to file')]] as const).map(([v, l]) => (
+        {builtins.map(([v, l]) => (
           <button key={v} class={active === v ? 'active' : ''} aria-pressed={active === v} onClick={() => { up({ transport: v as Transport }); setCheck(null); }}>{l}</button>
         ))}
-        {availableTransports().map((tr) => (
+        {plugins.map((tr) => (
           <button key={tr.id} class={active === tr.id ? 'active' : ''} aria-pressed={active === tr.id} title={`Via the ${tr.pluginId} plugin`} onClick={() => { up({ transport: tr.id }); setCheck(null); }}>{tr.label}</button>
         ))}
       </div>
@@ -365,7 +389,7 @@ export function PrintDialog() {
             </select>
           </Field>
         )}
-        {active === 'file' && <TextField label="File name (server output folder)" value={cfg.path} placeholder="label.zpl" onChange={(v) => up({ path: v })} />}
+        {active === 'file' && <TextField label="File name" value={cfg.path} placeholder={`${(useStore.getState().doc.name || 'label').replace(/[^\w.-]+/g, '-')}.${cfg.format}`} onChange={(v) => up({ path: v })} />}
         {isPlugin && transportDef && !transportDef.mountSettings && <TextField label="Printer" value={cfg.printer} placeholder="(transport default)" onChange={(v) => up({ printer: v })} />}
         <Select<PFormat> label={t('Printer language')} value={cfg.format} onChange={(v) => up({ format: v, ...(v === 'pdf' || v === 'png' ? { dpi: 300 } : {}) })}
           options={[['zpl', 'ZPL (Zebra)'], ['epl', 'EPL2 (Eltron/Zebra)'], ['tspl', 'TSPL (TSC, Xprinter…)'], ['tspl2', 'TSPL2 (TSC)'], ['pdf', 'PDF (any printer)'], ['png', 'PNG image']]} />
@@ -395,6 +419,10 @@ export function PrintDialog() {
         : <p class="hint">{transportMissing
           ? 'This print transport’s plugin is not installed or not enabled on this server. Pick another transport, or install it from Plugins.'
           : transportDef ? 'This transport has no settings panel.' : 'Loading print transport\u2026'}</p>)}
+      {active === 'file' && <p class="hint">{canDownload && canServerFile
+        ? 'Download saves the printer file on this computer; Save to server writes it into the server\'s output folder.'
+        : canDownload ? 'The printer file downloads to this computer.' : 'The file is written into the server\'s output folder.'}</p>}
+      {!builtins.length && !plugins.length && <p class="warn">Printing to every destination is turned off for your account. Ask an administrator.</p>}
       {needPassword && <Field label="Print password" wide><input type="password" autoFocus autoComplete="off" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} /></Field>}
     </Modal>
   );
@@ -602,10 +630,80 @@ function TokenField() {
 // ---------------------------------------------------------------------------------------------
 interface PluginRow {
   id: string; version: string; displayName: string; description?: string; publisher?: string;
-  status: 'active' | 'disabled' | 'error'; errors: string[]; warnings: string[]; contributes: string[]; permissions: string[]; code?: string[]; settings?: boolean;
+  status: 'active' | 'disabled' | 'error' | 'blocked'; errors: string[]; warnings: string[]; contributes: string[]; permissions: string[]; code?: string[]; settings?: boolean;
   pending?: 'install' | 'update' | 'enable' | 'disable' | 'remove'; loadedVersion?: string;
+  signature?: 'valid' | 'unsigned' | 'invalid' | 'untrusted'; signer?: string; approved?: boolean; override?: boolean; blocked?: string; sha256?: string;
 }
-interface PluginsState { safeMode: boolean; restartRequired: boolean; canRestart: boolean; plugins: PluginRow[] }
+interface PluginsState {
+  safeMode: boolean; restartRequired: boolean; canRestart: boolean; plugins: PluginRow[];
+  /** Older servers omit these: treat the caller as an admin who may install. */
+  admin?: boolean; canInstall?: boolean; requireSigned?: boolean; allowUnapproved?: boolean;
+}
+interface PolicyView {
+  approved: string[]; allowUnapproved: boolean; requireSigned: boolean;
+  trustedKeys: { id: string; name: string; addedAt: string; publicKey: string }[];
+  overrides: { id: string; sha256: string; by?: string; at: string }[];
+}
+const SIGNATURE_TEXT: Record<NonNullable<PluginRow['signature']>, string> = {
+  valid: 'Signed', unsigned: 'Unsigned', invalid: 'Invalid signature', untrusted: 'Signed by an untrusted key',
+};
+
+/** Admin: approved plugin list, install/sign switches and trusted signing keys. */
+function PluginPolicyPanel({ onChanged }: { onChanged: () => void }) {
+  const s = useStore.getState;
+  const [policy, setPolicy] = useState<PolicyView | null>(null);
+  const [approvedText, setApprovedText] = useState('');
+  const [keyName, setKeyName] = useState('');
+  const [keyPem, setKeyPem] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const apply = (p: PolicyView) => { setPolicy(p); setApprovedText(p.approved.join('\n')); };
+  useEffect(() => { api<PolicyView>('/api/plugins/policy').then(apply).catch((e) => setError((e as Error).message)); }, []);
+  const call = async (path: string, body: unknown, done: string) => {
+    setBusy(true);
+    try { apply(await api<PolicyView>(path, body)); s().toast(done, 'success'); onChanged(); return true; }
+    catch (e) { s().toast((e as Error).message, 'error'); return false; }
+    finally { setBusy(false); }
+  };
+  if (error) return <p class="warn">{error}</p>;
+  if (!policy) return <p class="hint">Loading policy…</p>;
+  const approved = approvedText.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+  return (
+    <div class="policy-box">
+      <div class="menu-label">Plugin policy</div>
+      <Field label="Approved plugins (one id per line, e.g. acme.labels)" wide>
+        <textarea value={approvedText} spellcheck={false} onInput={(e) => setApprovedText((e.target as HTMLTextAreaElement).value)} />
+      </Field>
+      <Toggle label="Allow installing plugins outside the approved list" checked={policy.allowUnapproved}
+        onChange={(v) => void call('/api/plugins/policy', { allowUnapproved: v }, v ? 'Unlisted plugins may be installed' : 'Only approved plugins may be installed')} />
+      <Toggle label="Run signed plugins only (trusted keys below; admins can allow a specific version)" checked={policy.requireSigned}
+        onChange={(v) => void call('/api/plugins/policy', { requireSigned: v }, `Signed-only mode ${v ? 'on' : 'off'} — restart to apply`)} />
+      {policy.requireSigned && !policy.trustedKeys.length && <p class="warn">No trusted keys yet: every plugin without an admin override will be blocked after a restart.</p>}
+      <div class="btn-row">
+        <button class="btn small primary" disabled={busy || approved.join('\n') === policy.approved.join('\n')} onClick={() => void call('/api/plugins/policy', { approved }, 'Approved list saved')}>Save approved list</button>
+      </div>
+      <div class="menu-label">Trusted signing keys (Ed25519)</div>
+      {policy.trustedKeys.length ? policy.trustedKeys.map((k) => (
+        <div key={k.id} class="key-row">
+          <b>{k.name}</b> <code>{k.id}</code> <span class="muted">added {k.addedAt.slice(0, 10)}</span>
+          <button class="btn small danger" disabled={busy} onClick={() => { if (confirm(`Stop trusting ${k.name}? Plugins signed only by it are blocked after a restart in signed-only mode.`)) void call('/api/plugins/policy/keys/remove', { id: k.id }, `Removed ${k.name}`); }}>Remove</button>
+        </div>
+      )) : <p class="hint">None. Create a key with <code>openlabel plugin keygen</code> and sign a plugin folder with <code>openlabel plugin sign</code>.</p>}
+      <div class="grid2 stack-narrow">
+        <TextField label="Key name" value={keyName} placeholder="Acme release key" onChange={setKeyName} />
+        <Field label="Public key (PEM)" wide>
+          <textarea value={keyPem} spellcheck={false} placeholder="-----BEGIN PUBLIC KEY-----" onInput={(e) => setKeyPem((e.target as HTMLTextAreaElement).value)} />
+        </Field>
+      </div>
+      <div class="btn-row">
+        <button class="btn small" disabled={busy || !keyName.trim() || !keyPem.trim()} onClick={async () => {
+          if (await call('/api/plugins/policy/keys', { name: keyName, publicKey: keyPem }, `Trusted ${keyName.trim()}`)) { setKeyName(''); setKeyPem(''); }
+        }}>Trust key</button>
+      </div>
+      <p class="hint">Policy changes that affect which plugins run apply after a server restart.</p>
+    </div>
+  );
+}
 
 const PENDING_TEXT: Record<NonNullable<PluginRow['pending']>, string> = {
   install: 'Installed — restart to load', update: 'Updated — restart to load', enable: 'Enabled — restart to load',
@@ -647,6 +745,7 @@ export function PluginsDialog() {
   const [panel, setPanel] = useState<{ id: string; kind: 'settings' | 'log' } | null>(null);
   const togglePanel = (id: string, kind: 'settings' | 'log') => setPanel((p) => (p?.id === id && p.kind === kind ? null : { id, kind }));
   const [restarting, setRestarting] = useState(false);
+  const [showPolicy, setShowPolicy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const close = () => { if (!restarting) s().set({ dialog: null }); };
   const loadSeq = useRef(0);
@@ -662,7 +761,7 @@ export function PluginsDialog() {
     beginBusy('install');
     try {
       const info = await api<PluginRow>('/api/plugins/install', { name, content, replace: replaceExisting });
-      s().toast(`${info.displayName} ${info.version} ${replaceExisting ? 'updated' : 'installed'} — restart the server to load it`, 'success');
+      s().toast(`${info.displayName} ${info.version} ${replaceExisting ? 'updated' : 'installed'} — ${state?.admin === false ? 'an administrator must restart the server to load it' : 'restart the server to load it'}${info.blocked ? '. It is blocked until signed or allowed by an administrator' : ''}`, info.blocked ? 'info' : 'success');
       setReplace(null);
       await load();
     } catch (e) {
@@ -701,18 +800,30 @@ export function PluginsDialog() {
   };
 
   const plugins = state?.plugins ?? [];
+  const isAdmin = state?.admin !== false;
+  const canInstall = state?.canInstall !== false;
+  const setApproved = async (p: PluginRow, on: boolean) => {
+    try {
+      const pol = await api<PolicyView>('/api/plugins/policy');
+      const next = on ? [...pol.approved, p.id] : pol.approved.filter((x) => x !== p.id);
+      await act(p.id, '/api/plugins/policy', { approved: next }, `${p.displayName} ${on ? 'approved' : 'removed from the approved list'}`);
+    } catch (e) { s().toast((e as Error).message, 'error'); }
+  };
   return (
     <Modal title={t('Plugins')} onClose={close} wide footer={<>
       <button class="btn" onClick={close} disabled={restarting}>{t('Close')}</button>
+      {isAdmin && state && <button class={`btn${showPolicy ? ' active' : ''}`} onClick={() => setShowPolicy(!showPolicy)}>Policy</button>}
       {state?.canRestart && (
         <button class={`btn${state.restartRequired ? ' primary' : ''}`} disabled={restarting} onClick={() => void restart()}>
           <Icon name="undo" size={15} /> {restarting ? 'Restarting…' : 'Restart server'}
         </button>
       )}
-      <button class="btn primary" disabled={busyIds.length > 0 || restarting} onClick={() => fileRef.current?.click()}>
+      {canInstall && <button class="btn primary" disabled={busyIds.length > 0 || restarting} onClick={() => fileRef.current?.click()}>
         <Icon name="upload" size={15} /> {busyIds.includes('install') ? 'Installing…' : 'Install plugin…'}
-      </button>
+      </button>}
     </>}>
+      {isAdmin && showPolicy && <PluginPolicyPanel onChanged={() => void load()} />}
+      {state?.requireSigned && <p class="hint">This server runs signed plugins only.</p>}
       <input ref={fileRef} type="file" accept=".zip,.olplugin,.json,application/zip,application/json" hidden onChange={(e) => {
         const input = e.target as HTMLInputElement;
         const f = input.files?.[0];
@@ -753,17 +864,30 @@ export function PluginsDialog() {
             <li key={p.id} class={`plugin-card ${p.status}`}>
               <div class="plugin-head">
                 <span class="plugin-title"><b>{p.displayName}</b> <span class="muted">{p.version}{p.loadedVersion ? ` (running ${p.loadedVersion})` : ''}</span></span>
-                <span class={`badge plugin-${p.status}`}>{p.status === 'active' ? 'Active' : p.status === 'disabled' ? 'Disabled' : 'Error'}</span>
+                <span class={`badge plugin-${p.status}`}>{p.status === 'active' ? 'Active' : p.status === 'disabled' ? 'Disabled' : p.status === 'blocked' ? 'Blocked' : 'Error'}</span>
                 {p.pending && <span class="badge pending">{PENDING_TEXT[p.pending]}</span>}
+                {p.signature && <span class={`badge ${p.signature === 'valid' ? 'sig-valid' : p.signature === 'unsigned' ? '' : 'sig-bad'}`} title={p.signer ? `Signed by ${p.signer}` : undefined}>{SIGNATURE_TEXT[p.signature]}{p.signer ? `: ${p.signer}` : ''}</span>}
+                {p.override && <span class="badge" title="An administrator allowed this exact version to run without a trusted signature">Allowed by admin</span>}
+                {isAdmin && p.approved !== undefined && <span class="badge">{p.approved ? 'Approved' : 'Not on approved list'}</span>}
                 {!!p.code?.length && <span class="badge full-access" title={`Runs ${p.code.join('/')} code with full access to the server and to this page. Start with --safe-mode (server) or ?safe=1 (browser) to skip plugin code.`}>Full access</span>}
               </div>
               <div class="plugin-meta"><code>{p.id}</code>{p.publisher ? ` · by ${p.publisher}` : ''}{p.contributes.length ? ` · adds ${p.contributes.join(', ')}` : ''}</div>
               {p.description && <p class="plugin-desc">{p.description}</p>}
               {p.permissions.length > 0 && <div class="plugin-meta">Permissions: {p.permissions.map((x) => <code key={x}>{x}</code>)}</div>}
               {p.errors.length > 0 && <ul class="plugin-errors">{p.errors.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+              {p.blocked && <ul class="plugin-errors"><li>{p.blocked}</li></ul>}
               {p.warnings.length > 0 && <ul class="plugin-warnings">{p.warnings.map((x, i) => <li key={i}>{x}</li>)}</ul>}
-              {p.pending !== 'remove' && (
+              {p.pending !== 'remove' && isAdmin && (
                 <div class="btn-row">
+                  {(p.blocked || p.override) && (
+                    <button class="btn small" disabled={busyIds.includes(p.id) || restarting} title="Pinned to the plugin's current files: any change needs a new signature or a new decision"
+                      onClick={() => void act(p.id, '/api/plugins/policy/override', { id: p.id, allow: !p.override, sha256: p.sha256 }, p.override ? `${p.displayName}: override removed — restart to apply` : `${p.displayName} ${p.version} allowed — restart to load it`)}>
+                      {p.override ? 'Revoke override' : 'Allow this version'}
+                    </button>
+                  )}
+                  {p.approved !== undefined && (
+                    <button class="btn small" disabled={busyIds.includes(p.id) || restarting} onClick={() => void setApproved(p, !p.approved)}>{p.approved ? 'Unapprove' : 'Approve'}</button>
+                  )}
                   {p.status !== 'error' && (
                     <button class="btn small" disabled={busyIds.includes(p.id) || restarting} onClick={() => void act(p.id, '/api/plugins/enable', { id: p.id, enabled: p.status === 'disabled' }, `${p.displayName} ${p.status === 'disabled' ? 'enabled' : 'disabled'} — restart to apply`)}>
                       {p.status === 'disabled' ? 'Enable' : 'Disable'}

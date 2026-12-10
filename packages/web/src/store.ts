@@ -17,6 +17,8 @@ export interface AccountUser {
   role: string;
   status?: string;
   features: Record<string, boolean>;
+  /** Plugins this account may use; absent = all installed plugins. */
+  pluginAllow?: string[];
   mustChangePassword?: boolean;
   legacy?: boolean;
 }
