@@ -55,7 +55,10 @@ export function parseDelimited(text: string, delimiter: string): RecordData[] {
 function resolvePathImpl(p: string, baseDir: string, sandbox?: string): string {
   const abs = p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p);
   if (sandbox) {
-    const root = sandbox.replace(/[\\/]+$/, '');
+    // Normalise to forward slashes: the joined candidate below uses '/', while a
+    // Windows root from path.resolve carries '\\' — comparing the two verbatim would
+    // reject every in-sandbox path on win32.
+    const root = sandbox.replace(/[\\/]+$/, '').replace(/\\/g, '/');
     const parts: string[] = [];
     for (const seg of (abs ? p : `${root}/${p}`).split(/[\\/]+/)) {
       if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg);
@@ -165,6 +168,8 @@ export function stripSqlNoise(sql: string): string {
  * friends are refused before any host callback or driver sees them.
  */
 const SQL_WRITES = new Set(['insert', 'update', 'delete', 'drop', 'create', 'alter', 'truncate', 'grant', 'revoke', 'copy', 'call', 'execute', 'vacuum', 'attach', 'detach', 'pragma', 'merge']);
+/** Keywords after which a verb-named word is an identifier (table/column/alias), not a statement. */
+const SQL_IDENT_PREV = new Set(['as', 'select', 'from', 'join', 'inner', 'left', 'right', 'full', 'cross', 'outer', 'natural', 'where', 'and', 'or', 'on', 'by', 'using', 'when', 'then', 'else', 'case', 'having']);
 
 export function assertSelectOnly(query: string, what = 'SQL source query'): void {
   const stripped = stripSqlNoise(query).trim();
@@ -180,8 +185,9 @@ export function assertSelectOnly(query: string, what = 'SQL source query'): void
     if (!SQL_WRITES.has(w) && w !== 'replace') continue;
     const next = tokens[i + 1] ?? '';
     if (next === '(') continue; // a function call: replace(sku, …) is a read-only string function
-    if (prev === '.') continue; // qualified name: t.update is a column, not a statement
-    if (prevW === 'as' || prevW === 'select' || prev === ',') continue; // alias / select-list column named like a verb
+    if (prev === '.' || prev === ':') continue; // qualified name / cast: t.update, x::delete are identifiers
+    // Alias / select-list / FROM-JOIN-WHERE-ORDER BY positions name identifiers, not statements.
+    if (prev === ',' || SQL_IDENT_PREV.has(prevW)) continue;
     if (w === 'update' && prevW === 'for') continue; // FOR UPDATE locking read (the DB enforces read-only where configured)
     throw new Error(`${what} must be a SELECT`);
   }

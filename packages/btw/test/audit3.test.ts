@@ -93,3 +93,17 @@ describe('truncated files', () => {
     expect(doc.objects[0]?.type).toBe('image');
   });
 });
+
+describe('truncated raw containers', () => {
+  it('a raw (uncompressed) file cut short is refused instead of importing a partial label', () => {
+    const raw = readFileSync(join(DIR, 'Clothing.btw'));
+    expect(parseBTW(raw).container.compressed).toBe(false);
+    expect(() => parseBTW(raw.subarray(0, Math.floor(raw.length / 2)))).toThrow(/truncated/);
+    expect(() => parseBTW(raw.subarray(0, Math.floor(raw.length * 0.9)))).toThrow(/truncated/);
+  });
+  it('every bundled raw sample passes the terminator check', () => {
+    for (const name of ['Clothing.btw', 'Serialized.btw', 'Upc.btw', 'Address.btw', 'Prompt.btw', 'MSDS.btw', 'Nutritional.btw']) {
+      expect(() => parseBTW(readFileSync(join(DIR, name))), name).not.toThrow();
+    }
+  });
+});

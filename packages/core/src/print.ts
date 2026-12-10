@@ -60,13 +60,27 @@ export interface PrintJobRecord {
 
 const RAW_FORMATS = new Set<PrintFormat>(['zpl', 'epl', 'tspl', 'tspl2']);
 
-function run(cmd: string, args: string[]): Promise<void> {
+/** Error code for client-caused print refusals (bad document or target config) — callers answer 4xx, not 502. */
+export const PRINT_REFUSED = 'PRINT_REFUSED';
+const refused = (msg: string): Error => Object.assign(new Error(msg), { code: PRINT_REFUSED });
+export const isPrintRefusal = (e: unknown): boolean => !!e && typeof e === 'object' && (e as { code?: unknown }).code === PRINT_REFUSED;
+
+function run(cmd: string, args: string[], timeoutMs = 60_000): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let err = '';
+    let timedOut = false;
+    // A hung lp must not hang the print request forever (the TCP path already times out).
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
+    timer.unref?.();
     child.stderr.on('data', (d) => { err += String(d); });
-    child.on('error', reject);
-    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} failed (${code}): ${err.trim()}`))));
+    child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) reject(new Error(`${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`));
+      else if (code === 0) resolve();
+      else reject(new Error(`${cmd} failed (${code}): ${err.trim()}`));
+    });
   });
 }
 
@@ -92,12 +106,12 @@ const numbered = (path: string, n: number, total: number) => (total < 2 ? path :
 async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number, target: PrinterTarget, fileRoot?: string): Promise<void> {
   const imageCopies = format === 'png' ? copies : 1;
   if (target.transport === 'tcp') {
-    if (!target.host) throw new Error('TCP transport requires a host');
+    if (!target.host) throw refused('TCP transport requires a host');
     for (const bytes of parts) for (let c = 0; c < imageCopies; c++) await printRawTCP(bytes, target.host, target.port ?? 9100);
     return;
   }
   if (target.transport === 'windows') {
-    if (!target.name) throw new Error('Windows transport requires a printer name');
+    if (!target.name) throw refused('Windows transport requires a printer name');
     const ext = format === 'pdf' ? 'pdf' : format === 'png' ? 'png' : 'prn';
     // The shell's PrintTo verb has no copies argument, so each image copy is its own job.
     for (const bytes of parts) for (let c = 0; c < imageCopies; c++) await printWindows(bytes, target.name, RAW_FORMATS.has(format), ext);
@@ -121,12 +135,12 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
     }
     return;
   }
-  if (!target.path) throw new Error('File transport requires a path');
+  if (!target.path) throw refused('File transport requires a path');
   let base = target.path;
   if (fileRoot) {
     const root = resolve(fileRoot);
     base = resolve(fileRoot, target.path);
-    if (base !== root && !base.startsWith(root + sep)) throw new Error('File path is outside the allowed output directory');
+    if (base !== root && !base.startsWith(root + sep)) throw refused('File path is outside the allowed output directory');
     // A symlink inside the output directory must not redirect the write outside it.
     const realOrSelf = (x: string): string => { try { return realpathSync(x); } catch { return x; } };
     const rootReal = realOrSelf(root);
@@ -139,7 +153,7 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
       existing = parent;
     }
     const realTarget = join(realOrSelf(existing), ...rest);
-    if (realTarget !== rootReal && !realTarget.startsWith(rootReal + sep)) throw new Error('File path is outside the allowed output directory');
+    if (realTarget !== rootReal && !realTarget.startsWith(rootReal + sep)) throw refused('File path is outside the allowed output directory');
   }
   for (const [i, bytes] of parts.entries()) await writeFile(numbered(base, i, parts.length), bytes);
 }
@@ -154,7 +168,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   // A file target without a name uses the caller's default path (the server derives it from the label name).
   const targets = requested.map((t) => (t.transport === 'file' && !t.path && options.path ? { ...t, path: options.path } : t));
   // An explicit empty batch (a data source or filter that returned nothing) prints nothing.
-  if (options.records && !options.records.length) throw new Error('No records to print');
+  if (options.records && !options.records.length) throw refused('No records to print');
   const records = options.records ?? [options.record ?? {}];
   const copies = normalizeCopies(options.copies);
   const now = options.now ?? new Date();
@@ -164,18 +178,18 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   // Unknown object types draw nothing in every format: refuse rather than print an incomplete label.
   for (const [i, record] of records.entries()) {
     const unknown = unknownObjectTypes(doc, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
-    if (unknown.length) throw new Error(`Cannot print: ${unknown.join('; ')}`);
+    if (unknown.length) throw refused(`Cannot print: ${unknown.join('; ')}`);
   }
   for (const [i, record] of records.entries()) {
     const bad = barcodeErrors(doc, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
-    if (bad.length) throw new Error(`Cannot print record ${i + 1}: ${bad.join('; ')}`);
+    if (bad.length) throw refused(`Cannot print record ${i + 1}: ${bad.join('; ')}`);
   }
   if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
     // Tables print natively and bitmap objects are rasterised by renderBatch; what remains
     // (non-90° rotation) is refused rather than silently dropped.
     for (const [i, record] of records.entries()) {
       const gaps = printerLanguageGaps(doc, format, { ...renderOpts, record, records, index: (options.index ?? 0) + i, count: records.length });
-      if (gaps.length) throw new Error(`Cannot print as ${format.toUpperCase()}: ${gaps.join('; ')}. Use PDF or PNG instead.`);
+      if (gaps.length) throw refused(`Cannot print as ${format.toUpperCase()}: ${gaps.join('; ')}. Use PDF or PNG instead.`);
     }
   }
   const parts = format === 'png'
@@ -183,6 +197,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
     : [((d) => (Buffer.isBuffer(d) ? d : format === 'epl' || format === 'tspl' || format === 'tspl2' ? Buffer.from(printerBytes(d)) : Buffer.from(d, 'utf8')))(await renderBatch(doc, format, records, renderOpts))];
 
   const errors: string[] = [];
+  let refusals = 0;
   for (const target of targets) {
     try {
       await sendToTarget(parts, format, copies, target, options.fileRoot);
@@ -206,8 +221,11 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
       };
     } catch (e) {
       errors.push(`${target.transport}:${target.host ?? target.name ?? target.path ?? ''} → ${e instanceof Error ? e.message : String(e)}`);
+      if (isPrintRefusal(e)) refusals++;
     }
   }
+  // Every target refused on configuration alone: still a client error, not a printer outage.
+  if (refusals === errors.length && errors.length) throw refused(`All printers failed: ${errors.join('; ')}`);
   throw new Error(`All printers failed: ${errors.join('; ')}`);
 }
 

@@ -14,10 +14,13 @@ export function toMm(value: number, unit: Unit): number {
   }
 }
 
+/** Largest accepted resolution (the CLI already caps there; the API path needs the same ceiling). */
+export const MAX_DPI = 4800;
+
 /** A usable resolution: a missing, non-numeric or non-positive dpi falls back instead of producing NaN output. */
 export function normalizeDpi(dpi: number | undefined, fallback = 96): number {
   const n = Number(dpi);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_DPI) : fallback;
 }
 
 /** A usable copy count: at least one whole copy, 1 when the value is missing or not a number. */

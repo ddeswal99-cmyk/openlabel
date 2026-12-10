@@ -66,6 +66,8 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
     if (o.type === 'barcode' && typeof o.data !== 'string') push(`Object ${id}: data must be a string`);
     if (o.type === 'barcode' && typeof o.symbology !== 'string') push(`Object ${id}: symbology must be a string`);
     if (o.type === 'image' && typeof o.src !== 'string') push(`Object ${id}: image src must be a string`);
+    if (o.type === 'symbol' && typeof o.symbol !== 'string') push(`Object ${id}: symbol must be a string`);
+    if (o.type === 'shape' && o.shape === undefined) push(`Object ${id}: shape kind is required`);
     if (o.type === 'shape' && o.shape !== undefined && !(SHAPE_KINDS as readonly string[]).includes(o.shape as string)) {
       push(`Object ${id}: unknown shape kind ${String(o.shape)}`);
     }
@@ -255,7 +257,7 @@ export function resolveDocuments(doc: LabelDocument, records: Record<string, unk
  * record values twice. Identifier/enum fields are left alone: they are never interpolated
  * at render, and doubling their braces would mangle the resolved document as a result.
  */
-const NON_TEXT_KEYS = new Set(['id', 'type', 'symbol', 'symbology', 'name', 'unit', 'side', 'layer', 'shape', 'align', 'verticalAlign', 'transform', 'lineStyle', 'repeat', 'fontFamily', 'when']);
+const NON_TEXT_KEYS = new Set(['id', 'type', 'symbology', 'name', 'unit', 'side', 'layer', 'shape', 'align', 'verticalAlign', 'transform', 'lineStyle', 'repeat', 'fontFamily', 'when']);
 function escapeBracesDeep<T>(value: T): T {
   if (typeof value === 'string') return value.replace(/\{/g, '{{').replace(/\}/g, '}}') as T;
   if (Array.isArray(value)) return value.map(escapeBracesDeep) as T;

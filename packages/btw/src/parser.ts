@@ -97,6 +97,14 @@ export function parseBTW(data: Bytes): BtwInfo {
   else if (data[pos] === 0x01 && data[pos + 1] === 0x78) { pos += 1; compressed = true; }
 
   let container: Bytes = data.subarray(pos);
+  if (!compressed) {
+    // Raw containers end with a fixed terminator (every genuine sample does); a file
+    // cut short would otherwise parse "successfully" with most objects missing.
+    const TAIL = [0x00, 0x00, 0xff, 0xfe, 0xff, 0x00, 0xff, 0xff];
+    if (container.length < TAIL.length || !TAIL.every((b, i) => container[container.length - TAIL.length + i] === b)) {
+      throw new Error('BTW container appears truncated (end marker missing)');
+    }
+  }
   if (compressed) {
     // A compressed marker with no output means the stream is cut off — refuse it instead
     // of silently downgrading to the raw compressed bytes as if they were the container.

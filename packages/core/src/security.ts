@@ -115,17 +115,25 @@ export class AuditLog {
   private head = GENESIS;
   private seq = 0;
 
-  constructor(private limit = 5000, initial: AuditEntry[] = [], private onAppend?: (e: AuditEntry) => void) {
+  constructor(private limit = 5000, initial: AuditEntry[] = [], private onAppend?: (e: AuditEntry) => void, private beforeRecord?: () => void) {
+    this.seed(initial);
+  }
+
+  /** (Re)initialise seq/head/entries from persisted entries. */
+  seed(initial: AuditEntry[]): void {
     // Defensive copies, well-shaped entries only, trimmed to the limit; the sequence
     // continues past the largest retained seq so numbers are never reused.
     const valid = (initial ?? []).filter((e) => !!e && Number.isFinite(e.seq) && typeof e.hash === 'string' && typeof e.prev === 'string');
     const kept = this.limit > 0 ? valid.slice(-this.limit) : [];
-    for (const e of kept) this.entries.push({ ...e });
-    if (kept.length) this.head = kept[kept.length - 1]!.hash;
-    if (valid.length) this.seq = Math.max(...valid.map((e) => e.seq));
+    this.entries = kept.map((e) => ({ ...e }));
+    this.head = kept.length ? kept[kept.length - 1]!.hash : GENESIS;
+    this.seq = valid.length ? Math.max(...valid.map((e) => e.seq)) : 0;
   }
 
   record(entry: Omit<AuditEntry, 'at' | 'seq' | 'prev' | 'hash'>): AuditEntry {
+    // Another process (the CLI) may have appended since this log was seeded: re-read
+    // the tail first so seq/head continue the on-disk chain instead of forking it.
+    this.beforeRecord?.();
     const base = { seq: this.seq + 1, at: new Date().toISOString(), ...entry, prev: this.head };
     const full: AuditEntry = { ...base, hash: entryHash(base) };
     // Persist first: if onAppend fails, nothing is committed in memory either (no

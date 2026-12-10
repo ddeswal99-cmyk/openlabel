@@ -1,6 +1,6 @@
 import type { PDFDocument } from 'pdf-lib';
 import type { LabelDocument, RenderFormat, RenderOptions } from './types.js';
-import { barcodeFits, renderSVG, sheetSizeMM } from './render.js';
+import { barcodeErrors, barcodeFits, renderSVG, sheetSizeMM } from './render.js';
 import { bitmapPadDots, printerLanguageGaps, toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
@@ -23,6 +23,10 @@ export function renderText(doc: LabelDocument, format: RenderFormat, options: Re
   if ((PRINTER_FORMATS as readonly string[]).includes(format)) {
     const gaps = printerLanguageGaps(doc, format as PrinterFormat, options);
     if (gaps.length) throw new Error(`Cannot render as ${format.toUpperCase()}: ${gaps.join('; ')}`);
+    // Encodability is format-independent: invalid barcode data must refuse here too,
+    // not only in printLabel — otherwise /api/render and the CLI ship it to the printer.
+    const bad = barcodeErrors(doc, options);
+    if (bad.length) throw new Error(`Cannot render as ${format.toUpperCase()}: ${bad.join('; ')}`);
   }
   // Native barcodes are sized like the designer draws them (see RenderOptions.barcodeFits).
   const fitted = (): RenderOptions => (options.barcodeFits ? options : { ...options, barcodeFits: barcodeFits(doc, options) });
@@ -132,10 +136,14 @@ async function renderBinary(doc: LabelDocument, format: RenderFormat, options: R
   return undefined;
 }
 
-async function addPdfPage(pdf: PDFDocument, doc: LabelDocument, options: RenderOptions): Promise<void> {
+/** Rasterise + embed a label once; every copy/record page then reuses the same image XObject. */
+async function embedDocImage(pdf: PDFDocument, doc: LabelDocument, options: RenderOptions) {
   const dpi = normalizeDpi(options.dpi, 300);
   const png = await renderPNG(doc, { ...options, dpi: dpi > 96 ? dpi : 300 });
-  const img = await pdf.embedPng(png);
+  return pdf.embedPng(png);
+}
+
+function addPdfPage(pdf: PDFDocument, doc: LabelDocument, options: RenderOptions, img: Awaited<ReturnType<typeof embedDocImage>>): void {
   const size = sheetSizeMM(doc, options.single);
   const page = pdf.addPage([(size.width * 72) / 25.4, (size.height * 72) / 25.4]);
   page.drawImage(img, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
@@ -145,7 +153,8 @@ async function addPdfPage(pdf: PDFDocument, doc: LabelDocument, options: RenderO
 export async function renderPDF(doc: LabelDocument, options: RenderOptions = {}): Promise<Buffer> {
   const pdf = await (await pdfLib()).PDFDocument.create();
   const copies = normalizeCopies(options.copies);
-  for (let c = 0; c < copies; c++) await addPdfPage(pdf, doc, options);
+  const img = await embedDocImage(pdf, doc, options);
+  for (let c = 0; c < copies; c++) addPdfPage(pdf, doc, options, img);
   return Buffer.from(await pdf.save());
 }
 
@@ -217,7 +226,9 @@ export async function renderBatch(
     const pdf = await (await pdfLib()).PDFDocument.create();
     const copies = normalizeCopies(options.copies);
     for (let i = 0; i < list.length; i++) {
-      for (let c = 0; c < copies; c++) await addPdfPage(pdf, doc, at(list[i]!, i));
+      const o = at(list[i]!, i);
+      const img = await embedDocImage(pdf, doc, o);
+      for (let c = 0; c < copies; c++) addPdfPage(pdf, doc, o, img);
     }
     return Buffer.from(await pdf.save());
   }

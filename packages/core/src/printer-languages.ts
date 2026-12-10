@@ -88,7 +88,7 @@ export const OBJECT_TYPES = ['text', 'barcode', 'shape', 'image', 'table', 'symb
  * symbols whose plugin is not loaded name the plugin (and the version range the document
  * recorded in `requires`).
  */
-export function undrawableReason(o: LabelObject, doc?: LabelDocument): string | undefined {
+export function undrawableReason(o: LabelObject, doc?: LabelDocument, ctx?: InterpolateContext): string | undefined {
   const name = o.name ?? o.id;
   const needs = (id: string, what: string) => {
     const range = doc?.requires?.[id];
@@ -101,8 +101,14 @@ export function undrawableReason(o: LabelObject, doc?: LabelDocument): string | 
     return plugin ? needs(plugin, `object type '${o.type}'`) : `${name} (unknown object type '${o.type}')`;
   }
   if (o.type === 'symbol') {
-    const symbolId = (o as { symbol?: unknown }).symbol;
-    if (typeof symbolId === 'string' && symbolId && !getSymbol(symbolId)) {
+    const raw = (o as { symbol?: unknown }).symbol;
+    if (typeof raw !== 'string' || !raw) return `${name} (symbol object has no symbol id)`;
+    // Symbol ids may be interpolated ({field}) per record: judge the resolved id when a
+    // record context is available, and do not refuse an unresolved template without one.
+    const symbolId = ctx ? interpolate(raw, ctx) : raw;
+    if (!symbolId) return `${name} (symbol object has no symbol id)`;
+    if (!getSymbol(symbolId)) {
+      if (!ctx && /\{/.test(raw)) return undefined;
       const plugin = pluginIdOf(symbolId);
       return plugin ? needs(plugin, `symbol '${symbolId}'`) : `${name} (unknown symbol '${symbolId}')`;
     }
@@ -116,13 +122,13 @@ export function undrawableReason(o: LabelObject, doc?: LabelDocument): string | 
  * plugin recorded in `requires`): an invisible object or a stale `requires` entry for a
  * removed object must not block printing a label whose visible output is complete.
  */
-function missingPluginReasons(doc: LabelDocument, objects: LabelObject[], covered: Set<string>): string[] {
+function missingPluginReasons(doc: LabelDocument, objects: LabelObject[], covered: Set<string>, ctx?: InterpolateContext): string[] {
   const visibleRefs = new Set<string>();
   let hasGs1Barcode = false;
   for (const o of objects) {
     const t = pluginIdOf(o.type);
     if (t) visibleRefs.add(t);
-    if (o.type === 'symbol') { const p = pluginIdOf(o.symbol); if (p) visibleRefs.add(p); }
+    if (o.type === 'symbol') { const sid = ctx && typeof o.symbol === 'string' ? interpolate(o.symbol, ctx) : o.symbol; const p = pluginIdOf(sid); if (p) visibleRefs.add(p); }
     if (o.type === 'barcode') {
       if (resolveSymbology(o.symbology).gs1) hasGs1Barcode = true;
       for (const m of String((o as { data?: unknown }).data ?? '').matchAll(/\((\d{2,4})\)/g)) {
@@ -137,14 +143,15 @@ function missingPluginReasons(doc: LabelDocument, objects: LabelObject[], covere
 }
 
 /** Per-object undrawable reasons plus the plugin ids they already name (doc-level dedupe). */
-function collectReasons(doc: LabelDocument, objects: LabelObject[]): { reasons: string[]; covered: Set<string> } {
+function collectReasons(doc: LabelDocument, objects: LabelObject[], ctx?: InterpolateContext): { reasons: string[]; covered: Set<string> } {
   const reasons: string[] = [];
   const covered = new Set<string>();
   for (const o of objects) {
-    const r = undrawableReason(o, doc);
+    const r = undrawableReason(o, doc, ctx);
     if (!r) continue;
     reasons.push(r);
-    const t = pluginIdOf(o.type) ?? (o.type === 'symbol' ? pluginIdOf(o.symbol) : undefined);
+    const sid = ctx && o.type === 'symbol' && typeof o.symbol === 'string' ? interpolate(o.symbol, ctx) : o.symbol;
+    const t = pluginIdOf(o.type) ?? (o.type === 'symbol' ? pluginIdOf(sid) : undefined);
     if (t) covered.add(t);
   }
   return { reasons, covered };
@@ -155,17 +162,19 @@ function collectReasons(doc: LabelDocument, objects: LabelObject[]): { reasons: 
  * Exports refuse these (a built-in unknown type keeps its old behaviour: drawn blank, lint warns).
  */
 export function missingPluginObjects(doc: LabelDocument, options: RenderOptions = {}): string[] {
-  const objects = prepare(doc, options).objects;
-  const pluginObjects = objects.filter((o) => pluginIdOf(o.type) || (o.type === 'symbol' && pluginIdOf(o.symbol)));
-  const { reasons, covered } = collectReasons(doc, pluginObjects);
-  return [...reasons, ...missingPluginReasons(doc, objects, covered)];
+  const { ctx, objects } = prepare(doc, options);
+  // Templated symbol ids ({field}) are included: with the record context they resolve
+  // to a concrete symbol whose plugin (or absence) can then be judged.
+  const pluginObjects = objects.filter((o) => pluginIdOf(o.type) || (o.type === 'symbol' && typeof o.symbol === 'string' && o.symbol !== ''));
+  const { reasons, covered } = collectReasons(doc, pluginObjects, ctx);
+  return [...reasons, ...missingPluginReasons(doc, objects, covered, ctx)];
 }
 
 /** Visible objects this app cannot draw (unknown types, or plugin content whose plugin is missing). */
 export function unknownObjectTypes(doc: LabelDocument, options: RenderOptions = {}): string[] {
-  const objects = prepare(doc, options).objects;
-  const { reasons, covered } = collectReasons(doc, objects);
-  return [...reasons, ...missingPluginReasons(doc, objects, covered)];
+  const { ctx, objects } = prepare(doc, options);
+  const { reasons, covered } = collectReasons(doc, objects, ctx);
+  return [...reasons, ...missingPluginReasons(doc, objects, covered, ctx)];
 }
 
 /** BWIPP symbologies with no native command in each printer language (they must never fall back to Code 128). */
@@ -212,6 +221,13 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
         gaps.push(`${name} data contains ">8", which ZPL reads as a GS1 separator — the element string would be corrupted`);
       } else if (s.gs1 && (format === 'tspl' || format === 'tspl2') && interpolate(o.data, ctx).includes('~1')) {
         gaps.push(`${name} data contains "~1", which ${format.toUpperCase()} reads as a GS1 separator — the element string would be corrupted`);
+      } else if (s.gs1 && interpolate(o.data, ctx).includes('(') && !/^\((\d{2,4})\)[^()]*(\(\d{2,4}\)[^()]*)*$/.test(interpolate(o.data, ctx).trim())) {
+        // gs1Parts would silently drop the unparsed remainder ("(10)ABC(DEF" → "10ABC").
+        gaps.push(`${name} data is not well-formed GS1 element strings (unbalanced "(AI)") — the remainder would be lost`);
+      } else if ((format === 'epl' || format === 'tspl' || format === 'tspl2') && /[\x00-\x1f\x7f]/.test(interpolate(o.data, ctx))) {
+        // EPL/TSPL quoting strips control characters, silently changing the payload.
+        // (ZPL hex-escapes them via ^FH, so ZPL encodes them faithfully and is exempt.)
+        gaps.push(`${name} data contains control characters, which ${format.toUpperCase()} cannot encode (they would be dropped or changed)`);
       } else if (rot !== 0 && format === 'epl' && ['qrcode', 'datamatrix', 'pdf417', 'azteccode', 'maxicode'].includes(s.bwip)) {
         gaps.push(`${name} (${s.label}) rotation is not supported by EPL 2D barcode commands`);
       } else if (rot !== 0 && (format === 'tspl' || format === 'tspl2') && s.bwip === 'maxicode') {
@@ -229,11 +245,20 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
       if (o.shrinkToFit && !info.fits) gaps.push(`${name} (shrink-to-fit) cannot be reproduced by ${format.toUpperCase()}; use PDF or PNG`);
       if (format === 'zpl' && o.wrap && info.lines > info.maxLines) gaps.push(`${name} (wrapped text) overflows its box; ZPL would truncate the extra lines`);
     }
-    if (o.type === 'shape' && (o.shape === 'rect' || o.shape === 'ellipse' || o.shape === 'line') && o.lineStyle && o.lineStyle !== 'solid') {
+    if (o.type === 'text' && ((o.lineHeight ?? 1.2) < 1)) {
+      // ZPL ^FB line spacing and TSPL BLOCK space go negative below lineHeight 1;
+      // EPL's pitch stays a positive dot count, so only those two refuse.
+      if (format === 'zpl' && (o.wrap || textBlockInfo(o, ctx, normalizeDpi(options.dpi, 203)).lines > 1)) gaps.push(`${name} (lineHeight ${o.lineHeight}) would need negative ZPL line spacing`);
+      else if ((format === 'tspl' || format === 'tspl2') && (o.wrap || o.shrinkToFit)) gaps.push(`${name} (lineHeight ${o.lineHeight}) would need negative TSPL line spacing`);
+    }
+    if (o.type === 'shape' && (o.shape === 'rect' || o.shape === 'ellipse' || o.shape === 'line') && o.lineStyle && o.lineStyle !== 'solid' && o.stroke !== 'none' && !needsBitmapFor(o, format)) {
       gaps.push(`${name} (${o.lineStyle} outline) cannot be drawn by ${format.toUpperCase()}; preset shapes are rasterised with their dashing`);
     }
     if (o.type === 'shape' && o.shape === 'line' && format === 'zpl' && (o.x2 !== undefined || o.y2 !== undefined)) {
       gaps.push(`${name} (line to a custom endpoint) cannot be drawn by ZPL; ^GD only connects box corners`);
+    }
+    if (o.type === 'shape' && o.shape === 'line' && format !== 'zpl' && (o.x2 !== undefined || o.y2 !== undefined) && ((o.rotation ?? 0) % 360 + 360) % 360 !== 0) {
+      gaps.push(`${name} (rotated line to a custom endpoint) cannot be reproduced by ${format.toUpperCase()}`);
     }
     if (format === 'epl' && o.invert) {
       // Filled rects invert via LW and text via its R flag; EPL has no reverse for
@@ -305,10 +330,12 @@ export function bitmapPadDots(o: LabelObject, dpi: number): number {
 }
 
 /** Top-left for a rasterised object: cardinal rotations keep the box centre, swapping w/h at 90°/270°. */
-function bitmapAt(o: LabelObject, x: number, y: number, w: number, h: number, dpi = 203, bm?: Bitmap1): [number, number] {
+function bitmapAt(o: LabelObject, x: number, y: number, w: number, h: number, dpi = 203, bm?: Bitmap1, allowNegative = false): [number, number] {
   const [bx, by] = rotBox(o, x, y, w, h);
   const pad = bm?.pad ?? 0;
-  return [Math.max(0, bx - pad), Math.max(0, by - pad)];
+  // ZPL accepts a negative ^FO origin (the printer clips), so a padded bitmap at the
+  // sheet edge lands at its true position; EPL/TSPL coordinates are unsigned, clamp there.
+  return allowNegative ? [bx - pad, by - pad] : [Math.max(0, bx - pad), Math.max(0, by - pad)];
 }
 
 /** Text transform, mirroring render.ts transformText (printer generators must not drop it). */
@@ -352,7 +379,9 @@ function textBlockInfo(o: TextObject, ctx: InterpolateContext, dpi: number): Tex
     lines++;
     longest = Math.max(longest, line.length);
   }
-  const blockH = lines ? (lines - 1) * pitch + fh : 0;
+  // Match the SVG renderer's fitsBox (lines × size × lineHeight): a single line at
+  // lineHeight 1.2 needs the full pitch of height, not just the glyph height.
+  const blockH = lines ? lines * pitch : 0;
   return { lines, pitch, fits: longest * fh * 0.55 <= boxW + 0.5 && blockH <= boxH + 0.5, maxLines: Math.max(1, Math.floor(boxH / pitch)) };
 }
 
@@ -420,16 +449,34 @@ const zplText = (s: string, ind = '_') => s.replace(/[\^~_\\\x00-\x1f\x7f]/g, (c
 const zplRot = (deg = 0) => ({ 90: 'R', 180: 'I', 270: 'B' } as Record<number, string>)[((deg % 360) + 360) % 360] ?? 'N';
 
 /** Dots per module that fits a 2D symbol into its box (from barcodeFits), or undefined without a fit. */
-function fitMag2d(fit: BarcodeFit | undefined, w: number, h: number): number | undefined {
+function fitMag2d(fit: BarcodeFit | undefined, w: number, h: number, q = 0): number | undefined {
   if (!fit || fit.modules <= 0) return undefined;
   const scale = fit.barsWidth / fit.modules;
   const my = Math.max(1, Math.round(fit.barsHeight / Math.max(0.001, scale)));
-  return Math.max(1, Math.floor(Math.min(w / fit.modules, h / my)));
+  // quietZone reserves q dots on every side: the symbol must fit the remaining box.
+  return Math.max(1, Math.floor(Math.min(Math.max(0, w - 2 * q) / fit.modules, Math.max(0, h - 2 * q) / my)));
 }
 
-function zplBarcode(o: BarcodeObject, x: number, y: number, w: number, h: number, data: string, module: number, barHeight?: number, fit?: BarcodeFit): string[] {
+/** Symbol module counts (columns × rows) from a barcode fit, for EPL Data Matrix c/r. */
+function fitDims2d(fit: BarcodeFit | undefined): { cols: number; rows: number } | undefined {
+  if (!fit || fit.modules <= 0) return undefined;
+  const scale = fit.barsWidth / fit.modules;
+  return { cols: Math.max(1, Math.round(fit.modules)), rows: Math.max(1, Math.round(fit.barsHeight / Math.max(0.001, scale))) };
+}
+
+/** quietZone in dots (0 when unset): native 2D symbols are inset by this on every side. */
+const qDots = (o: BarcodeObject, dpi: number): number => (o.quietZone && o.quietZone > 0 ? dots(o.quietZone, dpi) : 0);
+
+function zplBarcode(o: BarcodeObject, x: number, y: number, w: number, h: number, data: string, module: number, barHeight?: number, fit?: BarcodeFit, q = 0): string[] {
   const s = resolveSymbology(o.symbology);
   const r = zplRot(o.rotation);
+  // Centred origin for a fitted 2D symbol: inset by the quiet zone, then centre the
+  // symbol (cols×mag) in the remaining box, like the canvas "meet" fit.
+  const origin2d = (mag: number): [number, number] => {
+    const d = fitDims2d(fit);
+    if (!d) return [x + q, y + q];
+    return [x + q + Math.max(0, Math.round((w - 2 * q - d.cols * mag) / 2)), y + q + Math.max(0, Math.round((h - 2 * q - d.rows * mag) / 2))];
+  };
   const hr = o.humanReadable ? 'Y' : 'N';
   const textH = o.humanReadable ? 30 : 0;
   const barH = barHeight ?? Math.max(10, h - textH);
@@ -452,19 +499,22 @@ function zplBarcode(o: BarcodeObject, x: number, y: number, w: number, h: number
     case 'interleaved2of5': case 'itf14': return [`^FO${x},${y}^B2${r},${barH},${hr},N,N${fd(data)}^FS`];
     case 'msi': return [`^FO${x},${y}^BM${r},B,${barH},${hr},N${fd(data)}^FS`];
     case 'qrcode': {
-      const mag = Math.min(10, fitMag2d(fit, w, h) ?? Math.max(1, Math.round(h / 60)));
+      const mag = Math.min(10, fitMag2d(fit, w, h, q) ?? Math.max(1, Math.round(h / 60)));
       const ec = /^[LMQH]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : 'M';
-      return [`^FO${x},${y}^BQ${r},2,${mag},${ec}^FH^FD${ec}A,${zplText(data)}^FS`];
+      const [ox, oy] = origin2d(mag);
+      return [`^FO${ox},${oy}^BQ${r},2,${mag},${ec}^FH^FD${ec}A,${zplText(data)}^FS`];
     }
     case 'datamatrix': case 'datamatrixrectangular': {
-      const mod = fitMag2d(fit, w, h) ?? Math.max(2, Math.round(h / 24));
+      const mod = fitMag2d(fit, w, h, q) ?? Math.max(2, Math.round(h / 24));
+      const [ox, oy] = origin2d(mod);
       // ^BXo,h,s,c,r,f,g,a — rectangular symbols pass aspect a=2 (g is the escape char).
-      return [`^FO${x},${y}^BX${r},${mod},200${s.bwip === 'datamatrixrectangular' ? ',,,,_,2' : ''}${fd(data)}^FS`];
+      return [`^FO${ox},${oy}^BX${r},${mod},200${s.bwip === 'datamatrixrectangular' ? ',,,,_,2' : ''}${fd(data)}^FS`];
     }
     case 'gs1datamatrix': {
       // '_' is the ^BX escape (_1 = FNC1), so ^FH uses '\\' as its hex indicator here.
-      const module = fitMag2d(fit, w, h) ?? Math.max(2, Math.round(h / 24));
-      return [`^FO${x},${y}^BX${r},${module},200,,,,_^FH\\^FD_1${gs1Parts(data).map((p) => zplText(p, '\\')).join('_1')}^FS`];
+      const module = fitMag2d(fit, w, h, q) ?? Math.max(2, Math.round(h / 24));
+      const [ox, oy] = origin2d(module);
+      return [`^FO${ox},${oy}^BX${r},${module},200,,,,_^FH\\^FD_1${gs1Parts(data).map((p) => zplText(p, '\\')).join('_1')}^FS`];
     }
     case 'pdf417': {
       const sec = /^[0-8]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : '5';
@@ -495,8 +545,13 @@ function zplBarcode(o: BarcodeObject, x: number, y: number, w: number, h: number
       if (digits.length === 14) digits = digits.slice(1);
       return [`^FO${x},${y}^BR${r},${variant},${mag},1,${h}${fd(digits)}^FS`];
     }
-    case 'azteccode': return [`^FO${x},${y}^B0${r},${Math.min(10, fitMag2d(fit, w, h) ?? Math.max(1, Math.round(h / 30)))},N,0${fd(data)}^FS`];
-    case 'maxicode': return [`^FO${x},${y}^BD2${fd(data)}^FS`];
+    case 'azteccode': {
+      const mag = Math.min(10, fitMag2d(fit, w, h, q) ?? Math.max(1, Math.round(h / 30)));
+      const [ox, oy] = origin2d(mag);
+      return [`^FO${ox},${oy}^B0${r},${mag},N,0${fd(data)}^FS`];
+    }
+    // ^BDm,o,… — mode 2 with the orientation letter (EPL/TSPL refuse rotated MaxiCode; ZPL carries it).
+    case 'maxicode': return [`^FO${x + q},${y + q}^BD2,${r}${fd(data)}^FS`];
     default: return [`^FO${x},${y}^BC${r},${barH},${hr},N,N${fd(data)}^FS`];
   }
 }
@@ -526,7 +581,7 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
       const x = g.x + dx, y = g.y + dy, w = g.w, h = g.h;
       const reverse = o.invert ? '^FR' : '';
       const bm = options.bitmaps?.[o.id];
-      if (bm) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, bm); out.push(`^FO${bx},${by}${reverse}${bitmapToZplGF(bm)}^FS`); continue; }
+      if (bm) { const [bx, by] = bitmapAt(o, x, y, w, h, dpi, bm, true); out.push(`^FO${bx},${by}${reverse}${bitmapToZplGF(bm)}^FS`); continue; }
       switch (o.type) {
         case 'text': {
           const text = applyTextTransform(interpolate(o.text, ctx), o.transform);
@@ -536,7 +591,11 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
           const just = o.align === 'center' ? 'C' : o.align === 'right' ? 'R' : o.align === 'justify' ? 'J' : 'L';
           const lh = o.lineHeight ?? 1.2;
           const pitch = Math.max(1, Math.round(fh * lh));
-          const dy = textBlockDy(o, (lines - 1) * pitch + fh, h);
+          // ^FB wraps to textBlockInfo's line count, not the explicit \n count — the
+          // vertical offset must use the wrapped count or the block overflows the box.
+          const blockLines = o.wrap ? textBlockInfo(o, ctx, dpi).lines : lines;
+          // At 90°/270° the block stacks along page X, so a page-Y offset is wrong (TSPL zeroes it too).
+          const dy = (((o.rotation ?? 0) % 360 + 360) % 360 % 180 !== 0) ? 0 : textBlockDy(o, (blockLines - 1) * pitch + fh, h);
           // ^FB wraps at the box width, so a single left-aligned unwrapped line is sent plain
           // (it overflows the box like the SVG renderer instead of wrapping mid-word).
           if (o.wrap || just !== 'L' || lines > 1) {
@@ -549,11 +608,16 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
           break;
         }
         case 'barcode': {
-          const data = stripControl(interpolate(o.data, ctx));
+          // No stripControl here: ^FH hex-escapes control bytes, so ZPL encodes them
+          // faithfully (EPL/TSPL refuse them in printerLanguageGaps instead).
+          const data = interpolate(o.data, ctx);
           const fallback = Math.max(1, Math.min(10, Math.round(dpi / 100)));
           const p = options.barcodeFits?.[o.id] ? linearPlacement(o, options, x, y, w, h, fallback, o.humanReadable ? 30 : 0) : undefined;
           const module = p?.module ?? fallback;
-          out.push(`^BY${module},3,${p?.barH ?? h}`, ...zplBarcode(o, p?.x ?? x, p?.y ?? y, w, h, data, module, p?.barH, options.barcodeFits?.[o.id]).map((l) => l.replace('^FD', `${reverse}^FD`)));
+          // 2D symbologies place themselves (quiet-zone inset + centring inside zplBarcode);
+          // linear ones use linearPlacement's fitted origin.
+          const is2d = resolveSymbology(o.symbology).family === '2d';
+          out.push(`^BY${module},3,${p?.barH ?? h}`, ...zplBarcode(o, is2d ? x : (p?.x ?? x), is2d ? y : (p?.y ?? y), w, h, data, module, p?.barH, options.barcodeFits?.[o.id], qDots(o, dpi)).map((l) => l.replace('^FD', `${reverse}^FD`)));
           break;
         }
         case 'shape': {
@@ -655,16 +719,26 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         const reverse = (pageInvert !== !!o.invert) ? 'R' : 'N';
         const pitch = Math.round(want * (o.lineHeight ?? 1.2));
         const lines = applyTextTransform(interpolate(o.text, ctx), o.transform).split(/\r?\n/);
-        const dy = textBlockDy(o, (lines.length - 1) * pitch + want, h);
+        const dy = (((o.rotation ?? 0) % 360 + 360) % 360 % 180 !== 0) ? 0 : textBlockDy(o, (lines.length - 1) * pitch + want, h);
         lines.forEach((line, i) => {
           out.push(`A${x},${y + dy + i * pitch},${r},${font},1,1,${reverse},${eplQuote(line)}`);
         });
       } else if (o.type === 'barcode') {
         const data = interpolate(o.data, ctx);
         const s = resolveSymbology(o.symbology);
-        if (s.bwip === 'qrcode') { out.push(`b${x},${y},Q,m2,s${Math.min(10, fitMag2d(options.barcodeFits?.[o.id], w, h) ?? Math.max(1, Math.round(h / 60)))},${eplQuote(data)}`); continue; }
-        if (s.bwip === 'datamatrix') { out.push(`b${x},${y},D,c${Math.max(10, Math.round(w / 6))},r${Math.max(10, Math.round(h / 6))},${eplQuote(data)}`); continue; }
-        if (s.bwip === 'azteccode') { out.push(`b${x},${y},A,d${Math.max(1, Math.min(55, Math.round(h / 24)))},${eplQuote(data)}`); continue; }
+        const q = qDots(o, dpi);
+        const fit2d = options.barcodeFits?.[o.id];
+        if (s.bwip === 'qrcode') { out.push(`b${x + q},${y + q},Q,m2,s${Math.min(10, fitMag2d(fit2d, w, h, q) ?? Math.max(1, Math.round(h / 60)))},${eplQuote(data)}`); continue; }
+        if (s.bwip === 'datamatrix') {
+          // EPL2 manual: c/r are the symbol's column/row counts and h the minimum module
+          // size in dots (1–40) — not cell dimensions. Without a fit, let the printer
+          // auto-calculate the geometry and only pin a module size.
+          const dims = fitDims2d(fit2d);
+          const mag = Math.min(40, Math.max(1, fitMag2d(fit2d, w, h, q) ?? Math.round(h / 24)));
+          out.push(`b${x + q},${y + q},D,h${mag}${dims ? `,c${dims.cols},r${dims.rows}` : ''},${eplQuote(data)}`);
+          continue;
+        }
+        if (s.bwip === 'azteccode') { out.push(`b${x + q},${y + q},A,d${Math.min(55, Math.max(1, fitMag2d(fit2d, w, h, q) ?? Math.round(h / 24)))},${eplQuote(data)}`); continue; }
         if (s.bwip === 'maxicode') { out.push(`b${x},${y},M,m4,${eplQuote(data)}`); continue; }
         if (s.bwip === 'pdf417') { out.push(`b${x},${y},P,${w},${h},${eplQuote(data)}`); continue; }
         const type: Record<string, string> = {
@@ -681,7 +755,7 @@ export function toEPL(doc: LabelDocument, options: RenderOptions = {}): string {
         const shapeInvert = pageInvert !== !!o.invert;
         const fillAll = !!(o.fill && o.fill !== 'none');
         if (!fillAll && o.stroke === 'none') continue;
-        if (o.shape === 'line' && w > t && h > t) {
+        if (o.shape === 'line' && (o.x2 !== undefined || o.y2 !== undefined || (w > t && h > t))) {
           // Diagonal with a custom endpoint when x2/y2 are given (absolute page coords).
           const ex = o.x2 !== undefined ? dx + dots(toMm(o.x2, o.unit), dpi) : x + w;
           const ey = o.y2 !== undefined ? dy + dots(toMm(o.y2, o.unit), dpi) : y + h;
@@ -815,7 +889,8 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
         if (s.bwip === 'gs1-128' || s.bwip === 'sscc18') continue;
         if (s.bwip === 'qrcode') {
           const ec = /^[LMQH]$/.test(o.errorCorrection ?? '') ? o.errorCorrection! : 'M';
-          out.push(`QRCODE ${x},${y},${ec},${Math.min(10, fitMag2d(options.barcodeFits?.[o.id], w, h) ?? Math.max(1, Math.round(h / 30)))},A,${rot},${tsplQuote(data)}`);
+          const q = qDots(o, dpi);
+          out.push(`QRCODE ${x + q},${y + q},${ec},${Math.min(10, fitMag2d(options.barcodeFits?.[o.id], w, h, q) ?? Math.max(1, Math.round(h / 30)))},A,${rot},${tsplQuote(data)}`);
           if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
           continue;
         }
@@ -829,7 +904,7 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
           if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`);
           continue;
         }
-        if (s.bwip === 'azteccode') { out.push(`AZTEC ${x},${y},${rot},${Math.min(20, fitMag2d(options.barcodeFits?.[o.id], w, h) ?? Math.max(1, Math.round(h / 24)))},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
+        if (s.bwip === 'azteccode') { const q = qDots(o, dpi); out.push(`AZTEC ${x + q},${y + q},${rot},${Math.min(20, fitMag2d(options.barcodeFits?.[o.id], w, h, q) ?? Math.max(1, Math.round(h / 24)))},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'maxicode') { out.push(`MAXICODE ${x},${y},4,${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'pdf417') { out.push(`PDF417 ${x},${y},${w},${h},${rot},${tsplQuote(data)}`); if (o.invert) out.push(`REVERSE ${x},${y},${w},${h}`); continue; }
         if (s.bwip === 'codablockf' && tspl2) {
@@ -862,7 +937,7 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
         const [rx, ry, rw, rh] = rotBox(o, x, y, w, h);
         const fillAll = !!(o.fill && o.fill !== 'none');
         if (!fillAll && o.stroke === 'none') continue;
-        if (o.shape === 'line' && w > t && h > t) {
+        if (o.shape === 'line' && (o.x2 !== undefined || o.y2 !== undefined || (w > t && h > t))) {
           const ex = o.x2 !== undefined ? dx + dots(toMm(o.x2, o.unit), dpi) : x + w;
           const ey = o.y2 !== undefined ? dy + dots(toMm(o.y2, o.unit), dpi) : y + h;
           out.push(`DIAGONAL ${x},${y},${ex},${ey},${t}`);
@@ -888,7 +963,9 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
           const isHeader = !!o.header && row === 0;
           for (let c = 0; c < o.columns; c++) {
             const cx = x + Math.round((c * w) / o.columns), cw = Math.max(1, Math.round(((c + 1) * w) / o.columns) - Math.round((c * w) / o.columns));
-            if (isHeader && o.headerFill) out.push(`BAR ${cx},${cy},${cw},${ch}`);
+            // No BAR fill first: TEXT draws black glyphs, then REVERSE flips the finished
+            // cell (glyphs included) to white-on-black. Filling first would flip the
+            // glyphs back to white-on-white and the header would print blank.
             out.push(`BOX ${cx},${cy},${cx + cw + t},${cy + ch + t},${t}`);
             const v = interpolate(o.cells?.[inRepeat ? tpl : row]?.[c] ?? '', rowCtx);
             if (v) out.push(`TEXT ${cx + pad},${cy + Math.max(0, Math.round((ch - want) / 2))},"3",0,${m},${m},${tsplQuote(v)}`);
