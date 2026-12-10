@@ -112,7 +112,6 @@ function PagePanel() {
   const margin = { top: p.margin?.top ?? 0, right: p.margin?.right ?? 0, bottom: p.margin?.bottom ?? 0, left: p.margin?.left ?? 0 };
   const gap = { horizontal: p.gap?.horizontal ?? 0, vertical: p.gap?.vertical ?? 0 };
   const columns = p.columns ?? 1, rows = p.rows ?? 1;
-  const sheet = columns * rows > 1;
   // The designer must not create a page the server's validator rejects (lost on reload/save).
   const maxDim = MAX_DIMENSION_MM / toMm(1, p.unit);
   const minDim = 1 / toMm(1, p.unit); // one millimetre, expressed in the page's unit

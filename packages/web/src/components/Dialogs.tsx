@@ -147,7 +147,7 @@ export function WizardDialog() {
               <p class="hint">
                 {fmtMm(g.cellW)} × {fmtMm(g.cellH)} label
                 {cells > 1 || g.left > 0 || g.right > 0 || g.top > 0 || g.bottom > 0 || g.gapX > 0 || g.gapY > 0
-                  ? ` · sheet ${fmtMm(g.width)} × ${fmtMm(g.height)} mm${cells > 1 ? ` (${g.cols} × ${g.rows} per sheet)` : ''} · ▼ label you design`
+                  ? ` · sheet ${fmtMm(g.width)} × ${fmtMm(g.height)}${cells > 1 ? ` (${g.cols} × ${g.rows} per sheet)` : ''} · ▼ label you design`
                   : ''}
                 {preset ? ` · ${preset.label}` : ''}
               </p>
