@@ -119,6 +119,15 @@ export function validateDocument(doc: LabelDocument): string[] {
       if (!isObj(media) || !['gap', 'mark', 'continuous', 'printer'].includes(media.type as string)) errors.push('page.media.type must be gap, mark, continuous or printer');
       else if (!(['gap', 'offset'] as const).every((f) => media[f] === undefined || (finite(media[f]) && (media[f] as number) >= 0 && (media[f] as number) <= 1000))) errors.push('page.media gap and offset must be numbers from 0 to 1000');
     }
+    const printer = page.printer;
+    if (printer !== undefined) {
+      if (!isObj(printer)) errors.push('page.printer must be an object');
+      else {
+        if (printer.speed !== undefined && !(finite(printer.speed) && (printer.speed as number) > 0 && (printer.speed as number) <= 20)) errors.push('page.printer.speed must be a number from 0 (exclusive) to 20');
+        if (printer.darkness !== undefined && !(finite(printer.darkness) && (printer.darkness as number) >= 0 && (printer.darkness as number) <= 30)) errors.push('page.printer.darkness must be a number from 0 to 30');
+        if (!(['tear', 'peel', 'cutter', 'partialCut', 'reprint'] as const).every((f) => printer[f] === undefined || typeof printer[f] === 'boolean')) errors.push('page.printer tear/peel/cutter/partialCut/reprint must be booleans');
+      }
+    }
     if (!errors.length) {
       // Sanity limit: an unbounded page or sheet would rasterise to gigabytes.
       const sheet = sheetGrid(doc.page);

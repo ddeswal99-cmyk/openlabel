@@ -281,6 +281,10 @@ gap height = `media.gap`, else the vertical sheet gap, else 3 mm) → TSPL `GAP`
 `^MNY`; `mark` → `BLINE` / `Q h,B…` / `^MNM`; `continuous` → `GAP 0,0` / `Q h,0` / `^MNN`; `printer`
 sends nothing and keeps the printer's stored setting. Sending continuous for die-cut stock makes the
 printer ignore the gaps, so each label drifts by the gap height into the next one.
+Optional printer setup (`page.printer`, Design → Printing) is sent only when set (unset keeps the
+printer's own setting, like BarTender's driver settings): TSPL `SET TEAR/PEEL/CUTTER/PARTIAL_CUTTER/
+REPRINT ON|OFF`, `SPEED` (in/s) and `DENSITY` (darkness, clamped to 0–15); ZPL `~SD` darkness (00–30),
+`^PR` speed (whole ips) and `^MM` media mode (T tear-off, P peel-off, C cutter/partial). EPL ignores it.
 TSPL/TSPL2 jobs are CRLF-framed with a terminated final `PRINT` line (like TSC's own drivers emit):
 line-oriented TSC firmware can silently ignore LF-only jobs — the spooler accepts them but nothing prints.
 

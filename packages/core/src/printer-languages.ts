@@ -307,6 +307,14 @@ export function toZPL(doc: LabelDocument, options: RenderOptions = {}): string {
   if (media.type === 'gap') out.push('^MNY');
   else if (media.type === 'mark') out.push(media.offsetMm > 0 ? `^MNM,${dots(media.offsetMm, dpi)}` : '^MNM');
   else if (media.type === 'continuous') out.push('^MNN');
+  // Optional printer setup (page.printer), sent only when set — unset keeps the printer's
+  // own setting, like BarTender's driver settings. ~SD darkness 00-30, ^PR speed ips, ^MM mode.
+  const po = doc.page.printer;
+  if (po?.darkness !== undefined) out.push(`~SD${String(Math.min(30, Math.max(0, Math.round(po.darkness)))).padStart(2, '0')}`);
+  if (po?.speed !== undefined) out.push(`^PR${Math.min(14, Math.max(1, Math.round(po.speed)))}`);
+  if (po?.peel === true) out.push('^MMP');
+  else if (po?.cutter === true || po?.partialCut === true) out.push('^MMC');
+  else if (po?.tear === true) out.push('^MMT');
   if (doc.page.invert) out.push('^LRY');
   for (const { dx, dy } of sheet.offsets) {
     for (const o of objects) {
@@ -514,9 +522,23 @@ function toTSPLVariant(doc: LabelDocument, options: RenderOptions, tspl2: boolea
   const sensing = media.type === 'gap' ? `GAP ${media.gapMm.toFixed(1)} mm,${media.offsetMm.toFixed(1)} mm`
     : media.type === 'mark' ? `BLINE ${media.gapMm.toFixed(1)} mm,${media.offsetMm.toFixed(1)} mm`
       : media.type === 'continuous' ? 'GAP 0 mm,0 mm' : undefined;
+  // Optional printer setup (page.printer), sent only when set: SET TEAR/PEEL/CUTTER/
+  // PARTIAL_CUTTER/REPRINT toggles, SPEED (in/s), DENSITY (0-15; the ZPL-style 0-30 value
+  // is clamped). Unset fields keep the printer's own setting.
+  const po = doc.page.printer;
+  const onOff = (v: boolean | undefined) => (v === undefined ? undefined : v ? 'ON' : 'OFF');
+  const printerSetup = [
+    po?.tear !== undefined ? `SET TEAR ${onOff(po.tear)}` : undefined,
+    po?.peel !== undefined ? `SET PEEL ${onOff(po.peel)}` : undefined,
+    po?.cutter !== undefined ? `SET CUTTER ${onOff(po.cutter)}` : undefined,
+    po?.partialCut !== undefined ? `SET PARTIAL_CUTTER ${onOff(po.partialCut)}` : undefined,
+    po?.reprint !== undefined ? `SET REPRINT ${onOff(po.reprint)}` : undefined,
+    po?.speed !== undefined ? `SPEED ${+po.speed.toFixed(2)}` : undefined,
+    po?.darkness !== undefined ? `DENSITY ${Math.min(15, Math.max(0, Math.round(po.darkness)))}` : undefined,
+  ].filter((l): l is string => l !== undefined);
   const out = [
     `SIZE ${toMillimetres(sheet.width)} mm,${toMillimetres(sheet.height)} mm`,
-    ...(sensing ? [sensing] : []), 'DIRECTION 1,0', 'CODEPAGE UTF-8', 'CLS',
+    ...(sensing ? [sensing] : []), ...printerSetup, 'DIRECTION 1,0', 'CODEPAGE UTF-8', 'CLS',
   ];
   if (doc.page.invert) out.push(`REVERSE 0,0,${Math.max(1, sheet.width - 1)},${Math.max(1, sheet.height - 1)}`);
   const narrow = Math.max(1, Math.round(dpi / 100));

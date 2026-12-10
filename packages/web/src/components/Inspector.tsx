@@ -119,6 +119,17 @@ function PagePanel() {
   const [pw, setPw] = useState('');
   const media = mediaSensing(p);
   const mediaGap = p.media?.gap ?? +(media.gapMm / toMm(1, p.unit)).toFixed(4);
+  // Printer setup (page.printer): unset = keep the printer's own setting (BarTender driver style).
+  const patchPrinter = (patch: Partial<NonNullable<typeof p.printer>>) => {
+    const next = { ...p.printer, ...patch };
+    for (const k of Object.keys(next) as (keyof typeof next)[]) if (next[k] === undefined) delete next[k];
+    patchPage({ printer: Object.keys(next).length ? next : undefined });
+  };
+  const triState = (label: string, key: 'tear' | 'peel' | 'cutter' | 'partialCut' | 'reprint') => (
+    <Select<string> label={label} value={p.printer?.[key] === undefined ? 'printer' : p.printer[key] ? 'on' : 'off'}
+      options={[['printer', 'Printer setting'], ['on', 'On'], ['off', 'Off']]}
+      onChange={(v) => patchPrinter({ [key]: v === 'printer' ? undefined : v === 'on' })} />
+  );
   return (
     <>
       <section>
@@ -182,6 +193,19 @@ function PagePanel() {
           )}
         </div>
         {media.type === 'continuous' && <p class="hint">Only for continuous rolls: on die-cut labels the printer ignores the gaps and each label drifts into the next.</p>}
+        {/* Printer setup sent with ZPL/TSPL jobs (like BarTender's driver settings); empty = printer's own setting. */}
+        <div class="grid2">
+          <NumberField label={t('Print speed')} suffix="in/s" value={p.printer?.speed} min={0.1} max={20} step={1}
+            onChange={(v) => patchPrinter({ speed: v })} />
+          <NumberField label={t('Darkness')} value={p.printer?.darkness} min={0} max={30} step={1}
+            onChange={(v) => patchPrinter({ darkness: Math.round(v) })} />
+          {triState(t('Tear-off'), 'tear')}
+          {triState(t('Peel-off'), 'peel')}
+          {triState(t('Cutter'), 'cutter')}
+          {triState(t('Partial cut'), 'partialCut')}
+          {triState(t('Reprint on error'), 'reprint')}
+        </div>
+        <p class="hint">Speed/darkness/mode sent to ZPL and TSPL printers when set; EPL ignores them. Darkness is 0–30 (TSPL uses 0–15).</p>
       </section>
       <section>
         <h3>Print protection</h3>

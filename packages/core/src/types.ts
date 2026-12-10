@@ -32,6 +32,29 @@ export interface PageDef {
    * are in the page unit. "printer" sends nothing and keeps the printer's stored setting.
    */
   media?: MediaSettings;
+  /**
+   * Printer setup sent with each ZPL/TSPL job (like BarTender's driver settings): every field
+   * left unset keeps the printer's own setting. EPL output ignores these.
+   */
+  printer?: PrinterOptions;
+}
+
+/** Optional per-job printer setup (see PageDef.printer). */
+export interface PrinterOptions {
+  /** Print speed in inches/second (TSPL `SPEED`, ZPL `^PR` rounded to whole ips). */
+  speed?: number;
+  /** Darkness 0–30 (ZPL `~SD`); TSPL `DENSITY` is clamped to its 0–15 range. */
+  darkness?: number;
+  /** Tear-off mode (TSPL `SET TEAR`, ZPL `^MMT`). */
+  tear?: boolean;
+  /** Peel-off mode (TSPL `SET PEEL`, ZPL `^MMP`). */
+  peel?: boolean;
+  /** Cutter mode (TSPL `SET CUTTER`, ZPL `^MMC`). */
+  cutter?: boolean;
+  /** Partial cut (TSPL `SET PARTIAL_CUTTER`; ZPL uses the cutter mode). */
+  partialCut?: boolean;
+  /** Reprint a label the printer reports as failed (TSPL `SET REPRINT`). */
+  reprint?: boolean;
 }
 
 export type MediaType = 'gap' | 'mark' | 'continuous' | 'printer';

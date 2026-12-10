@@ -69,12 +69,24 @@ export async function renderRaster(doc: LabelDocument, options: RenderOptions = 
  * shapes, and format-specific cases like an EPL ellipse) into 1-bit bitmaps at printer
  * resolution, keyed by object id, ready for `^GFA` (ZPL), `GW` (EPL) or `BITMAP` (TSPL).
  */
-export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = {}, format: 'zpl' | 'epl' | 'tspl' | 'tspl2' = 'zpl'): Promise<Record<string, import('./types.js').Bitmap1>> {
+export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = {}, format: 'zpl' | 'epl' | 'tspl' | 'tspl2' = 'zpl', cache?: Map<string, import('./types.js').Bitmap1>): Promise<Record<string, import('./types.js').Bitmap1>> {
   const dpi = normalizeDpi(options.dpi, 203);
   const ctx = contextFor(doc, options);
   const out: Record<string, import('./types.js').Bitmap1> = {};
   for (const o of effectiveObjects(doc, ctx, options.side)) {
     if (!needsBitmapFor(o, format) || !isObjectVisible(o, ctx)) continue;
+    // Record-independent objects (no `{…}` interpolation in any string value, e.g. {$serial}
+    // or {field} bindings) rasterise identically for every record: reuse the caller's cache
+    // instead of re-rasterising per record in a batch.
+    const hasInterpolation = (v: unknown): boolean =>
+      typeof v === 'string' ? /\{[^{}\n]+\}/.test(v)
+        : Array.isArray(v) ? v.some(hasInterpolation)
+          : !!v && typeof v === 'object' ? Object.values(v).some(hasInterpolation) : false;
+    const reusable = !!cache && !hasInterpolation(o);
+    if (reusable) {
+      const hit = cache.get(o.id);
+      if (hit) { out[o.id] = hit; continue; }
+    }
     const solo: LabelDocument = {
       ...doc,
       page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
@@ -83,7 +95,9 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
       objects: [{ ...o, x: 0, y: 0, rotation: 0, invert: false, rules: undefined } as typeof o],
       templates: undefined,
     };
-    out[o.id] = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined })), o.rotation ?? 0);
+    const bm = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined })), o.rotation ?? 0);
+    out[o.id] = bm;
+    if (reusable) cache.set(o.id, bm);
   }
   return out;
 }
@@ -171,11 +185,14 @@ export async function renderBatch(
   const list = records.length ? records : [{}];
   const at = batchOptions(options, list);
   if (format === 'zpl' || format === 'epl' || format === 'tspl' || format === 'tspl2') {
-    // Bitmaps depend on the record (e.g. a bound image), so they are built per record.
+    // Bitmaps depend on the record (e.g. a bound image), so they are built per record — except
+    // record-independent ones (no interpolation), which the cache rasterises only once (the
+    // stored-graphics idea from Seagull's drivers, without printer-side storage).
     const parts: Uint8Array[] = [];
+    const bitmapCache = new Map<string, import('./types.js').Bitmap1>();
     for (let i = 0; i < list.length; i++) {
       const o = at(list[i]!, i);
-      const text = renderText(doc, format, { ...o, bitmaps: await buildBitmaps(doc, o, format) });
+      const text = renderText(doc, format, { ...o, bitmaps: await buildBitmaps(doc, o, format, bitmapCache) });
       parts.push(format === 'zpl' ? new TextEncoder().encode(i ? `\n${text}` : text) : printerBytes(i ? `\n${text}` : text));
     }
     if (format === 'zpl') return Buffer.concat(parts).toString('utf8');
