@@ -75,6 +75,12 @@ export interface SessionRecord {
   expiresAt: string;
   /** SHA-256 of the current CSRF token for this session. */
   csrfHash: string;
+  /**
+   * The session's CSRF token itself, kept server-side so GET /api/auth/me can hand the
+   * SAME token to every tab of this session (rotating on read invalidated other tabs).
+   * It is only ever sent to a client that already holds the session cookie.
+   */
+  csrfToken?: string;
 }
 
 export class UserError extends Error {
@@ -112,10 +118,10 @@ function validateEmail(raw: unknown): string | undefined {
   return raw.trim().toLowerCase();
 }
 
-function validateFeatures(raw: unknown): UserFeatures {
-  if (raw === undefined || raw === null) return { ...DEFAULT_FEATURES };
+function validateFeatures(raw: unknown, base: UserFeatures = DEFAULT_FEATURES): UserFeatures {
+  if (raw === undefined || raw === null) return { ...base };
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new UserError(400, 'features must be an object');
-  const out: Record<string, boolean> = { ...DEFAULT_FEATURES };
+  const out: Record<string, boolean> = { ...base };
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (!(FEATURE_KEYS as readonly string[]).includes(k)) throw new UserError(400, `Unknown feature '${k}' (use ${FEATURE_KEYS.join(', ')})`);
     if (typeof v !== 'boolean') throw new UserError(400, `Feature '${k}' must be true or false`);
@@ -269,7 +275,7 @@ export class UserStore {
     this.save();
   }
 
-  createUser(input: { username?: unknown; password?: unknown; role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown }): PublicUser {
+  createUser(input: { username?: unknown; password?: unknown; role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown; mustChangePassword?: unknown }): PublicUser {
     const username = validateUsername(input.username);
     if (this.byUsername(username)) throw new UserError(409, `Username '${username}' is already taken`, 'USERNAME_TAKEN');
     const password = validatePassword(input.password, username);
@@ -280,7 +286,9 @@ export class UserStore {
       features: validateFeatures(input.features),
       ...(typeof input.displayName === 'string' && input.displayName.trim() ? { displayName: input.displayName.trim().slice(0, 120) } : {}),
       ...(validateEmail(input.email) ? { email: validateEmail(input.email) } : {}),
-      mustChangePassword: false, failedAttempts: 0, createdAt: now, updatedAt: now,
+      // Admin-provisioned accounts can require a change at first sign-in (the password
+      // was chosen by someone else); self-service signup always keeps the chosen one.
+      mustChangePassword: input.mustChangePassword === true, failedAttempts: 0, createdAt: now, updatedAt: now,
     };
     this.users.push(user);
     this.save();
@@ -305,13 +313,14 @@ export class UserStore {
     if (!username || !password || password.length > 256) throw new UserError(401, 'Invalid username or password');
     const user = this.byUsername(username);
     const now = Date.now();
-    if (user?.lockedUntil && Date.parse(user.lockedUntil) > now) {
-      throw new UserError(429, 'Too many failed sign-in attempts. Try again later.', 'LOCKED');
-    }
+    const locked = !!user?.lockedUntil && Date.parse(user.lockedUntil) > now;
     // Unknown users verify against the dummy hash so timing does not reveal which usernames exist.
+    // The lock is only revealed AFTER a correct password: wrong guesses always read as a
+    // generic 401, so the lockout cannot be used as an account-existence oracle (and
+    // attempts made while locked neither extend the lock nor feed the counter).
     const ok = verifyPassword(password, user?.passwordHash ?? (this.dummyHash ??= hashPassword(randomBytes(32).toString('hex'))));
     if (!user || !ok) {
-      if (user) {
+      if (user && !locked) {
         user.failedAttempts += 1;
         user.updatedAt = new Date().toISOString();
         if (user.failedAttempts >= MAX_FAILED_ATTEMPTS) {
@@ -322,6 +331,7 @@ export class UserStore {
       }
       throw new UserError(401, 'Invalid username or password');
     }
+    if (locked) throw new UserError(429, 'Too many failed sign-in attempts. Try again later.', 'LOCKED');
     if (user.status === 'disabled') throw new UserError(403, 'This account is disabled. Ask an administrator.', 'ACCOUNT_DISABLED');
     if (user.status === 'pending') throw new UserError(403, 'This account is waiting for administrator approval.', 'ACCOUNT_PENDING');
     user.failedAttempts = 0;
@@ -337,7 +347,7 @@ export class UserStore {
     const sessionToken = randomBytes(32).toString('base64url');
     const csrfToken = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-    this.sessions.push({ id: sha256(sessionToken), userId, createdAt: new Date().toISOString(), expiresAt, csrfHash: sha256(csrfToken) });
+    this.sessions.push({ id: sha256(sessionToken), userId, createdAt: new Date().toISOString(), expiresAt, csrfHash: sha256(csrfToken), csrfToken });
     return { sessionToken, csrfToken, expiresAt };
   }
 
@@ -366,7 +376,8 @@ export class UserStore {
     if (!csrf) return false;
     const found = this.verifySession(token);
     if (!found) return false;
-    return safeHashEqual(found.session.csrfHash, sha256(csrf));
+    const expected = found.session.csrfToken ? sha256(found.session.csrfToken) : found.session.csrfHash;
+    return safeHashEqual(expected, sha256(csrf));
   }
 
   /** Issue a fresh CSRF token for a session (the previous one stops working). */
@@ -375,8 +386,16 @@ export class UserStore {
     if (!found) return undefined;
     const csrfToken = randomBytes(32).toString('base64url');
     found.session.csrfHash = sha256(csrfToken);
+    found.session.csrfToken = csrfToken;
     this.save();
     return csrfToken;
+  }
+
+  /** The session's current CSRF token without rotating it (older sessions migrate by rotating once). */
+  currentCsrf(token: string): string | undefined {
+    const found = this.verifySession(token);
+    if (!found) return undefined;
+    return found.session.csrfToken ?? this.rotateCsrf(token);
   }
 
   logout(token: string): void {
@@ -396,7 +415,10 @@ export class UserStore {
     if (!user) throw new UserError(404, 'User not found');
     const current = typeof currentRaw === 'string' ? currentRaw : '';
     if (!current || current.length > 256 || !verifyPassword(current, user.passwordHash)) throw new UserError(401, 'Current password is incorrect');
-    user.passwordHash = hashPassword(validatePassword(nextRaw, user.username));
+    const next = validatePassword(nextRaw, user.username);
+    // "Changing" a temporary password to itself must not clear the must-change flag.
+    if (verifyPassword(next, user.passwordHash)) throw new UserError(400, 'The new password must be different from the current one');
+    user.passwordHash = hashPassword(next);
     user.mustChangePassword = false;
     user.failedAttempts = 0;
     delete user.lockedUntil;
@@ -425,34 +447,33 @@ export class UserStore {
   updateUser(id: string, patch: { role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown }): PublicUser {
     const user = this.byId(id);
     if (!user) throw new UserError(404, 'User not found');
-    const now = new Date().toISOString();
-    if (patch.role !== undefined) {
-      const role = validateRole(patch.role);
-      if (role !== 'admin' && user.role === 'admin' && user.status === 'active' && this.activeAdminCount(id) === 0) {
-        throw new UserError(400, 'Cannot demote the last active administrator');
-      }
-      user.role = role;
-    }
-    if (patch.status !== undefined) {
-      const status = validateStatus(patch.status);
-      if (status !== 'active' && user.role === 'admin' && user.status === 'active' && this.activeAdminCount(id) === 0) {
-        throw new UserError(400, 'Cannot disable the last active administrator');
-      }
-      user.status = status;
-      if (status !== 'active') this.revokeUserSessions(id);
-    }
-    if (patch.features !== undefined) user.features = validateFeatures(patch.features);
+    // Validate the WHOLE patch before touching the record: a refused patch must leave
+    // the account exactly as it was (previously a bad `email` after a valid `status`
+    // still disabled the user, sessions and all).
+    const role = patch.role !== undefined ? validateRole(patch.role) : user.role;
+    const status = patch.status !== undefined ? validateStatus(patch.status) : user.status;
+    // Partial feature patches merge onto the user's current switches, never the defaults:
+    // turning one feature off must not silently turn others back on.
+    const features = patch.features !== undefined ? validateFeatures(patch.features, user.features) : user.features;
+    let displayName: string | undefined;
     if (patch.displayName !== undefined) {
       if (patch.displayName !== null && typeof patch.displayName !== 'string') throw new UserError(400, 'displayName must be a string');
-      const name = typeof patch.displayName === 'string' ? patch.displayName.trim().slice(0, 120) : '';
-      if (name) user.displayName = name; else delete user.displayName;
+      displayName = typeof patch.displayName === 'string' ? patch.displayName.trim().slice(0, 120) : '';
     }
-    if (patch.email !== undefined) {
-      const email = validateEmail(patch.email);
-      if (email) user.email = email; else delete user.email;
+    const email = patch.email !== undefined ? validateEmail(patch.email) : user.email;
+    const demotesLastAdmin = user.status === 'active' && this.activeAdminCount(id) === 0
+      && ((user.role === 'admin' && role !== 'admin') || (status !== 'active' && (role === 'admin' || user.role === 'admin')));
+    if (demotesLastAdmin && user.role === 'admin' && user.status === 'active') {
+      throw new UserError(400, role !== 'admin' ? 'Cannot demote the last active administrator' : 'Cannot disable the last active administrator');
     }
-    user.updatedAt = now;
+    user.role = role;
+    user.status = status;
+    user.features = features;
+    if (patch.displayName !== undefined) { if (displayName) user.displayName = displayName; else delete user.displayName; }
+    if (patch.email !== undefined) { if (email) user.email = email; else delete user.email; }
+    user.updatedAt = new Date().toISOString();
     this.save();
+    if (status !== 'active') this.revokeUserSessions(id);
     return toPublicUser(user);
   }
 

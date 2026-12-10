@@ -92,6 +92,9 @@ describe('sign-up and sign-in', () => {
     expect(wrongPass.statusCode).toBe(401);
     expect(wrongUser.json().error).toBe(wrongPass.json().error);
     for (let i = 0; i < 4; i++) await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'victim', password: 'wrong-password' } });
+    // While locked, wrong guesses still read as a generic 401 (no existence/lock oracle)…
+    expect((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'victim', password: 'wrong-password' } })).statusCode).toBe(401);
+    // …and only the correct password learns the account is locked.
     const locked = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'victim', password: 'victim-password' } });
     expect(locked.statusCode).toBe(429);
     await app.close();
@@ -138,6 +141,8 @@ describe('password changes', () => {
     const blocked = await app.inject({ url: '/api/documents', headers: asSession(temp) });
     expect(blocked.statusCode).toBe(403);
     expect(blocked.json().code).toBe('MUST_CHANGE_PASSWORD');
+    const same = await app.inject({ method: 'POST', url: '/api/auth/change-password', headers: asSession(temp), payload: { currentPassword: 'reset-password-1', newPassword: 'reset-password-1' } });
+    expect(same.statusCode).toBe(400);
     const changed = await app.inject({ method: 'POST', url: '/api/auth/change-password', headers: asSession(temp), payload: { currentPassword: 'reset-password-1', newPassword: 'my-own-password-2' } });
     expect(changed.statusCode).toBe(200);
     temp.csrf = changed.json().csrfToken;
@@ -232,11 +237,95 @@ describe('roles, features and administration', () => {
     await app.close();
   });
 
+  it('a partial features patch merges onto current switches (never resets them to defaults)', async () => {
+    const app = server();
+    const admin = await login(app, 'admin', ADMIN_PW);
+    const made = await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'partial', password: 'partial-password', role: 'operator', features: { plugins: true, export: false, data: false, qz: false } } });
+    const id = made.json().user.id;
+    const patched = await app.inject({ method: 'PATCH', url: `/api/users/${id}`, headers: asSession(admin), payload: { features: { printing: false } } });
+    expect(patched.json().user.features).toEqual({ plugins: true, printing: false, export: false, data: false, library: true, qz: false });
+    // And the printing gate covers the reprint history list too.
+    const partial = await login(app, 'partial', 'partial-password');
+    const reprints = await app.inject({ url: '/api/reprints', headers: asSession(partial) });
+    expect(reprints.statusCode).toBe(403);
+    expect(reprints.json().code).toBe('FEATURE_DISABLED');
+    await app.close();
+  });
+
   it('unknown feature keys and bad roles are refused', async () => {
     const app = server();
     const admin = await login(app, 'admin', ADMIN_PW);
     expect((await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'z', password: 'z-password-1', role: 'superuser' } })).statusCode).toBe(400);
     expect((await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'z2', password: 'z-password-1', features: { teleport: true } } })).statusCode).toBe(400);
+    await app.close();
+  });
+});
+
+describe('recheck 5 hardening', () => {
+  it('a refused user patch applies nothing (validated before mutation)', async () => {
+    const app = server();
+    const admin = await login(app, 'admin', ADMIN_PW);
+    const made = await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'atomic', password: 'atomic-password' } });
+    const id = made.json().user.id;
+    const target = await login(app, 'atomic', 'atomic-password');
+    const bad = await app.inject({ method: 'PATCH', url: `/api/users/${id}`, headers: asSession(admin), payload: { status: 'disabled', email: 'not-an-email' } });
+    expect(bad.statusCode).toBe(400);
+    // Still active, session intact.
+    expect((await app.inject({ url: '/api/auth/me', headers: asSession(target) })).json().user.status).toBe('active');
+    const bad2 = await app.inject({ method: 'PATCH', url: `/api/users/${id}`, headers: asSession(admin), payload: { role: 'operator', features: { nope: true } } });
+    expect(bad2.statusCode).toBe(400);
+    expect((await app.inject({ url: '/api/users', headers: asSession(admin) })).json().users.find((u: { id: string }) => u.id === id).role).toBe('viewer');
+    await app.close();
+  });
+
+  it('admin-created accounts can require a password change at first sign-in', async () => {
+    const app = server();
+    const admin = await login(app, 'admin', ADMIN_PW);
+    const made = await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'provisioned', password: 'provisioned-password', mustChangePassword: true } });
+    expect(made.json().user.mustChangePassword).toBe(true);
+    const prov = await login(app, 'provisioned', 'provisioned-password');
+    const blocked = await app.inject({ url: '/api/documents', headers: asSession(prov) });
+    expect(blocked.json().code).toBe('MUST_CHANGE_PASSWORD');
+    await app.close();
+  });
+
+  it('printing with allRecords needs the data feature (same as render/query)', async () => {
+    const app = server();
+    const admin = await login(app, 'admin', ADMIN_PW);
+    const made = await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'printer1', password: 'printer-password', role: 'operator', features: { printing: true, data: false } } });
+    const op = await login(app, 'printer1', 'printer-password');
+    const doc = { ...sampleLabel(), data: { kind: 'inline' as const, records: [{ sku: 'A' }] } };
+    const denied = await app.inject({ method: 'POST', url: '/api/print', headers: asSession(op), payload: { document: doc, allRecords: true, transport: 'file', path: 'gate.zpl' } });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().code).toBe('FEATURE_DISABLED');
+    await app.inject({ method: 'PATCH', url: `/api/users/${made.json().user.id}`, headers: asSession(admin), payload: { features: { data: true } } });
+    const ok = await app.inject({ method: 'POST', url: '/api/print', headers: asSession(op), payload: { document: doc, allRecords: true, transport: 'file', path: 'gate.zpl' } });
+    expect(ok.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('the CSRF token is stable across /me calls (multi-tab safe)', async () => {
+    const app = server();
+    const admin = await login(app, 'admin', ADMIN_PW);
+    await app.inject({ method: 'POST', url: '/api/users', headers: asSession(admin), payload: { username: 'tabuser', password: 'tab-password-1', role: 'designer' } });
+    const tab = await login(app, 'tabuser', 'tab-password-1');
+    const me1 = await app.inject({ url: '/api/auth/me', headers: asSession(tab) });
+    const me2 = await app.inject({ url: '/api/auth/me', headers: asSession(tab) });
+    expect(me1.json().csrfToken).toBe(tab.csrf);
+    expect(me2.json().csrfToken).toBe(tab.csrf);
+    // The original token still works for mutations after the /me calls.
+    expect((await app.inject({ method: 'POST', url: '/api/documents', headers: asSession(tab), payload: { document: sampleLabel() } })).statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('sign-up is throttled per IP after 10 successful sign-ups', async () => {
+    const app = server();
+    for (let i = 0; i < 10; i++) {
+      const res = await app.inject({ method: 'POST', url: '/api/auth/signup', payload: { username: `bulkuser${i}`, password: 'bulk-password-1' } });
+      expect(res.statusCode).toBe(201);
+    }
+    const eleventh = await app.inject({ method: 'POST', url: '/api/auth/signup', payload: { username: 'bulkuser10', password: 'bulk-password-1' } });
+    expect(eleventh.statusCode).toBe(429);
     await app.close();
   });
 });

@@ -170,7 +170,7 @@ export function buildServer(options: ServerOptions = {}) {
     const out = new Map<string, string>();
     for (const part of (header ?? '').split(';')) {
       const eq = part.indexOf('=');
-      if (eq > 0) out.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+      if (eq > 0 && !out.has(part.slice(0, eq).trim())) out.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
     }
     return out;
   };
@@ -343,6 +343,19 @@ export function buildServer(options: ServerOptions = {}) {
     const hit = loginAttempts.get(key);
     return !!hit && hit.resetAt > Date.now() && hit.count >= 30;
   };
+  const signupAttempts = new Map<string, { count: number; resetAt: number }>();
+  /** Successful sign-ups per IP per 10 minutes: each one costs a scrypt hash and a
+   *  whole-file rewrite, so an unauthenticated loop must not be able to burn CPU/disk. */
+  const signupThrottled = (key: string): boolean => {
+    const hit = signupAttempts.get(key);
+    return !!hit && hit.resetAt > Date.now() && hit.count >= 10;
+  };
+  const recordSignup = (key: string): void => {
+    const now = Date.now();
+    const hit = signupAttempts.get(key);
+    if (!hit || hit.resetAt <= now) signupAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    else hit.count += 1;
+  };
   const recordLoginFailure = (key: string): void => {
     const now = Date.now();
     const hit = loginAttempts.get(key);
@@ -363,8 +376,10 @@ export function buildServer(options: ServerOptions = {}) {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
     rejectCrossOrigin(req);
     const body = req.body as { username?: unknown; password?: unknown; displayName?: unknown; email?: unknown };
+    if (signupThrottled(req.ip)) throw new HttpError(429, 'Too many sign-ups from this address. Try again later.', 'LOCKED');
     let result: ReturnType<UserStore['signup']>;
     try { result = userStore.signup(body); } catch (e) { userError(e); }
+    recordSignup(req.ip);
     auditUser(req, 'user-signup', `${result!.user.username}${result!.pending ? ' (pending approval)' : ''}`);
     if (result!.pending) return reply.code(201).send({ user: result!.user, pending: true });
     const session = openSessionFor(req, reply, result!.user.id);
@@ -394,15 +409,20 @@ export function buildServer(options: ServerOptions = {}) {
       // Legacy-token caller: synthesize an all-features identity so the UI treats it as signed in.
       return { user: { username: req.user ?? 'token', role: req.role, legacy: true, features: Object.fromEntries(FEATURE_KEYS.map((k) => [k, true])) }, csrfToken: null };
     }
-    // Rotating the CSRF token here lets a reloaded page regain a usable one; the old one dies.
-    const csrfToken = req.sessionToken ? userStore.rotateCsrf(req.sessionToken) : null;
+    // The session's CSRF token is stable across /me calls, so every tab holds the same
+    // usable token (rotating here used to invalidate the other tabs' tokens).
+    const csrfToken = req.sessionToken ? userStore.currentCsrf(req.sessionToken) : null;
     return { user: req.account, csrfToken };
   });
   app.post('/api/auth/change-password', async (req) => {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
     if (!req.account || req.authVia === 'token') throw new HttpError(403, 'Changing a password requires a signed-in user account');
     const body = req.body as { currentPassword?: unknown; newPassword?: unknown };
-    try { userStore.changePassword(req.account.id, body.currentPassword, body.newPassword, req.sessionToken); } catch (e) { userError(e); }
+    try { userStore.changePassword(req.account.id, body.currentPassword, body.newPassword, req.sessionToken); }
+    catch (e) {
+      if (e instanceof UserError && e.statusCode === 401) { recordLoginFailure(req.ip); auditUser(req, 'user-password-change-failed'); }
+      userError(e);
+    }
     auditUser(req, 'user-password-changed');
     const csrfToken = req.sessionToken ? userStore.rotateCsrf(req.sessionToken) : null;
     const fresh = userStore.byId(req.account.id);
@@ -418,7 +438,7 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/users', async (req) => {
     if (!userStore) throw new HttpError(501, 'User accounts are not enabled on this server');
     need(req, 'admin');
-    const body = req.body as { username?: unknown; password?: unknown; role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown };
+    const body = req.body as { username?: unknown; password?: unknown; role?: unknown; status?: unknown; features?: unknown; displayName?: unknown; email?: unknown; mustChangePassword?: unknown };
     let created!: PublicUser;
     try { created = userStore.createUser(body); } catch (e) { userError(e); }
     auditUser(req, 'user-created', `${created!.username} (${created!.role})`);
@@ -675,10 +695,11 @@ export function buildServer(options: ServerOptions = {}) {
     customTemplatesCache = { sig, entries };
     return entries;
   };
-  const allTemplates = (): TemplateEntry[] => [...TEMPLATE_LIBRARY, ...plugins.getTemplates(), ...customTemplates()];
-  app.get('/api/templates', async () => allTemplates().map(({ id, name, description }) => ({ id, name, description })));
+  const pluginsGated = (req: FastifyRequest) => !!req.account && req.account.role !== 'admin' && !req.account.features.plugins;
+  const allTemplates = (req?: FastifyRequest): TemplateEntry[] => [...TEMPLATE_LIBRARY, ...(req && pluginsGated(req) ? [] : plugins.getTemplates()), ...customTemplates()];
+  app.get('/api/templates', async (req) => allTemplates(req).map(({ id, name, description }) => ({ id, name, description })));
   app.get('/api/templates/:id', async (req) => {
-    const entry = allTemplates().find((t) => t.id === (req.params as { id: string }).id);
+    const entry = allTemplates(req).find((t) => t.id === (req.params as { id: string }).id);
     if (!entry) throw new HttpError(404, 'Unknown template');
     return entry.build();
   });
@@ -695,7 +716,7 @@ export function buildServer(options: ServerOptions = {}) {
     store.auditLog().record({ user: req.user, action: 'template-saved', detail: id });
     return { id: `user:${id}` };
   });
-  app.get('/api/stock', async () => [...STOCK_PRESETS, ...plugins.getContributions().stockPresets]);
+  app.get('/api/stock', async (req) => [...STOCK_PRESETS, ...(pluginsGated(req) ? [] : plugins.getContributions().stockPresets)]);
 
   // --- plugins (Phase 1: declarative) -----------------------------------------------------------
   // Changes are written immediately and take effect after a restart (POST /api/server/restart).
@@ -715,7 +736,11 @@ export function buildServer(options: ServerOptions = {}) {
   // Plugin code and assets for the browser (public like the web UI: plugins are installed by an admin
   // and their code runs in every designer; data files such as templates are not served here).
   app.get('/plugin-assets/:id/*', async (req, reply) => {
-    if (req.account && req.account.role !== 'admin' && !req.account.features.plugins) return reply.code(403).send({ error: 'Plugins access is disabled for your account' });
+    if (userStore) {
+      const cookieToken = parseCookies(req.headers.cookie).get(SESSION_COOKIE);
+      const session = cookieToken ? userStore.verifySession(cookieToken) : undefined;
+      if (session && session.user.role !== 'admin' && !session.user.features.plugins) return reply.code(403).send({ error: 'Plugins access is disabled for your account' });
+    }
     const { id, '*': rel } = req.params as { id: string; '*': string };
     const a = plugins.asset(id, rel);
     if (!a) return reply.code(404).send({ error: 'Not found' });
@@ -962,7 +987,15 @@ export function buildServer(options: ServerOptions = {}) {
     res.write(': connected\n\n');
     const onChange = (e: { id: string }) => { if (e.id === id) res.write(`event: change\ndata: ${JSON.stringify(e)}\n\n`); };
     store.on('change', onChange);
-    const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
+    const ping = setInterval(() => {
+      // A session revoked (disabled/reset/expired) while streaming must stop receiving
+      // events, not ride the connection until the tab gives up.
+      if (userStore && req.sessionToken) {
+        const fresh = userStore.verifySession(req.sessionToken);
+        if (!fresh || fresh.user.status !== 'active') { res.end(); return; }
+      }
+      res.write(': ping\n\n');
+    }, 25_000);
     const close = () => { clearInterval(ping); store.off('change', onChange); };
     req.raw.on('close', close);
   });
@@ -1170,8 +1203,13 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/qz/sign', qzSign);
 
   // --- printing -----------------------------------------------------------------------------
-  app.post('/api/print', async (req) => { need(req, 'operator'); needFeature(req, 'printing'); return doPrint(req.body as PrintBody, req.user); });
-  app.get('/api/reprints', async (req) => { need(req, 'operator'); return store.printHistory().list(Number((req.query as { limit?: string }).limit ?? 50)); });
+  app.post('/api/print', async (req) => {
+    need(req, 'operator');
+    needFeature(req, 'printing');
+    if ((req.body as PrintBody).allRecords) needFeature(req, 'data');
+    return doPrint(req.body as PrintBody, req.user);
+  });
+  app.get('/api/reprints', async (req) => { need(req, 'operator'); needFeature(req, 'printing'); return store.printHistory().list(Number((req.query as { limit?: string }).limit ?? 50)); });
   app.post('/api/reprints/:id', async (req) => {
     need(req, 'operator');
     needFeature(req, 'printing');

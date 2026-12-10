@@ -30,7 +30,8 @@ temporary password (all of that user's sessions end).
   - `off` — sign-up is refused; an admin creates accounts.
 - Passwords need **10+ characters** and are stored as scrypt hashes. Five failed
   sign-ins lock an account for 15 minutes; sign-in failures are generic (no hint
-  whether the username exists) and equally costly either way.
+  whether the username exists) and equally costly either way. Sign-up is limited to
+  10 new accounts per 10 minutes per IP address.
 - Sessions are server-side: an HttpOnly `SameSite=Lax` cookie holds an opaque token
   (only its SHA-256 hash is stored), expires after 7 days, and mutations require the
   per-session CSRF token the web UI sends as `x-csrf-token`. API clients may instead
