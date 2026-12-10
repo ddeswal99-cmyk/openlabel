@@ -74,7 +74,7 @@ describe('rasterised objects in EPL and TSPL', () => {
     const epl = await renderBatch(d, 'epl', [{}]) as Buffer;
     expect(Buffer.isBuffer(epl)).toBe(true);
     const { bytes } = payload(epl, /GW(\d+),(\d+),(\d+),(\d+),/);
-    expect(bytes.length).toBe(12 * 96); // 12 mm symbol at 203 dpi: 96 dots wide (12 bytes) x 96 high
+    expect(bytes.length).toBe(13 * 102); // 12 mm symbol at 203 dpi: 96 dots + 3-dot stroke pad each side = 102 (13 bytes/row)
     // Polarity: re-inverting the payload reproduces the Node bitmap.
     const bitmaps = await buildBitmaps(d, { dpi: 203 }, 'epl');
     expect([...bytes].slice(0, 12)).toEqual([...bitmaps.sy!.bytes.slice(0, 12)].map((b) => b ^ 0xff));
@@ -88,7 +88,7 @@ describe('rasterised objects in EPL and TSPL', () => {
     await printLabel(d, 'epl', { transport: 'file', path: 'label.epl', fileRoot: dir });
     const bytes = readFileSync(join(dir, 'label.epl'));
     const { bytes: raw } = payload(bytes, /GW(\d+),(\d+),(\d+),(\d+),/);
-    expect(raw.length).toBe(12 * 96);
+    expect(raw.length).toBe(13 * 102); // padded like above
     expect(bytes.toString('latin1')).toContain('"a"'); // table cell text survived too
   });
   it('needsBitmapFor is format-aware', () => {

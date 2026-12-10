@@ -37,7 +37,7 @@ export function toPx(value: number, unit: Unit, dpi = 96): number {
 }
 
 export function pxToMm(px: number, dpi = 96): number {
-  return px / dpi * MM_PER_INCH;
+  return px / normalizeDpi(dpi) * MM_PER_INCH;
 }
 
 /** Sheet layout in millimetres. Missing grid fields default to one cell, no margin, no gap. */

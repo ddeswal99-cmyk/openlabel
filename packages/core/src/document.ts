@@ -54,7 +54,7 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
     if ((o.x !== undefined && !finite(o.x)) || (o.y !== undefined && !finite(o.y))) push(`Object ${id} has an invalid position`);
     if (o.unit !== undefined && !['mm', 'in', 'pt', 'px'].includes(o.unit as string)) push(`Object ${id}: unit must be mm, in, pt or px`);
     if (o.fontSize !== undefined && !(finite(o.fontSize) && o.fontSize > 0)) push(`Object ${id}: fontSize must be a positive number`);
-    if (o.opacity !== undefined && !(finite(o.opacity) && (o.opacity as number) >= 0 && (o.opacity as number) <= 1)) push(`Object ${id}: opacity must be a number from 0 to 1`);
+    if (o.opacity !== undefined && !finite(o.opacity)) push(`Object ${id}: opacity must be a number`);
     for (const k of ['rotation', 'strokeWidth', 'radius', 'lineHeight', 'charSpacing', 'x2', 'y2'] as const) {
       if (o[k] !== undefined && !finite(o[k])) push(`Object ${id}: ${k} must be a number`);
     }
@@ -235,7 +235,7 @@ export function validateDocument(doc: LabelDocument): string[] {
         if (doc.data[k] !== undefined && typeof doc.data[k] !== 'string') errors.push(`data.${k} must be a string`);
       }
       if (doc.data.records !== undefined && !(Array.isArray(doc.data.records) && doc.data.records.every(isObj))) errors.push('data.records must be a list of objects');
-      if (doc.data.body !== undefined && !isObj(doc.data.body)) errors.push('data.body must be an object');
+      // data.body may be any JSON value (the loader stringifies it) — no shape check here.
     }
   }
   return errors;
@@ -250,13 +250,18 @@ export function resolveDocuments(doc: LabelDocument, records: Record<string, unk
   return records.map((record, index) => resolveRecord(doc, record, index, { ...options, count: options.count ?? records.length }));
 }
 
-/** Escape braces in already-resolved text so re-rendering a resolved doc cannot interpolate record values twice. */
+/**
+ * Escape braces in already-resolved text so re-rendering a resolved doc cannot interpolate
+ * record values twice. Identifier/enum fields are left alone: they are never interpolated
+ * at render, and doubling their braces would mangle the resolved document as a result.
+ */
+const NON_TEXT_KEYS = new Set(['id', 'type', 'symbol', 'symbology', 'name', 'unit', 'side', 'layer', 'shape', 'align', 'verticalAlign', 'transform', 'lineStyle', 'repeat', 'fontFamily', 'when']);
 function escapeBracesDeep<T>(value: T): T {
   if (typeof value === 'string') return value.replace(/\{/g, '{{').replace(/\}/g, '}}') as T;
   if (Array.isArray(value)) return value.map(escapeBracesDeep) as T;
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = escapeBracesDeep(v);
+    for (const [k, v] of Object.entries(value)) out[k] = NON_TEXT_KEYS.has(k) ? v : escapeBracesDeep(v);
     return out as T;
   }
   return value;

@@ -17,18 +17,31 @@ export interface FileDropOptions {
 /** Watch a folder for dropped files (BarTender "File Drop" integration). */
 export function watchFileDrop(options: FileDropOptions): FSWatcher {
   const exts = options.extensions?.map((e) => e.toLowerCase());
-  const seen = new Map<string, number>();
-  return watch(options.directory, { persistent: true }, (event, filename) => {
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const watcher = watch(options.directory, { persistent: true }, (event, filename) => {
     if (!filename) return;
     const name = filename.toString();
     if (exts && !exts.some((e) => name.toLowerCase().endsWith(e))) return;
-    const now = Date.now();
-    const last = seen.get(name) ?? 0;
-    if (now - last < (options.debounceMs ?? 250)) return;
-    seen.set(name, now);
     const path = `${options.directory}/${name}`;
-    void readFile(path).then((contents) => options.onFile(path, contents)).catch(() => undefined);
+    // Trailing debounce per file: reset on every event so a file that is still being
+    // written (a burst of change events) is read once, when it has stopped changing —
+    // never half-written, and never twice (partial, then complete) within one burst.
+    const pending = timers.get(name);
+    if (pending) clearTimeout(pending);
+    const timer = setTimeout(() => {
+      timers.delete(name);
+      void readFile(path).then((contents) => options.onFile(path, contents)).catch(() => undefined);
+    }, options.debounceMs ?? 250);
+    timer.unref?.();
+    timers.set(name, timer);
   });
+  const originalClose = watcher.close.bind(watcher);
+  watcher.close = () => {
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
+    originalClose();
+  };
+  return watcher;
 }
 
 export interface SocketOptions {

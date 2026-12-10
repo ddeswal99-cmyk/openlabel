@@ -118,7 +118,9 @@ export function stripSqlNoise(sql: string): string {
   let i = 0;
   while (i < sql.length) {
     const c = sql[i]!;
-    if ((c === '-' && sql[i + 1] === '-') || c === '#') { while (i < sql.length && sql[i] !== '\n') i++; continue; }
+    // Line comments only (--) here: '#' is a comment solely in MySQL and an operator
+    // in PostgreSQL (#>>, #>), so treating it as a comment could hide a second statement.
+    if (c === '-' && sql[i + 1] === '-') { while (i < sql.length && sql[i] !== '\n') i++; continue; }
     if (c === '/' && sql[i + 1] === '*') {
       let depth = 1;
       i += 2;
@@ -130,9 +132,12 @@ export function stripSqlNoise(sql: string): string {
       continue;
     }
     if (c === "'") {
+      // Backslash escapes a quote only in PostgreSQL E'…' strings; in standard strings
+      // 'a\'; …' the quote still ends the literal (treating it as escaped would hide code).
+      const eString = i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !/[\w$]/.test(sql[i - 2] ?? ' ');
       i++;
       while (i < sql.length) {
-        if (sql[i] === '\\') { i += 2; continue; }
+        if (eString && sql[i] === '\\') { i += 2; continue; }
         if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue; } i++; break; }
         i++;
       }
@@ -159,13 +164,39 @@ export function stripSqlNoise(sql: string): string {
  * no write/DDL keywords outside literals — so `WITH … DELETE`, `SELECT …; DELETE …` and
  * friends are refused before any host callback or driver sees them.
  */
+const SQL_WRITES = new Set(['insert', 'update', 'delete', 'drop', 'create', 'alter', 'truncate', 'grant', 'revoke', 'copy', 'call', 'execute', 'vacuum', 'attach', 'detach', 'pragma', 'merge']);
+
 export function assertSelectOnly(query: string, what = 'SQL source query'): void {
   const stripped = stripSqlNoise(query).trim();
   if (!/^(select|with)\b/i.test(stripped)) throw new Error(`${what} must be a SELECT`);
   const body = stripped.endsWith(';') ? stripped.slice(0, -1) : stripped;
   if (body.includes(';')) throw new Error(`${what} must be a single SELECT statement`);
-  if (/\b(insert|update|delete|drop|create|alter|replace|truncate|grant|revoke|copy|call|execute|vacuum|attach|detach|pragma|merge)\b/i.test(body)) {
+  const tokens = body.match(/[A-Za-z_][A-Za-z_0-9]*|[^\sA-Za-z_0-9]/g) ?? [];
+  for (let i = 0; i < tokens.length; i++) {
+    const w = tokens[i]!.toLowerCase();
+    const prev = tokens[i - 1] ?? '';
+    const prevW = prev.toLowerCase();
+    if (w === 'into' && prev !== '.' && prevW !== 'as') throw new Error(`${what} must be a SELECT`);
+    if (!SQL_WRITES.has(w) && w !== 'replace') continue;
+    const next = tokens[i + 1] ?? '';
+    if (next === '(') continue; // a function call: replace(sku, …) is a read-only string function
+    if (prev === '.') continue; // qualified name: t.update is a column, not a statement
+    if (prevW === 'as' || prevW === 'select' || prev === ',') continue; // alias / select-list column named like a verb
+    if (w === 'update' && prevW === 'for') continue; // FOR UPDATE locking read (the DB enforces read-only where configured)
     throw new Error(`${what} must be a SELECT`);
+  }
+  if (/^with\b/i.test(body)) {
+    // The main statement after the CTE definitions must itself be a SELECT.
+    let depth = 0;
+    let seenClose = false;
+    for (const tok of tokens) {
+      if (tok === '(') depth++;
+      else if (tok === ')') { depth--; if (depth === 0) seenClose = true; }
+      else if (depth === 0 && seenClose && ['select', 'insert', 'update', 'delete', 'values'].includes(tok.toLowerCase())) {
+        if (tok.toLowerCase() !== 'select') throw new Error(`${what} must be a SELECT`);
+        break;
+      }
+    }
   }
 }
 

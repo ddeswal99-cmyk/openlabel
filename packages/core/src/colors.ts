@@ -74,7 +74,10 @@ export function isSafeColorString(v: unknown): v is string {
   return /^[a-zA-Z]+$/.test(s)
     || /^#[0-9a-fA-F]{3,8}$/.test(s)
     || /^rgba?\([\d.,%/\s-]+\)$/i.test(s)
-    || /^cmyk\([\d.,%/\s-]+\)$/i.test(s);
+    || /^hsla?\([\d.,%/\s-]+\)$/i.test(s)
+    || /^cmyk\([\d.,%/\s-]+\)$/i.test(s)
+    || /^var\(--[a-zA-Z0-9-]+\)$/.test(s)
+    || /^url\(\s*#[a-zA-Z0-9_-]+\s*\)$/.test(s);
 }
 
 export function invertRgb(c: RGB): string {

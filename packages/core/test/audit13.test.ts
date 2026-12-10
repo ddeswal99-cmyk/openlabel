@@ -16,11 +16,12 @@ const doc = (): LabelDocument => {
 const barcodes = (s: string) => [...s.matchAll(/^BARCODE (\d+),(\d+),"128",(\d+),2,0,(\d+),(\d+),/gm)].map((m) => m.slice(1).map(Number));
 
 describe('native barcode sizing follows the canvas fit', () => {
-  it('barcodeFits reports module count and drawing size for linear barcodes only', () => {
+  it('barcodeFits reports module count and drawing size for linear and 2D barcodes', () => {
     const d = doc();
     d.objects.push({ id: 'q', type: 'barcode', symbology: 'qr', data: 'x', x: 0, y: 60, width: 20, height: 20, unit: 'mm' } as never);
     const fits = barcodeFits(d);
-    expect(Object.keys(fits).sort()).toEqual(['a', 'b']);
+    expect(Object.keys(fits).sort()).toEqual(['a', 'b', 'q']);
+    expect(fits.q!.modules).toBeGreaterThan(0); // QR fit drives 2D magnification in generators
     expect(fits.a!.modules).toBe(145); // Code 128 "Disconnect": start + 10 chars + check (11 each) + stop (13)
     expect(fits.a!.viewHeight).toBeGreaterThan(fits.a!.barsHeight); // includes the human-readable text
   });

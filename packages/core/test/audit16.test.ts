@@ -15,9 +15,9 @@ describe('single-label margins are inside the page size', () => {
   it('objects are offset by the left/top margin; SIZE stays the page size', () => {
     const d = emptyDocument('x');
     d.objects = [{ id: 't', type: 'text', text: 'hi', x: 0, y: 0, width: 30, height: 10, unit: 'mm' }] as LabelDocument['objects'];
-    // 1.3 mm at 203 dpi = 10.4 dots -> TEXT starts at x=10 (margin). SIZE is the dot-rounded
-    // page: 10 + 778 + 10 dots = 99.8 mm (the unrounded sheet is exactly 100 mm).
-    expect(toTSPL(d)).toContain('SIZE 99.8 mm,50.0 mm');
+    // 1.3 mm at 203 dpi = 10.4 dots -> TEXT starts at x=10 (margin). SIZE is the exact
+    // sheet size in mm (100 mm), not the dot-rounded total converted back.
+    expect(toTSPL(d)).toContain('SIZE 100.0 mm,50.0 mm');
     expect(toTSPL(d)).toMatch(/^TEXT 10,\d+,/m);
   });
   it('wizard-style custom preset: sheet stays the entered size, cell is size minus margins', () => {

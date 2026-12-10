@@ -13,7 +13,7 @@ const txt = (extra: object = {}) => ({ id: 't', type: 'text', name: 'T', x: 10, 
 describe('ZPL text blocks', () => {
   it('a single left-aligned unwrapped line is sent plain (no ^FB wrapping)', () => {
     const z = toZPL(withObjects([txt()]));
-    expect(z).toContain('^FO80,80^A0N,28,28^FH^FDhello^FS');
+    expect(z).toContain('^FO80,106^A0N,28,28^FH^FDhello^FS'); // middle-anchored: 80 + (80-28)/2
     expect(z).not.toContain('^FB');
   });
   it('^FB carries line spacing from lineHeight, for multi-line and aligned text', () => {
@@ -65,9 +65,9 @@ describe('symbologies without a native command are refused, not mis-encoded', ()
 
 describe('TSPL text', () => {
   it('TEXT alignment anchors centre/right on the box edge', () => {
-    expect(toTSPL(withObjects([txt({ align: 'center' })]))).toContain('TEXT 240,80,"3",0,1,1,2,"hello"');
-    expect(toTSPL(withObjects([txt({ align: 'right' })]))).toContain('TEXT 400,80,"3",0,1,1,3,"hello"');
-    expect(toTSPL(withObjects([txt()]))).toContain('TEXT 80,80,"3",0,1,1,"hello"');
+    expect(toTSPL(withObjects([txt({ align: 'center' })]))).toContain('TEXT 240,108,"3",0,1,1,2,"hello"'); // y is middle-anchored like SVG
+    expect(toTSPL(withObjects([txt({ align: 'right' })]))).toContain('TEXT 400,108,"3",0,1,1,3,"hello"');
+    expect(toTSPL(withObjects([txt()]))).toContain('TEXT 80,108,"3",0,1,1,"hello"');
   });
   it('wrap and shrink-to-fit use BLOCK with space/align/fit', () => {
     expect(toTSPL(withObjects([txt({ wrap: true, align: 'center', lineHeight: 1.5, text: 'a b c' })])))
@@ -111,7 +111,7 @@ describe('shapes: diagonals, rotation, inversion', () => {
   it('diagonal lines use DIAGONAL / LS / ^GD, not solid bars', () => {
     expect(toTSPL(withObjects([diag]))).toContain('DIAGONAL 40,40,280,200,4');
     expect(toEPL(withObjects([diag]))).toContain('LS40,40,4,280,200');
-    expect(toZPL(withObjects([diag]))).toContain('^GD240,160,4,B,L');
+    expect(toZPL(withObjects([diag]))).toContain('^GD240,160,4,B,R'); // R = top-left to bottom-right, the SVG slope
   });
   it('a 90° rectangle swaps width/height about its centre in every language', () => {
     const rect = { id: 'r', type: 'shape', name: 'R', x: 10, y: 10, width: 20, height: 10, unit: 'mm', shape: 'rect', fill: 'none', strokeWidth: 0.3, rotation: 90 };

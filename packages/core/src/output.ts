@@ -1,7 +1,7 @@
 import type { PDFDocument } from 'pdf-lib';
 import type { LabelDocument, RenderFormat, RenderOptions } from './types.js';
 import { barcodeFits, renderSVG, sheetSizeMM } from './render.js';
-import { toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
+import { bitmapPadDots, printerLanguageGaps, toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
 import { bitmapCacheKey, needsBitmapFor } from './printer-languages.js';
@@ -18,6 +18,12 @@ const pdfLib = () => import('pdf-lib');
 export type { RenderFormat };
 
 export function renderText(doc: LabelDocument, format: RenderFormat, options: RenderOptions = {}): string {
+  // Printer languages refuse what they cannot reproduce faithfully — in every entry
+  // point (render/renderBatch/print), not just printLabel.
+  if ((PRINTER_FORMATS as readonly string[]).includes(format)) {
+    const gaps = printerLanguageGaps(doc, format as PrinterFormat, options);
+    if (gaps.length) throw new Error(`Cannot render as ${format.toUpperCase()}: ${gaps.join('; ')}`);
+  }
   // Native barcodes are sized like the designer draws them (see RenderOptions.barcodeFits).
   const fitted = (): RenderOptions => (options.barcodeFits ? options : { ...options, barcodeFits: barcodeFits(doc, options) });
   switch (format) {
@@ -83,15 +89,21 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
       const hit = cache!.get(key);
       if (hit) { out[o.id] = hit; continue; }
     }
+    // Pad the solo canvas by half the stroke width: strokes are centred on the path,
+    // so the outer half would be clipped at the object box edge (bitmapAt offsets back).
+    const padDots = bitmapPadDots(o, dpi);
+    const mmPerUnit = o.unit === 'in' ? 25.4 : o.unit === 'pt' ? 25.4 / 72 : o.unit === 'px' ? 25.4 / 96 : 1;
+    const padU = (padDots * 25.4) / dpi / mmPerUnit;
     const solo: LabelDocument = {
       ...doc,
-      page: { ...doc.page, width: o.width, height: o.height, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
+      page: { ...doc.page, width: o.width + 2 * padU, height: o.height + 2 * padU, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
       // Canonical black-on-white bitmap: inversion is applied by the printer generators
       // (ZPL ^FR, EPL/TSPL payload polarity), and cardinal rotation by rotating the pixels.
-      objects: [{ ...o, x: 0, y: 0, rotation: 0, invert: false, rules: undefined } as typeof o],
+      objects: [{ ...o, x: padU, y: padU, rotation: 0, invert: false, rules: undefined } as typeof o],
       templates: undefined,
     };
-    const bm = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined })), o.rotation ?? 0);
+    const rotated = rotateBitmap1(toBitmap1(await renderRaster(solo, { ...options, dpi, single: true, bitmaps: undefined })), o.rotation ?? 0);
+    const bm = padDots ? { ...rotated, pad: padDots } : rotated;
     out[o.id] = bm;
     if (key) cache!.set(key, bm);
   }
@@ -114,7 +126,7 @@ async function renderBinary(doc: LabelDocument, format: RenderFormat, options: R
     }
     return Buffer.from(jpeg.encode({ data: px, width: raster.width, height: raster.height }, 92).data);
   }
-  if (format === 'bmp') return Buffer.from(encodeBMP(await renderRaster(doc, { ...options, dpi })));
+  if (format === 'bmp') return Buffer.from(encodeBMP(await renderRaster(doc, { ...options, dpi }), dpi));
   if (format === 'tiff') return Buffer.from(encodeTIFF(await renderRaster(doc, { ...options, dpi }), dpi));
   if (format === 'pbm') return Buffer.from(encodePBM(await renderRaster(doc, { ...options, dpi })));
   return undefined;
@@ -129,10 +141,11 @@ async function addPdfPage(pdf: PDFDocument, doc: LabelDocument, options: RenderO
   page.drawImage(img, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
 }
 
-/** Single-page PDF at print resolution. */
+/** PDF at print resolution: one page per copy, like the batch path. */
 export async function renderPDF(doc: LabelDocument, options: RenderOptions = {}): Promise<Buffer> {
   const pdf = await (await pdfLib()).PDFDocument.create();
-  await addPdfPage(pdf, doc, options);
+  const copies = normalizeCopies(options.copies);
+  for (let c = 0; c < copies; c++) await addPdfPage(pdf, doc, options);
   return Buffer.from(await pdf.save());
 }
 
@@ -170,8 +183,8 @@ const batchOptions = (options: RenderOptions, list: Record<string, unknown>[]) =
 
 /**
  * Batch output for many records: printer languages are concatenated into one job,
- * PDF gets one page per record (and copy), SVG/PNG return the first record
- * (use `renderEachPNG` for one image per record).
+ * PDF gets one page per record (and copy); single-image formats (svg/png/…) refuse
+ * more than one record rather than silently rendering only the first.
  */
 export async function renderBatch(
   doc: LabelDocument,
@@ -207,6 +220,9 @@ export async function renderBatch(
       for (let c = 0; c < copies; c++) await addPdfPage(pdf, doc, at(list[i]!, i));
     }
     return Buffer.from(await pdf.save());
+  }
+  if (list.length > 1) {
+    throw new Error(`Cannot render ${list.length} records as one ${format.toUpperCase()} image: one image holds one label — render per record (renderEachPNG for PNG)`);
   }
   return render(doc, format, at(list[0]!, 0));
 }

@@ -127,9 +127,10 @@ export interface BarcodeObject extends BaseObject {
   fontSize?: number;
   color?: string;
   backgroundColor?: string;
+  /** Clear margin kept around the bars, in millimetres (object units are converted). */
+  quietZone?: number;
   heightRatio?: number;
   errorCorrection?: string;
-  quietZone?: number;
 }
 
 export type ShapeKind =
@@ -357,7 +358,13 @@ export interface RenderOptions {
 }
 
 /** 1-bit bitmap, row-major, MSB first, each row padded to whole bytes. */
-export interface Bitmap1 { width: number; height: number; bytes: Uint8Array }
+export interface Bitmap1 {
+  width: number;
+  height: number;
+  bytes: Uint8Array;
+  /** Dots of stroke padding included around the object box (set by buildBitmaps). */
+  pad?: number;
+}
 
 export function defaultPage(): PageDef {
   return {

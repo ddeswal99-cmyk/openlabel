@@ -1,6 +1,6 @@
 /** Regression tests from the full recheck: interpolation, GS1, counters, audit, data sources, print gates. */
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -345,5 +345,103 @@ describe('socket trigger utf-8', () => {
       socket.destroy();
       expect(lines).toEqual(['café €']);
     } finally { server.close(); }
+  });
+});
+
+describe('file drop watcher', () => {
+  it('reads a file once, complete, after a burst of writes settles', async () => {
+    const { watchFileDrop } = await import('../src/node.js');
+    const dir = mkdtempSync(join(tmpdir(), 'ol-drop-'));
+    const seen: string[] = [];
+    const watcher = watchFileDrop({ directory: dir, extensions: ['.csv'], debounceMs: 80, onFile: (_p, c) => { seen.push(c.toString('utf8')); } });
+    try {
+      const file = join(dir, 'in.csv');
+      writeFileSync(file, 'sku\nA');
+      await new Promise((r) => setTimeout(r, 30));
+      appendFileSync(file, '1\n');
+      await new Promise((r) => setTimeout(r, 300));
+      expect(seen).toEqual(['sku\nA1\n']);
+    } finally { watcher.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('output correctness recheck', () => {
+  it('an explicit side filters even when the page is not flagged two-sided', () => {
+    const doc = docWith([
+      { ...textObj({ id: 'f', text: 'FRONT', side: 'front' }) },
+      { ...textObj({ id: 'b', text: 'BACK', side: 'back' }) },
+    ]);
+    const front = renderSVG(doc, { side: 'front' });
+    expect(front).toContain('FRONT');
+    expect(front).not.toContain('BACK');
+  });
+  it('printer renders refuse unsupported symbologies instead of falling back to Code 128', async () => {
+    const { render } = await import('../src/node.js');
+    const doc = docWith([{ id: 'b', type: 'barcode', symbology: 'postnet', data: '01234', x: 1, y: 1, width: 40, height: 15, unit: 'mm' } as never]);
+    await expect(render(doc, 'zpl')).rejects.toThrow(/Cannot render as ZPL.*postnet|POSTNET|no native ZPL/);
+    const aligned = docWith([textObj({ align: 'right' })]);
+    await expect(render(aligned, 'epl')).rejects.toThrow(/Cannot render as EPL.*alignment/);
+  });
+  it('printer texts apply transform and vertical alignment like the SVG renderer', async () => {
+    const { toZPL, toTSPL } = await import('../src/index.js');
+    const doc = docWith([textObj({ text: 'priority', transform: 'upper', verticalAlign: 'bottom' })]);
+    expect(toZPL(doc)).toContain('PRIORITY');
+    const top = toTSPL(docWith([textObj({ text: 'priority', verticalAlign: 'top' })]));
+    const bottom = toTSPL(doc);
+    const yOf = (s: string) => Number(/TEXT \d+,(\d+),/.exec(s)![1]);
+    expect(yOf(bottom)).toBeGreaterThan(yOf(top));
+  });
+  it('quietZone reserves a clear margin in the SVG viewBox and in native placement', async () => {
+    const bc = (quietZone?: number) => ({ id: 'b', type: 'barcode', symbology: 'code128', data: 'ABC-123', x: 1, y: 1, width: 60, height: 15, unit: 'mm', ...(quietZone ? { quietZone } : {}) } as never);
+    const bars = (s: string) => Number(/<svg x="[^"]*" y="[^"]*"[^>]*viewBox="([\d.-]+) ([\d.-]+) ([\d.]+) ([\d.]+)"/.exec(s)![3]);
+    const plain = renderSVG(docWith([bc()]));
+    const quiet = renderSVG(docWith([bc(5)]));
+    expect(bars(quiet)).toBeGreaterThan(bars(plain));
+    const { barcodeFits, toZPL } = await import('../src/index.js');
+    const xOf = (s: string) => Number(/\^FO(\d+),\d+\^BC/.exec(s)![1]);
+    const zplOf = (d: LabelDocument) => toZPL(d, { barcodeFits: barcodeFits(d) });
+    expect(xOf(zplOf(docWith([bc(5)])))).toBeGreaterThan(xOf(zplOf(docWith([bc()]))));
+  });
+  it('BMP headers carry the render dpi', async () => {
+    const { encodeBMP } = await import('../src/index.js');
+    const bmp = encodeBMP({ width: 2, height: 2, rgba: new Uint8Array(16).fill(255) }, 300);
+    expect(new DataView(bmp.buffer).getUint32(38, true)).toBe(Math.round(300 / 0.0254));
+  });
+  it('hideIfEmpty hides a symbol whose bound id resolves empty', () => {
+    const sym = { id: 's', type: 'symbol', symbol: '{icon}', hideIfEmpty: true, x: 1, y: 1, width: 10, height: 10, unit: 'mm' } as never;
+    const hidden = renderSVG(docWith([sym]), { record: { icon: '' } });
+    expect(hidden).not.toContain('#e5484d');
+    const shown = renderSVG(docWith([sym]), { record: { icon: 'warning' } });
+    expect(shown).toContain('<svg');
+    expect(shown).not.toContain('#e5484d');
+  });
+  it('pxToMm normalises dpi like mmToPx', async () => {
+    const { pxToMm, mmToPx } = await import('../src/index.js');
+    expect(pxToMm(96, 0)).toBeCloseTo(25.4);
+    expect(pxToMm(mmToPx(25.4, 0), 0)).toBeCloseTo(25.4);
+  });
+  it('an invisible missing-plugin object (or phantom requires) does not block printing', async () => {
+    const { unknownObjectTypes } = await import('../src/index.js');
+    const phantom = docWith([], { requires: { 'acme.gone': '^1.0.0' } });
+    expect(unknownObjectTypes(phantom)).toEqual([]);
+    const hidden = docWith([{ id: 's', type: 'acme.seal:seal', visible: false, x: 1, y: 1, width: 10, height: 10, unit: 'mm' } as never], { requires: { 'acme.seal': '^1.0.0' } });
+    expect(unknownObjectTypes(hidden)).toEqual([]);
+  });
+  it('resolveRecord escapes only text-bearing fields, not identifiers', () => {
+    const doc = docWith([textObj({ name: '{sku}', text: '{name}' })]);
+    const resolved = resolveRecord(doc, { sku: '{price}', name: '{price}', price: '9.99' });
+    expect((resolved.objects[0] as { name: string }).name).toBe('{price}');
+    expect(renderSVG(resolved)).toContain('{price}');
+    expect(renderSVG(resolved)).not.toContain('9.99');
+  });
+  it('legitimate read-only SQL shapes pass the guard; SELECT INTO and hidden writes do not', async () => {
+    const sql = async () => [{ ok: 1 }];
+    const run = (query: string) => loadRecordsAsync({ kind: 'sql', connection: 'db', query }, { sql });
+    await expect(run("SELECT replace(sku,'-','') FROM t")).resolves.toEqual([{ ok: 1 }]);
+    await expect(run("SELECT 'x' AS copy, update FROM t")).resolves.toEqual([{ ok: 1 }]);
+    await expect(run('SELECT * FROM t FOR UPDATE')).resolves.toEqual([{ ok: 1 }]);
+    await expect(run('SELECT * INTO newt FROM t')).rejects.toThrow(/must be a SELECT/);
+    await expect(run("SELECT data #>> '{a}'; DELETE FROM t")).rejects.toThrow(/single SELECT/);
+    await expect(run("SELECT 'a\\'; DELETE FROM t")).rejects.toThrow(/single SELECT/);
   });
 });

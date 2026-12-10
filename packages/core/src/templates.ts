@@ -226,7 +226,9 @@ export function applyRules(o: LabelObject, ctx: InterpolateContext): LabelObject
 export function effectiveObjects(doc: LabelDocument, ctx: InterpolateContext, side?: Side): LabelObject[] {
   const tpl = selectTemplate(doc.templates, ctx.record ?? {}, ctx);
   const objects = mergeTemplateObjects(doc, tpl).map((o) => applyRules(o, ctx));
-  if (!side || doc.page.sides !== 2) return objects;
+  // An explicit side always filters, even on a page not flagged two-sided: objects
+  // assigned to the other side must never leak into this side's render.
+  if (!side) return objects;
   return objects.filter((o) => !o.side || o.side === side);
 }
 
@@ -249,8 +251,20 @@ export function contextFor(doc: LabelDocument, options: RenderOptions = {}): Int
 /** Whether an object should be drawn for the current record. */
 export function isObjectVisible(o: LabelObject, ctx: InterpolateContext): boolean {
   if (o.hideIfEmpty) {
-    const source = o.type === 'text' ? o.text : o.type === 'barcode' ? o.data : o.type === 'image' ? o.src : 'x';
-    if (!interpolate(source ?? '', ctx).trim()) return false;
+    let value: string;
+    if (o.type === 'symbol') {
+      value = interpolate(o.symbol ?? '', ctx);
+    } else if (o.type === 'table') {
+      value = interpolate((o.cells ?? []).flat().join(' '), ctx);
+      if (!value.trim() && o.repeat === 'records' && ctx.records?.length) value = 'x';
+    } else if (o.type === 'shape') {
+      const parts = [o.fill, o.stroke].filter((v) => typeof v === 'string' && v && v !== 'none');
+      value = parts.length ? interpolate(parts.join(' '), ctx) : '';
+    } else {
+      const source = o.type === 'text' ? o.text : o.type === 'barcode' ? o.data : o.type === 'image' ? o.src : 'x';
+      value = interpolate(source ?? '', ctx);
+    }
+    if (!value.trim()) return false;
   }
   if (o.visible === undefined) return true;
   if (typeof o.visible === 'boolean') return o.visible;

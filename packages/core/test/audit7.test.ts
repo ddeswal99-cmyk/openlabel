@@ -70,9 +70,9 @@ describe('rotated bitmap objects', () => {
   it('a 90° symbol is rasterised rotated and placed centre-preserved', async () => {
     const d = withObjects([{ id: 'sy', type: 'symbol', name: 'W', x: 5, y: 5, width: 20, height: 10, unit: 'mm', symbol: 'warning', rotation: 90 }]);
     const bitmaps = await buildBitmaps(d, { dpi: 203 }, 'epl');
-    expect([bitmaps.sy!.width, bitmaps.sy!.height]).toEqual([80, 160]);
+    expect([bitmaps.sy!.width, bitmaps.sy!.height]).toEqual([86, 166]); // 80x160 box + 3-dot stroke pad each side
     const epl = Buffer.from(await renderBatch(d, 'epl', [{}]) as Buffer).toString('latin1');
-    expect(epl).toMatch(/GW80,0,10,160,/); // centre-preserved: x=40+(160-80)/2, y=40+(80-160)/2
+    expect(epl).toMatch(/GW77,0,11,166,/); // centre-preserved (80,0) minus 3-dot pad; y clamped at sheet edge
     expect(printerLanguageGaps(d, 'epl')).toEqual([]);
   });
 });

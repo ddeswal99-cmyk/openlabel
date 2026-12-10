@@ -35,12 +35,12 @@ describe('printer languages: multi-up sheets and margins', () => {
   it('applies page margins in every printer language', () => {
     // title at 5 mm,4 mm + 7 mm left / 10 mm top margin → 12 mm,14 mm → 96,112 dots at 203 dpi
     const zpl = toZPL(sheet());
-    expect(zpl).toContain('^FO96,112');
-    expect(toTSPL(sheet())).toContain('TEXT 96,112,');
-    expect(toEPL(sheet())).toContain('A96,112,');
+    expect(zpl).toContain('^FO96,123'); // title y 112 + middle-anchor offset 11
+    expect(toTSPL(sheet())).toContain('TEXT 96,124,');
+    expect(toEPL(sheet())).toContain('A96,123,');
   });
   it('a single cell ignores margins, like the SVG single-cell render', () => {
-    expect(toZPL(sheet(), { single: true })).toContain('^FO40,32');
+    expect(toZPL(sheet(), { single: true })).toContain('^FO40,43'); // 32 + middle-anchor offset 11
   });
 });
 

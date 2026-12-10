@@ -74,8 +74,12 @@ export function valuesToRecord(form: FormDef, values: FormValues): Record<string
   for (const f of form.fields) {
     const v = values[f.name];
     if (v === undefined) continue;
-    // A cleared number box (empty or whitespace) is omitted, not zero (Number('') is 0).
-    if (f.type === 'number' && typeof v === 'string' && v.trim() === '') continue;
+    // A cleared number box (empty or whitespace) is omitted when required (validation
+    // refuses it) and falls back to the field default when optional — never Number('')=0.
+    if (f.type === 'number' && typeof v === 'string' && v.trim() === '') {
+      if (!f.required && f.default !== undefined && String(f.default).trim() !== '') record[f.name] = Number(f.default);
+      continue;
+    }
     if (f.type === 'number') record[f.name] = Number(v);
     else if (f.type === 'checkbox') record[f.name] = parseCheckbox(v);
     else record[f.name] = v;

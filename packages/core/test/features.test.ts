@@ -157,11 +157,11 @@ describe('ZPL bitmaps for images, symbols and preset shapes', () => {
     const d = docWith(base({ type: 'symbol', symbol: 'warning', width: 10, height: 10 } as never));
     expect(needsBitmap(d.objects[0]!)).toBe(true);
     const bitmaps = await buildBitmaps(d, { dpi: 203 });
-    expect(bitmaps.x!.width).toBe(80); // 10 mm @ 203 dpi
+    expect(bitmaps.x!.width).toBe(86); // 10 mm @ 203 dpi = 80 dots + 3-dot stroke pad each side
     const dark = [...bitmaps.x!.bytes].reduce((n, b) => n + b.toString(2).split('1').length - 1, 0);
     expect(dark).toBeGreaterThan(50);
     const zpl = await render(d, 'zpl') as string;
-    expect(zpl).toMatch(/\^FO16,16\^GFA,\d+,\d+,10,/);
+    expect(zpl).toMatch(/\^FO13,13\^GFA,\d+,\d+,11,/); // placed at box origin minus the pad
   });
   it('prints an embedded PNG image natively', async () => {
     const png = (await renderPNG(sampleLabel(), { dpi: 60 })).toString('base64');

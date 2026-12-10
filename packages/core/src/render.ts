@@ -197,7 +197,9 @@ export function barcodeFits(doc: LabelDocument, options: RenderOptions = {}): Re
   const out: Record<string, BarcodeFit> = {};
   for (const o of effectiveObjects(doc, ctx, options.side)) {
     if (o.type !== 'barcode' || !isObjectVisible(o, ctx)) continue;
-    if (resolveSymbology(o.symbology).family !== 'linear') continue;
+    // Linear fits drive native module sizing; 2D fits (qr/datamatrix/aztec) drive module magnification.
+    const family = resolveSymbology(o.symbology).family;
+    if (family !== 'linear' && family !== '2d') continue;
     const data = interpolate(o.data, ctx);
     if (!data.trim()) continue;
     try {
@@ -235,7 +237,16 @@ function barcodeNode(o: BarcodeObject, b: Box, ctx: InterpolateContext, pageInve
   const body = color !== '#000000' ? code.inner.replace(/#000000/gi, color) : code.inner;
   const bg = o.backgroundColor && o.backgroundColor !== 'transparent'
     ? `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="${esc(o.backgroundColor)}"/>` : '';
-  return `${bg}<svg x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" viewBox="${code.viewBox}" preserveAspectRatio="xMidYMid meet">${body}</svg>`;
+  // quietZone (mm): expand the viewBox by the margin (in viewBox units) so the bars
+  // keep a clear zone inside the object box instead of touching its edges.
+  let viewBox = code.viewBox;
+  if (o.quietZone && o.quietZone > 0) {
+    const [vx, vy, vw, vh] = code.viewBox.split(/[\s,]+/).map(Number) as [number, number, number, number];
+    const boxMm = Math.max(0.01, toMm(o.width, o.unit));
+    const q = (o.quietZone / boxMm) * (vw || 100);
+    viewBox = `${num((vx || 0) - q)} ${num((vy || 0) - q)} ${num((vw || 100) + 2 * q)} ${num((vh || 100) + 2 * q)}`;
+  }
+  return `${bg}<svg x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" viewBox="${viewBox}" preserveAspectRatio="xMidYMid meet">${body}</svg>`;
 }
 
 function dash(style: ShapeObject['lineStyle'], sw: number): string {
@@ -287,8 +298,8 @@ function shapeNode(o: ShapeObject, b: Box, s: Scale, pageInvert: boolean): strin
   }
 }
 
-function symbolNode(o: SymbolObject, b: Box, s: Scale, pageInvert: boolean): string {
-  const def = getSymbol(o.symbol);
+function symbolNode(o: SymbolObject, b: Box, s: Scale, pageInvert: boolean, ctx?: InterpolateContext): string {
+  const def = getSymbol(ctx ? interpolate(o.symbol ?? '', ctx) : o.symbol);
   if (!def) return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="none" stroke="#e5484d" stroke-dasharray="3 2"/>`;
   const ink = applyInvert(o.color, pageInvert !== !!o.invert);
   const paint = o.fill ?? def.solid
@@ -414,7 +425,7 @@ function objectNode(o: LabelObject, s: Scale, ctx: InterpolateContext, pageInver
     case 'shape': body = shapeNode(o, b, s, pageInvert); break;
     case 'image': body = imageNode(o, b, ctx, defs); break;
     case 'table': body = tableNode(o, b, s, ctx, pageInvert); break;
-    case 'symbol': body = symbolNode(o, b, s, pageInvert); break;
+    case 'symbol': body = symbolNode(o, b, s, pageInvert, ctx); break;
     default: body = pluginNode(o, b, s, ctx, pageInvert, placeholders);
   }
   return `<g id="${esc(o.id)}"${rotation(o, b)}>${body}</g>`;

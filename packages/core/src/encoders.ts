@@ -6,12 +6,13 @@ export interface Raster { width: number; height: number; /** RGBA, row-major */ 
 const u16 = (v: number) => [v & 255, (v >> 8) & 255];
 const u32 = (v: number) => [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >>> 24) & 255];
 
-/** 24-bit BMP; transparent pixels are composited over white. */
-export function encodeBMP({ width, height, rgba }: Raster): Uint8Array {
+/** 24-bit BMP; transparent pixels are composited over white. Resolution header follows `dpi`. */
+export function encodeBMP({ width, height, rgba }: Raster, dpi = 300): Uint8Array {
   const rowSize = Math.ceil((width * 3) / 4) * 4;
   const size = 54 + rowSize * height;
+  const ppm = Math.round(dpi / 0.0254); // pixels per metre
   const out = new Uint8Array(size);
-  out.set([0x42, 0x4d, ...u32(size), 0, 0, 0, 0, ...u32(54), ...u32(40), ...u32(width), ...u32(height), ...u16(1), ...u16(24), ...u32(0), ...u32(rowSize * height), ...u32(2835), ...u32(2835), ...u32(0), ...u32(0)]);
+  out.set([0x42, 0x4d, ...u32(size), 0, 0, 0, 0, ...u32(54), ...u32(40), ...u32(width), ...u32(height), ...u16(1), ...u16(24), ...u32(0), ...u32(rowSize * height), ...u32(ppm), ...u32(ppm), ...u32(0), ...u32(0)]);
   for (let y = 0; y < height; y++) {
     const dst = 54 + (height - 1 - y) * rowSize;
     for (let x = 0; x < width; x++) {
