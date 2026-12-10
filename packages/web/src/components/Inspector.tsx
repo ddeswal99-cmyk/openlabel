@@ -47,7 +47,7 @@ export function Inspector() {
   useEffect(() => {
     if (tab !== 'data' || DataTab) return;
     let live = true;
-    import('./DataTab').then((m) => { if (live) setDataTab(() => m.DataTab); }).catch(() => undefined);
+    import('./DataTab').then((m) => { if (live) setDataTab(() => m.DataTab); }).catch(() => { if (live) useStore.getState().toast('Failed to load the Data tab — reload the page.', 'error'); });
     return () => { live = false; };
   }, [tab, DataTab]);
   const tabs: [Tab, string, string][] = [['design', t('Design'), 'design'], ['data', t('Data'), 'data'], ['layers', t('Layers'), 'layers']];

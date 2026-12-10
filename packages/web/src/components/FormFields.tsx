@@ -25,14 +25,20 @@ export function CaptureField({ value, onChange }: { value?: string; onChange: (d
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const stop = () => { stream.current?.getTracks().forEach((t) => t.stop()); stream.current = null; setLive(false); };
-  useEffect(() => stop, []);
+  const cancelled = useRef(false);
+  useEffect(() => () => { cancelled.current = true; stop(); }, []);
 
   const start = async () => {
     if (starting || live) return; // a second click while getUserMedia is pending would leak the first stream
+    cancelled.current = false;
     setStarting(true);
     setError('');
     try {
-      stream.current = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      const got = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      // Unmounted while the permission prompt was pending: stop the stream we just got
+      // instead of leaking a live camera with no UI attached.
+      if (cancelled.current) { got.getTracks().forEach((t) => t.stop()); return; }
+      stream.current = got;
       setLive(true);
       requestAnimationFrame(() => { if (video.current) { video.current.srcObject = stream.current; void video.current.play(); } });
     } catch (e) { setError(`Camera unavailable: ${(e as Error).message}`); }

@@ -244,8 +244,9 @@ read as printer commands: ZPL text and barcode fields are sent with `^FH` hex es
 printer language (cell boxes plus text, including per-record repeat rows); rotated tables are rasterised.
 Text uses each language's block machinery where it exists — ZPL `^FB` (with line spacing from
 `lineHeight`; a single unwrapped left-aligned line is sent plain so it overflows instead of wrapping)
-and TSPL `BLOCK` for wrapping/shrink-to-fit plus `TEXT` alignment anchoring — while EPL text is
-left-aligned at the box edge. Rectangles/ellipses rotated by 90°/270° swap width and height about
+and TSPL `BLOCK` for wrapping/shrink-to-fit plus `TEXT` alignment anchoring — while EPL has no
+alignment or wrap machinery, so centre/right-aligned or wrapped text is refused for EPL rather
+than printed in the wrong place. Rectangles/ellipses rotated by 90°/270° swap width and height about
 their centre, and diagonal lines use `^GD` (ZPL), `LS` (EPL) and `DIAGONAL` (TSPL). Aztec and
 MaxiCode are native in ZPL, EPL and TSPL/TSPL2; TSPL additionally covers Code 11, Telepen, POSTNET,
 Plessey, Industrial 2-of-5, Code 49 and EAN-14 via `BARCODE`, and GS1 DataMatrix via `DMATRIX`

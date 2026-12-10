@@ -71,6 +71,10 @@ export async function syncDocuments(
         // Re-check right before overwriting: a designer may have saved locally while
         // this sync was fetching earlier documents. Never clobber that edit.
         const now = store.get(id);
+        if (now && !local) {
+          result.errors.push(`pull ${id}: created locally during sync; skipped`);
+          continue;
+        }
         if (now && local && (now.rev !== local.rev || now.updatedAt !== local.updatedAt)) {
           result.errors.push(`pull ${id}: changed locally during sync; skipped`);
           continue;
@@ -79,8 +83,8 @@ export async function syncDocuments(
           result.errors.push(`pull ${id}: a newer local version exists; skipped`);
           continue;
         }
-        store.putSynced(full, by);
-        result.pulled.push(id);
+        if (store.putSynced(full, by)) result.pulled.push(id);
+        else result.skipped++; // deleted locally during sync: putSynced kept it deleted
       } catch (e) { result.errors.push(`pull ${id}: ${(e as Error).message}`); }
     }
   }

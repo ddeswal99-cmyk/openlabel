@@ -4,6 +4,8 @@ import {
   toMm, type LabelDocument, type LabelObject, type Side,
 } from '@openlabel/core';
 import { emptyContributions, type DeclarativeContributions } from '@openlabel/plugin-api';
+import { repairMargins } from './pageMargins';
+export { repairMargins };
 
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
 export type Tab = 'design' | 'data' | 'layers';
@@ -34,6 +36,8 @@ interface State {
   lang: string;
   /** Server revision the open document was loaded from / last saved as (for conflict detection). */
   remote: { id: string; rev: number } | null;
+  /** Bumped whenever the bearer token changes, so token-dependent effects (live updates) restart. */
+  authVersion: number;
   /** Set when another editor saved a newer revision of the open document. */
   staleRev: number | null;
   clipboard: LabelObject[];
@@ -59,7 +63,8 @@ interface State {
   select: (ids: string[] | string | null, additive?: boolean) => void;
   undo: () => void;
   redo: () => void;
-  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'pluginTheme' | 'plugins'>>) => void;
+  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'pluginTheme' | 'plugins' | 'authVersion'>>) => void;
+  cancelTxn: () => void;
   setRecords: (records: Record<string, unknown>[]) => void;
   setActiveRecord: (i: number) => void;
   patchRecord: (values: Record<string, unknown>) => void;
@@ -76,6 +81,14 @@ const MERGE_MS = 800;
 const AUTOSAVE_KEY = 'openlabel:autosave';
 
 const AUTOSAVE_BACKUP_KEY = 'openlabel:autosave:unreadable';
+const REMOTE_KEY = 'openlabel:remote';
+
+/** JSON fingerprint for dirty-by-equality checks (null when unserializable). */
+const docKey = (d: LabelDocument): string | null => { try { return JSON.stringify(d); } catch { return null; } };
+/** The document as last saved to the library (or opened); null = never saved (recovered/imported). */
+let savedSnapshot: string | null = null;
+const isDirty = (d: LabelDocument): boolean => savedSnapshot === null || docKey(d) !== savedSnapshot;
+
 
 /** localStorage can be unavailable (private mode, blocked cookies): never let that stop the app. */
 export function readLocal(key: string): string | null {
@@ -92,15 +105,30 @@ export function removeLocal(key: string): void {
 export const storedToken = (): string | null => readLocal('openlabel:token')?.trim() || null;
 
 /** The autosaved document; one that no longer validates is kept aside, never silently thrown away. */
-function restore(): { doc: LabelDocument; warning?: string } {
+function restore(): { doc: LabelDocument; warning?: string; hadAutosave?: boolean } {
   const raw = readLocal(AUTOSAVE_KEY);
   if (!raw) return { doc: sampleLabel() };
   try {
-    return { doc: assertDocument(JSON.parse(raw)) };
+    return { doc: assertDocument(JSON.parse(raw)), hadAutosave: true };
   } catch (e) {
-    writeLocal(AUTOSAVE_BACKUP_KEY, raw);
-    return { doc: sampleLabel(), warning: `The autosaved label could not be opened (${(e as Error).message}). It was kept in localStorage under “${AUTOSAVE_BACKUP_KEY}”.` };
+    // Distinct backup slots: a second unreadable autosave must not overwrite the first.
+    const key = readLocal(AUTOSAVE_BACKUP_KEY) ? `${AUTOSAVE_BACKUP_KEY}:${Date.now()}` : AUTOSAVE_BACKUP_KEY;
+    const kept = writeLocal(key, raw);
+    if (kept) removeLocal(AUTOSAVE_KEY);
+    return {
+      doc: sampleLabel(),
+      warning: kept
+        ? `The autosaved label could not be opened (${(e as Error).message}). It was kept in localStorage under “${key}”.`
+        : `The autosaved label could not be opened (${(e as Error).message}), and it could NOT be backed up because browser storage is unavailable.`,
+    };
   }
+}
+
+function restoreRemote(docId: string): { id: string; rev: number } | null {
+  try {
+    const r = JSON.parse(readLocal(REMOTE_KEY) ?? 'null') as { id?: unknown; rev?: unknown } | null;
+    return r && r.id === docId && typeof r.rev === 'number' && Number.isFinite(r.rev) ? { id: docId, rev: r.rev } : null;
+  } catch { return null; }
 }
 
 const prefersDark = typeof matchMedia !== 'undefined' && matchMedia('(prefers-color-scheme: dark)').matches;
@@ -111,7 +139,11 @@ export const useStore = create<State>((set, get) => {
   // Every edit keeps doc.requires in step with the plugins the label uses (same object when unchanged).
   const apply = (next: LabelDocument, key?: string) => set((s) => {
     const doc = syncRequires(next);
+    if (doc === s.doc) return {};
     if (s.txn) return { doc, dirty: true };
+    // A no-op edit (identical values, missing object id, alignment that changes
+    // nothing) must not spend an undo step, clear redo, or dirty the document.
+    if (docKey(doc) !== null && docKey(doc) === docKey(s.doc)) return {};
     const last = s.history[s.history.length - 1];
     const now = Date.now();
     const merge = key && last?.key === key && now - last.at < MERGE_MS;
@@ -128,6 +160,7 @@ export const useStore = create<State>((set, get) => {
     doc.data?.kind === 'inline' && Array.isArray(doc.data.records) ? (doc.data.records.length ? doc.data.records : [{}]) : undefined;
 
   const restored = restore();
+  savedSnapshot = restored.hadAutosave ? null : docKey(restored.doc);
   return {
     doc: restored.doc,
     selected: [],
@@ -146,13 +179,14 @@ export const useStore = create<State>((set, get) => {
     activeRecord: 0,
     history: [],
     future: [],
-    dirty: false,
+    dirty: restored.hadAutosave === true,
     toasts: restored.warning ? [{ id: ++toastSeq, kind: 'error', text: restored.warning }] : [],
     dialog: null,
     plugins: emptyContributions(),
     pluginTheme: readLocal('openlabel:plugin-theme'),
     lang: readLocal('openlabel:lang') ?? (navigator.language || 'en').slice(0, 2),
-    remote: null,
+    remote: restored.hadAutosave ? restoreRemote(restored.doc.id) : null,
+    authVersion: 0,
     staleRev: null,
     clipboard: [],
     editorFor: null,
@@ -160,7 +194,12 @@ export const useStore = create<State>((set, get) => {
 
     setDoc: (doc, key) => apply(doc, key),
     patchDoc: (patch, key) => apply({ ...get().doc, ...patch }, key),
-    patchPage: (patch, key = 'page') => apply({ ...get().doc, page: { ...get().doc.page, ...patch } }, key),
+    patchPage: (patch, key = 'page') => {
+      const page = { ...get().doc.page, ...patch };
+      const repaired = repairMargins(page);
+      if (repaired) page.margin = repaired;
+      apply({ ...get().doc, page }, key);
+    },
     addObject: (obj) => { apply({ ...get().doc, objects: [...get().doc.objects, obj] }); set({ selected: [obj.id] }); },
     updateObject: (id, patch, key = `edit:${id}`) => {
       if (!Object.keys(patch).length) return;
@@ -191,10 +230,17 @@ export const useStore = create<State>((set, get) => {
     paste: () => {
       const { clipboard, doc } = get();
       if (!clipboard.length) return;
-      // Offset each copy by 2 mm, whatever unit the object is measured in.
-      const copies = clipboard.map((o) => { const d = 2 / toMm(1, o.unit); return { ...structuredClone(o), id: newId(), x: o.x + d, y: o.y + d, locked: false }; });
+      // Offset each copy by 2 mm from the ORIGINAL clipboard contents (repeated pastes
+      // stack at the same offset instead of marching away), clamped onto the page.
+      const pageW = toMm(doc.page.width, doc.page.unit), pageH = toMm(doc.page.height, doc.page.unit);
+      const copies = clipboard.map((o) => {
+        const unit = toMm(1, o.unit);
+        const nx = Math.min(Math.max(0, toMm(o.x, o.unit) + 2), Math.max(0, pageW - toMm(o.width, o.unit)));
+        const ny = Math.min(Math.max(0, toMm(o.y, o.unit) + 2), Math.max(0, pageH - toMm(o.height, o.unit)));
+        return { ...structuredClone(o), id: newId(), x: +(nx / unit).toFixed(4), y: +(ny / unit).toFixed(4), locked: false };
+      });
       apply({ ...doc, objects: [...doc.objects, ...copies] });
-      set({ selected: copies.map((c) => c.id), clipboard: copies });
+      set({ selected: copies.map((c) => c.id) });
     },
     reorder: (id, dir) => {
       const objects = [...get().doc.objects];
@@ -232,11 +278,12 @@ export const useStore = create<State>((set, get) => {
     begin: () => { if (!get().txn) set({ txn: get().doc }); },
     commit: () => set((s) => {
       if (!s.txn) return s;
-      if (s.txn === s.doc) return { txn: null };
+      if (s.txn === s.doc) return { txn: null, dirty: isDirty(s.doc) };
       // A drag that ends where it started (or snapped back) is not an edit.
-      try { if (JSON.stringify(s.txn) === JSON.stringify(s.doc)) return { txn: null }; } catch { /* fall through */ }
-      return { txn: null, history: [...s.history, { doc: s.txn, at: Date.now() }].slice(-HISTORY_LIMIT), future: [] };
+      try { if (JSON.stringify(s.txn) === JSON.stringify(s.doc)) return { txn: null, dirty: isDirty(s.doc) }; } catch { /* fall through */ }
+      return { txn: null, history: [...s.history, { doc: s.txn, at: Date.now() }].slice(-HISTORY_LIMIT), future: [], dirty: isDirty(s.doc) };
     }),
+    cancelTxn: () => set((s) => (s.txn ? { doc: s.txn, txn: null, dirty: isDirty(s.txn) } : s)),
     select: (ids, additive) => set((s) => {
       const list = ids === null ? [] : Array.isArray(ids) ? ids : [ids];
       if (!additive) return { selected: list };
@@ -252,7 +299,7 @@ export const useStore = create<State>((set, get) => {
       // Prune the selection: it can point at objects the undo just removed.
       const alive = new Set(prev.doc.objects.map((o) => o.id));
       return {
-        doc: prev.doc, history: s.history.slice(0, -1), future: [{ doc: s.doc, at: Date.now() }, ...s.future], dirty: true,
+        doc: prev.doc, history: s.history.slice(0, -1), future: [{ doc: s.doc, at: Date.now() }, ...s.future], dirty: isDirty(prev.doc),
         selected: s.selected.filter((id) => alive.has(id)),
         records, activeRecord: Math.max(0, Math.min(records.length - 1, s.activeRecord)),
       };
@@ -264,7 +311,7 @@ export const useStore = create<State>((set, get) => {
       const records = inlineRecords(next.doc) ?? s.records;
       const alive = new Set(next.doc.objects.map((o) => o.id));
       return {
-        doc: next.doc, history: [...s.history, { doc: s.doc, at: Date.now() }], future: s.future.slice(1), dirty: true,
+        doc: next.doc, history: [...s.history, { doc: s.doc, at: Date.now() }], future: s.future.slice(1), dirty: isDirty(next.doc),
         selected: s.selected.filter((id) => alive.has(id)),
         records, activeRecord: Math.max(0, Math.min(records.length - 1, s.activeRecord)),
       };
@@ -273,6 +320,10 @@ export const useStore = create<State>((set, get) => {
       if (patch.theme) writeLocal('openlabel:theme', patch.theme);
       if (patch.lang) writeLocal('openlabel:lang', patch.lang);
       if (patch.pluginTheme !== undefined) (patch.pluginTheme ? writeLocal('openlabel:plugin-theme', patch.pluginTheme) : removeLocal('openlabel:plugin-theme'));
+      if (patch.remote !== undefined) {
+        if (patch.remote) writeLocal(REMOTE_KEY, JSON.stringify(patch.remote));
+        else removeLocal(REMOTE_KEY);
+      }
       set(patch);
     },
     setRecords: (records) => {
@@ -305,12 +356,16 @@ export const useStore = create<State>((set, get) => {
     },
     openDocument: (doc, label) => {
       // Opening starts a fresh history: undo must not swap in another document under this one's
-      // records and library revision.
+      // records and library revision. The opened document is the clean baseline until saved
+      // to the library (markSaved moves the baseline); the persisted remote revision is
+      // cleared here and re-set by the library opener.
+      savedSnapshot = docKey(doc);
+      removeLocal(REMOTE_KEY);
       const inline = inlineRecords(doc) ?? [{ ...(doc.defaults ?? {}) }];
       set({ doc, history: [], future: [], txn: null, editorFor: null, selected: [], records: inline, activeRecord: 0, side: 'front', dirty: false, remote: null, staleRev: null });
       if (label) get().toast(label, 'success');
     },
-    markSaved: () => set({ dirty: false }),
+    markSaved: () => { savedSnapshot = docKey(get().doc); set({ dirty: false }); },
   };
 });
 
@@ -335,20 +390,51 @@ useStore.subscribe((s, prev) => {
 export async function loadPluginContributions(): Promise<void> {
   try {
     const c = await api<DeclarativeContributions>('/api/plugins/contributions');
-    // An older server sends fewer kinds: fill in the rest.
-    if (c && Array.isArray(c.stockPresets)) useStore.getState().set({ plugins: { ...emptyContributions(), ...c } });
+    // An older server sends fewer kinds: fill in the rest. Theme entries are normalized
+    // so a missing `colors` object can never crash the dialog render.
+    if (c && Array.isArray(c.stockPresets)) {
+      const themes = (c.themes ?? []).map((th) => ({ ...th, colors: th.colors && typeof th.colors === 'object' ? th.colors : {} }));
+      useStore.getState().set({ plugins: { ...emptyContributions(), ...c, themes } });
+    }
   } catch { /* offline, older server or no access: built-ins only */ }
 }
 
 let reloading = false;
 /** True while the app reloads itself on purpose (no "unsaved changes" prompt: the label is autosaved). */
 export const isReloading = () => reloading;
+/** Write the current document to the autosave slot synchronously; false when storage is unavailable/full. */
+export function flushAutosave(): boolean {
+  clearTimeout(autosaveTimer);
+  return writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc));
+}
+
 /** Reload the page after flushing the autosave, e.g. once the server restarted with new plugins. */
 export function reloadApp(): void {
-  clearTimeout(autosaveTimer);
-  writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc));
+  // Never reload over an unflushed edit: if the autosave write fails, stay put and say so.
+  if (!flushAutosave()) {
+    useStore.getState().toast('Could not autosave before reloading (browser storage unavailable) — reload cancelled so your label is not lost. Download a .label.json copy instead.', 'error');
+    return;
+  }
   reloading = true;
   location.reload();
+}
+
+if (typeof window !== 'undefined') {
+  // The 600 ms debounce must not be a loss window: flush synchronously when the page goes away.
+  window.addEventListener('pagehide', () => { flushAutosave(); });
+  let lastStorageWarn = 0;
+  window.addEventListener('storage', (e) => {
+    // Another tab autosaved over ours. Keep our unsaved document aside (first backup slot
+    // only, never clobbering an unreadable-autosave backup) and warn once in a while.
+    if (e.key !== AUTOSAVE_KEY || !e.newValue) return;
+    const st = useStore.getState();
+    if (!st.dirty) return;
+    if (!readLocal(AUTOSAVE_BACKUP_KEY)) writeLocal(AUTOSAVE_BACKUP_KEY, JSON.stringify(st.doc));
+    if (Date.now() - lastStorageWarn > 10_000) {
+      lastStorageWarn = Date.now();
+      st.toast('Another designer tab autosaved over this document. Your unsaved copy was kept in local storage under “openlabel:autosave:unreadable”.', 'error');
+    }
+  });
 }
 
 export class ApiError extends Error {

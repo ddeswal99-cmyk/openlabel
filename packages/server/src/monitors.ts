@@ -28,8 +28,8 @@ export class Monitors {
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private state = new Map<string, MonitorState>();
   private seen = new Map<string, Set<string>>();
-  /** Polls in flight, keyed by the state generation they belong to. */
-  private busy = new Set<MonitorState>();
+  /** Polls in flight, by monitor id: generations of one monitor never poll concurrently. */
+  private busy = new Set<string>();
 
   constructor(private file: string, private fetchRows: Fetch, private handle: Handle) {
     if (existsSync(file)) {
@@ -52,8 +52,8 @@ export class Monitors {
   /** One poll. Exposed so tests (and a "check now" button) need no timers. */
   async poll(id: string): Promise<number> {
     const st = this.state.get(id);
-    if (!st || this.busy.has(st)) return 0;
-    this.busy.add(st);
+    if (!st || this.busy.has(id)) return 0;
+    this.busy.add(id);
     const { config } = st;
     try {
       const rows = await this.fetchRows(config);
@@ -74,7 +74,16 @@ export class Monitors {
       const toPrint = known === undefined && !config.printExisting ? [] : fresh;
       // Rows count as seen only once they printed: a failed print is retried on the next poll.
       if (toPrint.length) await this.handle(config, toPrint);
-      if (this.state.get(id) !== st) return 0;
+      if (this.state.get(id) !== st) {
+        // Stopped/reconfigured while printing: the rows DID print, so record them in the
+        // id's seen set (a later generation must not reprint them) without touching the
+        // new generation's state.
+        const cur = this.seen.get(id) ?? new Set<string>();
+        for (const k of freshKeys) cur.add(k);
+        this.seen.set(id, cur);
+        this.persist();
+        return toPrint.length;
+      }
       for (const k of freshKeys) keys.add(k);
       this.seen.set(id, keys);
       this.persist();
@@ -87,7 +96,7 @@ export class Monitors {
       return 0;
     } finally {
       st.lastRun = new Date().toISOString();
-      this.busy.delete(st);
+      this.busy.delete(id);
     }
   }
 

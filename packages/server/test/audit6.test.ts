@@ -30,12 +30,12 @@ describe('POST /api/render', () => {
     expect(epl.statusCode).toBe(200);
     const eplBody = epl.rawPayload.toString('latin1');
     expect(eplBody).toMatch(/\nX\d+,\d+,\d+,\d+,\d+/); // table cell box
-    expect(eplBody).toMatch(/GW\d+,\d+,12,96,/); // symbol bitmap at 203 dpi default
+    expect(eplBody).toMatch(/GW\d+,\d+,13,102,/); // symbol bitmap at 203 dpi: 96 dots + 3-dot stroke pad each side
     const tspl = await render('tspl');
     expect(tspl.statusCode).toBe(200);
     const tsplBody = tspl.rawPayload.toString('latin1');
     expect(tsplBody).toMatch(/^BOX \d+,\d+,\d+,\d+,\d+$/m);
-    expect(tsplBody).toMatch(/BITMAP \d+,\d+,12,96,0,/);
+    expect(tsplBody).toMatch(/BITMAP \d+,\d+,13,102,0,/);
   });
 
   it('validate rejects an unknown page unit; print refuses an unknown object type', async () => {

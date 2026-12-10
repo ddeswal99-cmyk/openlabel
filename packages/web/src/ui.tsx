@@ -233,15 +233,15 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
     const onDown = (e: PointerEvent) => {
       if (!(e.target as HTMLElement | null)?.closest?.('.context-menu')) onClose();
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
     const onScrollOrResize = () => onClose();
     addEventListener('pointerdown', onDown);
-    addEventListener('keydown', onKey);
+    addEventListener('keydown', onKey, true); // capture: consume Escape before the designer's global handler clears the selection
     addEventListener('scroll', onScrollOrResize, true);
     addEventListener('resize', onScrollOrResize);
     return () => {
       removeEventListener('pointerdown', onDown);
-      removeEventListener('keydown', onKey);
+      removeEventListener('keydown', onKey, true);
       removeEventListener('scroll', onScrollOrResize, true);
       removeEventListener('resize', onScrollOrResize);
     };

@@ -152,6 +152,7 @@ export function buildServer(options: ServerOptions = {}) {
   const bootId = randomBytes(6).toString('hex');
   const watchers = new Map<string, FSWatcher>();
   let socketServer: NetServer | undefined;
+  let socketPort: number | undefined;
 
   // --- auth: only /api is protected; the static UI is public --------------------
   app.decorateRequest('role', 'viewer');
@@ -179,7 +180,11 @@ export function buildServer(options: ServerOptions = {}) {
 
   // A JSON `null` (or absent) body must reach handlers as {} — dereferencing null is a
   // TypeError that would otherwise surface as a 500 instead of the handler's clean 400.
-  app.addHook('preHandler', async (req) => { if (req.body === null || req.body === undefined) req.body = {}; });
+  app.addHook('preHandler', async (req) => {
+    // Plugin routes keep their contract (absent body stays undefined for handlers).
+    if (req.routeOptions?.url === '/api/plugins/:pluginId/*') return;
+    if (req.body === null || req.body === undefined) req.body = {};
+  });
 
   const need = (req: FastifyRequest, role: Role) => {
     if (!hasPermission(req.role, role)) throw new HttpError(403, `Requires ${role} role`);
@@ -536,7 +541,7 @@ export function buildServer(options: ServerOptions = {}) {
       });
     } catch (e) {
       // A requested output size we refuse is a bad request, not a server fault.
-      if (e instanceof Error && /^Output would be .* pixels \(limit/.test(e.message)) throw new HttpError(400, e.message);
+      if (e instanceof Error && (/^Output would be .* pixels \(limit/.test(e.message) || /^Cannot render/.test(e.message))) throw new HttpError(400, e.message);
       throw e;
     }
     return reply.type(MIME[format]).send(out);
@@ -774,7 +779,8 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/gs1/parse', async (req) => {
     const data = (req.body as { data?: unknown }).data ?? '';
     if (typeof data !== 'string') throw new HttpError(400, 'data must be a string');
-    return { values: parseGS1(data) };
+    try { return { values: parseGS1(data) }; }
+    catch (e) { throw new HttpError(400, e instanceof Error ? e.message : String(e)); }
   });
   app.post('/api/i18n/export', async (req) => {
     const body = req.body as { phrases?: Record<string, Record<string, string>>; sourceLang?: string };
@@ -913,8 +919,14 @@ export function buildServer(options: ServerOptions = {}) {
     }
     if (body.host !== undefined && typeof body.host !== 'string') throw new HttpError(400, 'host must be a string');
     // Each line: a JSON record, a JSON array of records, or {"documentId":…, "records":[…]}
-    // Bind the new trigger BEFORE closing the old one: a failed replacement (port in
-    // use) must not destroy a working trigger.
+    // Bind the new trigger BEFORE closing the old one so a failed replacement (port in
+    // use) does not destroy a working trigger — except when replacing on the SAME port:
+    // the old server still owns it, so it must close first or the bind always fails.
+    if (socketServer && socketPort === body.port) {
+      closeSocketServer(socketServer);
+      socketServer = undefined;
+      socketPort = undefined;
+    }
     const clients = new Set<Socket>();
     let next: NetServer;
     try {
@@ -939,6 +951,7 @@ export function buildServer(options: ServerOptions = {}) {
     }
     const prev = socketServer;
     socketServer = next;
+    socketPort = body.port;
     socketClientSets.set(next, clients);
     closeSocketServer(prev);
     return { port: body.port };
@@ -947,6 +960,7 @@ export function buildServer(options: ServerOptions = {}) {
     need(req, 'admin');
     closeSocketServer(socketServer);
     socketServer = undefined;
+    socketPort = undefined;
     return { stopped: true };
   });
 
@@ -980,6 +994,7 @@ export function buildServer(options: ServerOptions = {}) {
     for (const w of watchers.values()) w.close();
     closeSocketServer(socketServer);
     socketServer = undefined;
+    socketPort = undefined;
     await Promise.all([connections.close(), mailer.close()]);
   });
 

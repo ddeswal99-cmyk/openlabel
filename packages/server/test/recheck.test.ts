@@ -222,11 +222,15 @@ describe('monitors', () => {
       async (c, rows) => { handled.push({ doc: c.documentId, ids: rows.map((r) => r.id) }); });
     const first = m.start({ id: 'm1', documentId: 'doc-a', keyField: 'id', intervalSec: 30 });
     const second = m.start({ id: 'm1', documentId: 'doc-b', keyField: 'id', intervalSec: 30, printExisting: true });
+    // Polls for one monitor id are serialized: the new generation's first poll waits
+    // (its start returns right away), so only the old fetch is in flight.
     releases[0]!([{ id: 'old' }]);
     await new Promise((r) => setTimeout(r, 20));
     expect(handled).toEqual([]);
-    releases[1]!([{ id: 'new' }]);
     await second;
+    const manual = m.poll('m1');
+    releases[1]!([{ id: 'new' }]);
+    await manual;
     await first;
     expect(handled).toEqual([{ doc: 'doc-b', ids: ['new'] }]);
     m.stopAll();
@@ -296,5 +300,75 @@ describe('socket trigger and webhooks', () => {
       expect(printed.json().automationErrors.join()).toMatch(/redirects are not followed/);
       await s.app.close();
     } finally { hook.close(); }
+  });
+});
+
+describe('recheck regressions 2', () => {
+  it('the socket trigger can restart on the same port', async () => {
+    const s = setup();
+    const doc = sampleLabel();
+    await s.call('POST', '/api/documents', 'a', { document: doc });
+    const port = await freePort();
+    expect((await s.call('POST', '/api/socket/start', 'a', { port, documentId: doc.id, format: 'pdf' })).statusCode).toBe(200);
+    expect((await s.call('POST', '/api/socket/start', 'a', { port, documentId: doc.id, format: 'png' })).statusCode).toBe(200);
+    await s.app.close();
+  });
+  it('a truncated GS1 parse is a 400, not a 500', async () => {
+    const s = setup();
+    const r = await s.call('POST', '/api/gs1/parse', 'v', { data: '01123' });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toMatch(/Truncated/);
+    await s.app.close();
+  });
+  it('duplicate document files: the newest valid copy wins, corrupt canonicals are quarantined/fallen back', () => {
+    const dir = tmp();
+    mkdirSync(join(dir, 'documents'), { recursive: true });
+    writeFileSync(join(dir, 'documents', 'sync-doc.json'), JSON.stringify(storedDoc({ rev: 2, updatedAt: '2026-01-01T00:00:00.000Z' })));
+    writeFileSync(join(dir, 'documents', 'copy.json'), JSON.stringify(storedDoc({ rev: 9, updatedAt: '2026-06-01T00:00:00.000Z' })));
+    const store = new DocumentStore(dir);
+    expect(store.get('sync-doc')?.rev).toBe(9);
+    expect(store.list().find((d) => d.id === 'sync-doc')?.rev).toBe(9);
+  });
+  it('a corrupt canonical file is quarantined and the valid duplicate takes its place', () => {
+    const dir = tmp();
+    mkdirSync(join(dir, 'documents'), { recursive: true });
+    writeFileSync(join(dir, 'documents', 'sync-doc.json'), 'not json{');
+    writeFileSync(join(dir, 'documents', 'copy.json'), JSON.stringify(storedDoc({ rev: 9, updatedAt: '2026-06-01T00:00:00.000Z' })));
+    const store = new DocumentStore(dir);
+    expect(store.get('sync-doc')?.rev).toBe(9);
+    expect(store.list().find((d) => d.id === 'sync-doc')?.rev).toBe(9);
+    expect(existsSync(join(dir, 'documents', 'sync-doc.json.corrupt'))).toBe(true);
+  });
+  it('a document created locally during pull is not overwritten', async () => {
+    const remoteApp = buildServer({ dataDir: tmp(), tokens: TOKENS as never });
+    const url = await listen(remoteApp);
+    try {
+      const seed = storedDoc({ updatedAt: '2026-06-01T00:00:00.000Z' });
+      await remoteApp.inject({ method: 'POST', url: '/api/sync/receive', payload: { stored: seed }, headers: { authorization: 'Bearer a' } });
+      const put = { called: false };
+      const fakeStore = {
+        list: () => [],
+        get: () => seed,
+        putSynced: () => { put.called = true; return true; },
+        listTombstones: () => [] as [string, string][],
+      };
+      const r = await syncDocuments(fakeStore as never, url, 'a', 'pull');
+      expect(put.called).toBe(false);
+      expect(r.errors.join()).toMatch(/created locally during sync/);
+    } finally { await remoteApp.close(); }
+  });
+  it('stopping mid-print still marks the printed rows seen', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const m = new Monitors(join(tmp(), 'monitors.json'),
+      async () => [{ id: '1' }],
+      async () => { await gate; });
+    const started = m.start({ id: 'm1', documentId: 'doc', keyField: 'id', intervalSec: 30, printExisting: true });
+    await new Promise((r) => setTimeout(r, 30)); // poll is inside handle()
+    expect(m.stop('m1')).toBe(true);
+    release();
+    await started;
+    const seen = (m as unknown as { seen: Map<string, Set<string>> }).seen.get('m1');
+    expect(seen?.has('1')).toBe(true);
   });
 });

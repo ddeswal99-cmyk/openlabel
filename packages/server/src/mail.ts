@@ -39,6 +39,10 @@ export class Mailer {
   }
 
   async close(): Promise<void> {
-    try { if (this.transport) (await this.transport).close(); } catch { /* transport never opened */ }
+    // Drop the cached transport either way: reusing a closed pool would fail every
+    // later send even though the mailer is asked to reconnect by a fresh send().
+    const transport = this.transport;
+    this.transport = undefined;
+    try { if (transport) (await transport).close(); } catch { /* transport never opened */ }
   }
 }

@@ -29,23 +29,27 @@ export default function App() {
   const theme = useStore((s) => s.theme);
   const pluginTheme = useStore((s) => s.pluginTheme);
   const themes = useStore((s) => s.plugins.themes);
-  useEffect(() => { void loadPluginContributions().then(() => startPluginRuntime(useStore.getState().plugins)); }, []);
+  const [contribLoaded, setContribLoaded] = useState(false);
+  useEffect(() => { void loadPluginContributions().then(() => { setContribLoaded(true); startPluginRuntime(useStore.getState().plugins); }); }, []);
   // A plugin theme sets its base (light/dark) plus validated colour tokens as inline CSS variables.
   useEffect(() => {
+    // A persisted theme the (now loaded) plugin list no longer has: clear it instead of
+    // silently falling back with no chip selected in the dialog.
+    if (contribLoaded && pluginTheme && !themes.find((x) => x.id === pluginTheme)) useStore.getState().set({ pluginTheme: null });
     const root = document.documentElement;
     const pt = pluginTheme ? themes.find((x) => x.id === pluginTheme) : undefined;
     root.dataset.theme = pt ? pt.base : theme;
     const applied = Object.entries(pt?.colors ?? {});
     for (const [k, v] of applied) root.style.setProperty(k, v);
     return () => { for (const [k] of applied) root.style.removeProperty(k); };
-  }, [theme, pluginTheme, themes]);
+  }, [theme, pluginTheme, themes, contribLoaded]);
   const [FormPage, setFormPage] = useState<FormPageComponent | null>(null);
   const form = /^#\/form\/(.+)$/.exec(hash);
 
   useEffect(() => {
     if (!form || FormPage) return;
     let live = true;
-    import('./components/FormPage').then((m) => { if (live) setFormPage(() => m.FormPage); }).catch(() => undefined);
+    import('./components/FormPage').then((m) => { if (live) setFormPage(() => m.FormPage); }).catch(() => { if (live) useStore.getState().toast('Failed to load the print form — reload the page.', 'error'); });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form?.[1]]);
@@ -135,7 +139,7 @@ function Designer() {
   useEffect(() => {
     if (!dialog || dialogs) return;
     let live = true;
-    import('./components/Dialogs').then((m) => { if (live) setDialogs(m); }).catch(() => undefined);
+    import('./components/Dialogs').then((m) => { if (live) setDialogs(m); }).catch(() => { if (live) useStore.getState().toast('Failed to load the dialog — reload the page.', 'error'); });
     return () => { live = false; };
   }, [dialog, dialogs]);
 
@@ -146,8 +150,8 @@ function Designer() {
       const st = s();
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
-      if (mod && key === 's') { e.preventDefault(); st.set({ dialog: 'library' }); return; }
-      if (mod && key === 'p') { e.preventDefault(); st.set({ dialog: 'print' }); return; }
+      if (mod && key === 's') { if (st.txn) return; e.preventDefault(); st.set({ dialog: 'library' }); return; }
+      if (mod && key === 'p') { if (st.txn) return; e.preventDefault(); st.set({ dialog: 'print' }); return; }
       if (typing(e.target) || st.dialog) return;
       if (mod && key === 'z' && !e.shiftKey) { e.preventDefault(); st.undo(); }
       else if (mod && (key === 'y' || (key === 'z' && e.shiftKey))) { e.preventDefault(); st.redo(); }
@@ -156,7 +160,10 @@ function Designer() {
       else if (mod && key === 'd') { e.preventDefault(); st.duplicateSelected(); }
       else if (mod && key === 'a') { e.preventDefault(); st.select(st.doc.objects.filter((o) => !o.locked && onSide(o, st.doc, st.side)).map((o) => o.id)); }
       else if (key === 'delete' || key === 'backspace') { e.preventDefault(); st.removeSelected(); }
-      else if (key === 'escape') { st.select(null); setTool('select'); }
+      else if (key === 'escape') {
+        if (st.txn) { dispatchEvent(new CustomEvent('openlabel:cancel-gesture')); return; }
+        st.select(null); setTool('select');
+      }
       else if (key.startsWith('arrow') && st.selected.length) {
         e.preventDefault();
         const step = e.shiftKey ? 5 : e.altKey ? 0.1 : st.grid;
@@ -493,6 +500,7 @@ function Toasts() {
 /** Follow the open library document: tell the user when somebody else saves a newer revision. */
 function useLiveUpdates() {
   const id = useStore((s) => s.remote?.id);
+  const authVersion = useStore((s) => s.authVersion);
   useEffect(() => {
     if (!id) return;
     let stopped = false;
@@ -503,14 +511,14 @@ function useLiveUpdates() {
       if (stopped) return;
       ctl = new AbortController();
       let fatal = false;
+      let gotData = false;
       try {
         const token = storedToken();
         const res = await fetch(`/api/documents/${encodeURIComponent(id)}/events`, { signal: ctl.signal, headers: token ? { authorization: `Bearer ${token}` } : {} });
         if (!res.ok || !res.body) {
-          if (res.status === 401 || res.status === 403) fatal = true; // retrying without credentials will never succeed
+          if (res.status === 401 || res.status === 403) fatal = true; // retrying without credentials will never succeed (a token fix bumps authVersion and restarts us)
           throw new Error(`events HTTP ${res.status}`);
         }
-        delay = 1000; // a successful connection resets the backoff
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = '';
@@ -518,6 +526,9 @@ function useLiveUpdates() {
           if (stopped) { await reader.cancel().catch(() => undefined); return; }
           const { value, done } = await reader.read();
           if (done) break;
+          // Only a stream that actually delivered data earns a backoff reset: a proxy
+          // that accepts then immediately closes must keep backing off, not loop at 1 s.
+          if (!gotData) { gotData = true; delay = 1000; }
           buf += decoder.decode(value, { stream: true });
           if (buf.length > 1_000_000) buf = buf.slice(-1000); // never let a chatty stream grow unbounded
           let i: number;
@@ -529,8 +540,13 @@ function useLiveUpdates() {
             let e: { rev?: number; deleted?: boolean };
             try { e = JSON.parse(data) as { rev?: number; deleted?: boolean }; } catch { continue; } // one bad event must not kill the stream
             const st = useStore.getState();
-            if (e.deleted) st.toast('This label was deleted on the server', 'error');
-            else if (e.rev !== undefined && st.remote && e.rev > st.remote.rev) st.set({ staleRev: e.rev });
+            if (e.deleted) {
+              st.toast('This label was deleted on the server', 'error');
+              stopped = true; // terminal for this id: following a deleted document only 404-loops
+              await reader.cancel().catch(() => undefined);
+              return;
+            }
+            if (e.rev !== undefined && st.remote && e.rev > st.remote.rev) st.set({ staleRev: Math.max(st.staleRev ?? 0, e.rev) });
           }
         }
         throw new Error('event stream closed');
@@ -542,7 +558,7 @@ function useLiveUpdates() {
     };
     void connect();
     return () => { stopped = true; ctl?.abort(); if (retry) clearTimeout(retry); };
-  }, [id]);
+  }, [id, authVersion]);
 }
 
 function StaleBanner() {

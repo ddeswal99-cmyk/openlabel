@@ -215,23 +215,37 @@ export class DocumentStore extends EventEmitter {
       catch (err) { console.warn(`OpenLabel: could not persist audit entry (${err instanceof Error ? err.message : String(err)})`); }
     });
 
-    // Index documents by id, preferring the canonical filename when duplicates exist, so
-    // list() and get() can never disagree about which copy is current.
+    // Index documents by id. When duplicate copies of one id exist, the newest valid
+    // copy wins (canonical filename breaks ties), so list() and get() cannot disagree
+    // about which copy is current even if a stray copy is newer than the canonical file.
     const found = new Map<string, { file: string; stored: StoredDocument }>();
+    const corrupt = new Set<string>();
     for (const f of readdirSync(this.dir).filter((n) => n.endsWith('.json'))) {
+      let s: StoredDocument;
       try {
-        const s = JSON.parse(readFileSync(join(this.dir, f), 'utf8')) as StoredDocument;
-        if (!s || typeof s.id !== 'string' || !s.id) continue;
-        const want = documentFileName(s.id);
-        const prev = found.get(s.id);
-        if (!prev || (f === want && prev.file !== want)) found.set(s.id, { file: f, stored: s });
-      } catch { /* skip unreadable file */ }
+        s = JSON.parse(readFileSync(join(this.dir, f), 'utf8')) as StoredDocument;
+      } catch {
+        corrupt.add(f);
+        continue;
+      }
+      if (!s || typeof s.id !== 'string' || !s.id) continue;
+      const prev = found.get(s.id);
+      const newer = !prev
+        || (s.updatedAt ?? '') > (prev.stored.updatedAt ?? '')
+        || ((s.updatedAt ?? '') === (prev.stored.updatedAt ?? '') && (s.rev ?? 0) > (prev.stored.rev ?? 0))
+        || ((s.updatedAt ?? '') === (prev.stored.updatedAt ?? '') && (s.rev ?? 0) === (prev.stored.rev ?? 0)
+          && f === documentFileName(s.id) && prev.file !== documentFileName(s.id));
+      if (newer) found.set(s.id, { file: f, stored: s });
     }
     for (const [id, { file, stored: s }] of found) {
       try {
         const want = documentFileName(id);
         // Files written by older versions used a lossy name; move them to the current one.
-        if (file !== want && !existsSync(join(this.dir, want))) renameSync(join(this.dir, file), join(this.dir, want));
+        // A corrupt canonical file is quarantined first so the valid copy can take its place.
+        if (file !== want) {
+          if (corrupt.has(want)) renameSync(join(this.dir, want), join(this.dir, `${want}.corrupt`));
+          renameSync(join(this.dir, file), join(this.dir, want));
+        }
         this.index.set(id, { name: s.document.name, updatedAt: s.updatedAt, rev: s.rev ?? s.revisions?.length ?? 0, status: s.status ?? 'draft' });
       } catch { /* skip unreadable entry */ }
     }
@@ -313,11 +327,11 @@ export class DocumentStore extends EventEmitter {
     return updated;
   }
 
-  /** Replace a document wholesale (used by sync); keeps revision, status and signatures as sent. */
-  putSynced(stored: StoredDocument, by?: string): void {
+  /** Replace a document wholesale (used by sync); keeps revision, status and signatures as sent. Returns false when a newer local deletion kept the document deleted. */
+  putSynced(stored: StoredDocument, by?: string): boolean {
     assertStoredDocument(stored);
     const tomb = this.tombstones.get(stored.id);
-    if (tomb !== undefined && stored.updatedAt <= tomb) return; // older than our deletion: stay deleted
+    if (tomb !== undefined && stored.updatedAt <= tomb) return false; // older than our deletion: stay deleted
     const doc = stored.document.metadata && !Array.isArray(stored.document.metadata.revisions)
       ? { ...stored.document, metadata: { ...stored.document.metadata, revisions: [] } }
       : stored.document;
@@ -326,15 +340,28 @@ export class DocumentStore extends EventEmitter {
     if (tomb !== undefined) { this.tombstones.delete(stored.id); this.persistTombstones(); }
     this.audit.record({ user: by, action: 'sync', documentId: stored.id, detail: `rev ${stored.rev}`, documentHash: hashDocument(stored.document) });
     this.emit('change', { id: stored.id, rev: stored.rev, by, at: stored.updatedAt, status: stored.status });
+    return true;
   }
 
   get(id: string): StoredDocument | undefined {
     if (!this.index.has(id)) return undefined;
+    const normalize = (s: StoredDocument): StoredDocument => ({ ...s, rev: s.rev ?? s.revisions?.length ?? 0, status: s.status ?? 'draft', signatures: s.signatures ?? [] });
     try {
       const s = JSON.parse(readFileSync(join(this.dir, documentFileName(id)), 'utf8')) as StoredDocument;
-      if (s.id !== id) return undefined;
-      return { ...s, rev: s.rev ?? s.revisions.length, status: s.status ?? 'draft', signatures: s.signatures ?? [] };
-    } catch { return undefined; }
+      if (s.id === id) return normalize(s);
+    } catch { /* fall through to a duplicate copy below */ }
+    // Canonical file unreadable or mismatched: fall back to any other copy of this id
+    // so get() agrees with the index (which prefers the newest valid copy) instead of
+    // reporting a listed document as missing.
+    try {
+      for (const f of readdirSync(this.dir).filter((n) => n.endsWith('.json') && n !== documentFileName(id))) {
+        try {
+          const s = JSON.parse(readFileSync(join(this.dir, f), 'utf8')) as StoredDocument;
+          if (s && s.id === id) return normalize(s);
+        } catch { /* not a document file */ }
+      }
+    } catch { /* directory unreadable */ }
+    return undefined;
   }
 
   list() {

@@ -238,7 +238,19 @@ export class ServerPluginHost {
       const routeBatches = new Map<object, PluginRoute[]>();
       let mountedRoutes: Disposable | undefined;
       const remountRoutes = (): void => {
-        const all = [...routeBatches.values()].flat();
+        // Per method+path stacks: a later batch overrides an earlier registration of
+        // the same route (re-registering a handler updates it), and disposing the later
+        // batch restores the earlier one instead of losing the route or failing to mount.
+        const stacks = new Map<string, PluginRoute[]>();
+        for (const batch of routeBatches.values()) {
+          for (const r of batch) {
+            const key = `${r.method} ${r.path}`;
+            const stack = stacks.get(key) ?? [];
+            stack.push(r);
+            stacks.set(key, stack);
+          }
+        }
+        const all = [...stacks.values()].map((s) => s[s.length - 1]!);
         const next = all.length ? d.routes.mount(id, all) : undefined;
         mountedRoutes?.dispose();
         mountedRoutes = next;

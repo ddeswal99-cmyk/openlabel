@@ -29,7 +29,12 @@ export function download(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-const slug = (s: string) => s.trim().replace(/[^\w.-]+/g, '-').toLowerCase() || 'label';
+export const slug = (s: string): string => {
+  const base = s.trim().replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
+  if (!base) return 'label';
+  // Windows reserved device stems (CON, PRN, AUX, NUL, COM1-9, LPT1-9) break saves there.
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(base) ? `label-${base}` : base;
+};
 
 /** The attribute-escaped form of a URL as the renderer writes it into the SVG. */
 const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');

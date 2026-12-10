@@ -285,10 +285,10 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       for (const [id, start] of Object.entries(g.start)) {
         const o = s.doc.objects.find((x) => x.id === id);
         if (!o) continue;
-        patches[id] = {
-          x: fromMm(snapX ? snapV(start.x + dx, mods) : Math.round((start.x + dx) * 100) / 100, o.unit),
-          y: fromMm(snapY ? snapV(start.y + dy, mods) : Math.round((start.y + dy) * 100) / 100, o.unit),
-        };
+        // Keep at least a sliver of the object on the page so it stays grabbable.
+        const cx = Math.min(pageW - 5, Math.max(-start.w + 5, snapX ? snapV(start.x + dx, mods) : Math.round((start.x + dx) * 100) / 100));
+        const cy = Math.min(pageH - 5, Math.max(-start.h + 5, snapY ? snapV(start.y + dy, mods) : Math.round((start.y + dy) * 100) / 100));
+        patches[id] = { x: fromMm(cx, o.unit), y: fromMm(cy, o.unit) };
       }
       s.updateObjects(patches);
     } else if (g.kind === 'resize') {
@@ -313,10 +313,17 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
         if (Math.abs(w / box.w) > Math.abs(h / box.h)) h = w / ratio; else w = h * ratio;
       }
       const min = 0.5;
+      // Clamp keeping the ANCHOR edge fixed: east/south handles keep the west/north
+      // edge, west/north handles keep the east/south edge (no sliver following the pointer).
+      let fx = x, fy = y, fw = w, fh = h;
+      if (handle.includes('e')) fw = Math.max(min, w);
+      if (handle.includes('w')) { fw = Math.max(min, w); fx = box.x + box.w - fw; }
+      if (handle.includes('s')) fh = Math.max(min, h);
+      if (handle.includes('n')) { fh = Math.max(min, h); fy = box.y + box.h - fh; }
       s.updateObject(o.id, {
-        x: fromMm(Math.min(x, x + w - min), o.unit), y: fromMm(Math.min(y, y + h - min), o.unit),
-        width: fromMm(Math.min(MAX_DIMENSION_MM, Math.max(min, w)), o.unit),
-        height: fromMm(Math.min(MAX_DIMENSION_MM, Math.max(min, h)), o.unit),
+        x: fromMm(fx, o.unit), y: fromMm(fy, o.unit),
+        width: fromMm(Math.min(MAX_DIMENSION_MM, fw), o.unit),
+        height: fromMm(Math.min(MAX_DIMENSION_MM, fh), o.unit),
       });
     }
   };
@@ -437,7 +444,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       // Clamp to the label: a drag ending outside the page (pointer capture delivers it)
       // must not create an object hanging off the edge.
       const end = { x: Math.min(pageW, Math.max(0, endRaw.x)), y: Math.min(pageH, Math.max(0, endRaw.y)) };
-      const dragged = Math.abs(end.x - g.x0) > 2 && Math.abs(end.y - g.y0) > 2;
+      const dragged = Math.abs(end.x - g.x0) > 2 || Math.abs(end.y - g.y0) > 2;
       const obj = def.create(newId());
       const x = snapV(Math.min(g.x0, end.x), mods), y = snapV(Math.min(g.y0, end.y), mods);
       // Snapping a short drag to a coarse grid must not give a zero-size (ungrabbable) object.
@@ -462,6 +469,37 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   };
 
   useEffect(() => () => { cancelPending(); st().commit(); }, []);
+
+  // Escape during a move/resize drag cancels the gesture (rolling back to the drag
+  // start) instead of also clearing the selection in the global handler. Capture
+  // phase so it is consumed before the designer's own Escape handling sees it.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const g = gestureRef.current;
+      if (!g || (g.kind !== 'move' && g.kind !== 'resize')) return;
+      e.stopPropagation();
+      e.preventDefault();
+      cancelPending();
+      setGuides({});
+      st().cancelTxn();
+      setGesture(null);
+    };
+    const onCancelEvent = () => {
+      const g = gestureRef.current;
+      if (!g || (g.kind !== 'move' && g.kind !== 'resize')) return;
+      cancelPending();
+      setGuides({});
+      st().cancelTxn();
+      setGesture(null);
+    };
+    addEventListener('keydown', onKey, true);
+    addEventListener('openlabel:cancel-gesture', onCancelEvent);
+    return () => {
+      removeEventListener('keydown', onKey, true);
+      removeEventListener('openlabel:cancel-gesture', onCancelEvent);
+    };
+  }, []);
 
   const openQuick = (o: LabelObject) => {
     if (o.type !== 'text' && o.type !== 'barcode') return;

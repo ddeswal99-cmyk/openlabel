@@ -328,15 +328,14 @@ export class PluginManager {
       const full = insidePlugin(l.dir, rel);
       // Server code is never for the browser: the main.server entry is not a browser asset.
       // (Compared case-folded on case-insensitive filesystems, where SERVER.MJS would
-      // otherwise open the same server.mjs under a different name.)
+      // otherwise open the same server.mjs under a different name. A file declared as
+      // BOTH core and server entry is exempt: the browser legitimately loads it as core.)
+      const samePath = (a: string, b: string): boolean =>
+        process.platform === 'darwin' || process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
       const serverEntry = l.manifest.main?.server;
-      if (serverEntry) {
-        const entryFull = insidePlugin(l.dir, serverEntry);
-        const sameFile = process.platform === 'darwin' || process.platform === 'win32'
-          ? full.toLowerCase() === entryFull.toLowerCase()
-          : full === entryFull;
-        if (sameFile) return undefined;
-      }
+      const coreEntry = l.manifest.main?.core;
+      if (serverEntry && samePath(full, insidePlugin(l.dir, serverEntry))
+        && !(coreEntry && samePath(full, insidePlugin(l.dir, coreEntry)))) return undefined;
       return existsSync(full) && statSync(full).isFile() ? { path: full, type } : undefined;
     } catch { return undefined; }
   }

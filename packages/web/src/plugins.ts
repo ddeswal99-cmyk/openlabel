@@ -7,7 +7,7 @@
  * or something renders/exports — through `ensurePluginsFor`, so no plugin code loads before
  * it is needed. `?safe=1` in the URL skips all plugin code (like the server's --safe-mode).
  */
-import { CorePluginHost, corePluginData, ensurePluginsFor, missingPlugins, setPluginLoader, type CorePluginData } from '@openlabel/core';
+import { CorePluginHost, corePluginData, ensurePluginsFor, missingPlugins, registryChanged, setPluginLoader, type CorePluginData } from '@openlabel/core';
 import type { DeclarativeContributions } from '@openlabel/plugin-api';
 import { useStore } from './store';
 
@@ -23,6 +23,9 @@ let byId = new Map<string, { data: CorePluginData; url?: string }>();
 const loading = new Map<string, Promise<void>>();
 /** Load errors by plugin id, shown in the Plugins dialog and the inspector. */
 export const pluginLoadErrors = new Map<string, string>();
+const failedAt = new Map<string, number>();
+/** Automatic retries wait this long after a failure (transient 404s heal; drags don't re-import per move). */
+const FAILURE_COOLDOWN_MS = 30_000;
 
 /** Load one plugin's core contributions (and code) into this page; resolves when done or failed. */
 export function loadPlugin(id: string): Promise<void> {
@@ -30,14 +33,19 @@ export function loadPlugin(id: string): Promise<void> {
   if (!entry || host.isActive(id)) return Promise.resolve();
   let p = loading.get(id);
   if (!p) {
+    if (pluginLoadErrors.has(id) && Date.now() - (failedAt.get(id) ?? 0) < FAILURE_COOLDOWN_MS) return Promise.resolve();
+    pluginLoadErrors.delete(id);
+    failedAt.delete(id);
     p = host.load(entry.data, entry.url ? () => import(/* @vite-ignore */ new URL(entry.url!, location.href).href) : undefined)
-      .then(() => { pluginLoadErrors.delete(id); })
+      .then(() => { pluginLoadErrors.delete(id); failedAt.delete(id); })
       .catch((e: unknown) => {
         const msg = e instanceof Error ? e.message : String(e);
         pluginLoadErrors.set(id, msg);
-        // Keep the settled promise cached: automatic retries on every document change
-        // would re-import and re-toast per keystroke/drag. retryPluginLoad is the
-        // deliberate way back (inspector button); exports refuse loudly meanwhile.
+        failedAt.set(id, Date.now());
+        registryChanged(); // rerenders inspector/tool views so the failure (and Retry) replaces "Loading…"
+        // Keep the settled promise cached during the cooldown: automatic retries on every
+        // document change would re-import and re-toast per keystroke/drag. After the
+        // cooldown (or via retryPluginLoad) loading is attempted again.
         useStore.getState().toast(`Plugin ${entry.data.name} could not load: ${msg}`, 'error');
       });
     loading.set(id, p);
@@ -49,6 +57,7 @@ export function loadPlugin(id: string): Promise<void> {
 export function retryPluginLoad(id: string): Promise<void> {
   loading.delete(id);
   pluginLoadErrors.delete(id);
+  failedAt.delete(id);
   return loadPlugin(id);
 }
 
@@ -74,7 +83,7 @@ export function initPluginRuntime(c: DeclarativeContributions): void {
   const check = (doc: Parameters<typeof missingPlugins>[0]) => {
     if (doc === last) return;
     last = doc;
-    if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id) && !pluginLoadErrors.has(m.id))) void ensurePluginsFor(doc);
+    if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id))) void ensurePluginsFor(doc);
   };
   check(useStore.getState().doc);
   useStore.subscribe((s) => check(s.doc));

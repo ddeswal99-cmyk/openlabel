@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDocument, newId, sheetGrid, type LabelDocument, type StockPreset } from '@openlabel/core';
-import { ApiError, api, readLocal, reloadApp, removeLocal, storedToken, useStore, writeLocal } from '../store';
+import { ApiError, api, readLocal, reloadApp, removeLocal, repairMargins, storedToken, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
 import { disconnectQz, getQzPrinterStatus, launchQzTray, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
@@ -31,8 +31,15 @@ export function WizardDialog() {
   const [query, setQuery] = useState('');
   const [custom, setCustom] = useState({ w: 100, h: 50 });
   const [customMargin, setCustomMargin] = useState({ top: 0, right: 1.3, bottom: 0, left: 1.3 });
-  const customPreset = (): StockPreset => ({ id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h, margin: { ...customMargin } });
-  const close = () => s().set({ dialog: null });
+  const customPreset = (): StockPreset => ({
+    id: 'custom', group: 'Thermal roll', label: 'Custom', width: custom.w, height: custom.h,
+    // Margins must leave a design area even after the size was reduced below them.
+    margin: { ...customMargin, ...repairMargins({ width: custom.w, height: custom.h, margin: customMargin, columns: 1, rows: 1 }) },
+  });
+  const [creating, setCreating] = useState(false);
+  const createSeq = useRef(0);
+  useEffect(() => () => { createSeq.current++; }, []);
+  const close = () => { createSeq.current++; s().set({ dialog: null }); };
   const q = query.trim().toLowerCase();
   // Built-in presets plus those contributed by plugins (ids qualified as <plugin>:<id>).
   const pluginStock = useStore((st) => st.plugins.stockPresets);
@@ -61,11 +68,15 @@ export function WizardDialog() {
   const fmtMm = (n: number) => `${+n.toFixed(1)} mm`;
 
   const create = async () => {
+    if (creating) return;
+    const seq = ++createSeq.current;
+    setCreating(true);
     try {
       let doc: LabelDocument;
       const entry = TEMPLATE_LIBRARY.find((x) => x.id === templateId);
       if (templateId.startsWith('user:') || templateId.startsWith('plugin:')) doc = await api<LabelDocument>(`/api/templates/${encodeURIComponent(templateId)}`);
       else doc = entry ? entry.build() : emptyDocument('Untitled label');
+      if (createSeq.current !== seq) return; // cancelled (or superseded) while fetching
       let preset: StockPreset | undefined;
       if (stockId === 'custom') preset = customPreset();
       else if (stockId !== 'keep') preset = allStock.find((p) => p.id === stockId);
@@ -74,14 +85,16 @@ export function WizardDialog() {
       s().openDocument({ ...doc, id: newId(), name: templateId === 'blank' && preset ? preset.label.split(' — ')[0]! : doc.name }, 'New label created');
       close();
     } catch (e) {
-      s().toast(`Could not create the label: ${(e as Error).message}`, 'error');
+      if (createSeq.current === seq) s().toast(`Could not create the label: ${(e as Error).message}`, 'error');
+    } finally {
+      if (createSeq.current === seq) setCreating(false);
     }
   };
 
   return (
     <Modal title={t('New label')} onClose={close} wide footer={<>
       <button class="btn" onClick={close}>{t('Cancel')}</button>
-      <button class="btn primary" onClick={create}>{t('Create')}</button>
+      <button class="btn primary" disabled={creating} onClick={() => void create()}>{t('Create')}</button>
     </>}>
       <div class="wizard">
         <div>
@@ -195,6 +208,7 @@ export function PrintDialog() {
   const [password, setPassword] = useState('');
   const [needPassword, setNeedPassword] = useState(false);
   const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
+  const checkSeq = useRef(0);
   const [qzSettings, setQzSettings] = useState<QzSettings>(() => loadQzSettings());
   const [qzPrinters, setQzPrinters] = useState<string[]>([]);
   const [qzStatus, setQzStatus] = useState('Not connected');
@@ -213,13 +227,15 @@ export function PrintDialog() {
   }, []);
 
   const checkPrinter = async () => {
+    const seq = ++checkSeq.current;
+    const done = (v: { ok: boolean; text: string }) => { if (checkSeq.current === seq) setCheck(v); };
     setCheck(null);
     try {
       const r = await api<{ reachable: boolean; latencyMs?: number; error?: string; zebra?: { ready: boolean; problems: string[]; labelsRemaining: number } }>('/api/printers/status', { host: cfg.host, port: cfg.port, language: cfg.format === 'zpl' ? 'zpl' : 'other' });
-      if (!r.reachable) setCheck({ ok: false, text: r.error ?? 'Unreachable' });
-      else if (r.zebra) setCheck({ ok: r.zebra.ready, text: r.zebra.ready ? `Ready · ${r.latencyMs} ms` : r.zebra.problems.join(', ') });
-      else setCheck({ ok: !r.error, text: r.error ?? `Reachable · ${r.latencyMs} ms` });
-    } catch (e) { setCheck({ ok: false, text: (e as Error).message }); }
+      if (!r.reachable) done({ ok: false, text: r.error ?? 'Unreachable' });
+      else if (r.zebra) done({ ok: r.zebra.ready, text: r.zebra.ready ? `Ready · ${r.latencyMs} ms` : r.zebra.problems.join(', ') });
+      else done({ ok: !r.error, text: r.error ?? `Reachable · ${r.latencyMs} ms` });
+    } catch (e) { done({ ok: false, text: (e as Error).message }); }
   };
 
   const connectQz = async () => {
@@ -265,6 +281,7 @@ export function PrintDialog() {
   };
 
   const submitQz = async () => {
+    if (busy) return;
     setBusy(true);
     writeLocal('openlabel:print', JSON.stringify(cfg));
     const st = s();
@@ -290,6 +307,7 @@ export function PrintDialog() {
   };
 
   const submit = async () => {
+    if (busy) return;
     if (active === 'qz') return submitQz();
     setBusy(true);
     writeLocal('openlabel:print', JSON.stringify(cfg));
@@ -383,8 +401,10 @@ export function PrintDialog() {
           <div class="btn-row">
             <button class="btn small" disabled={qzBusy} onClick={() => void connectQz()}>{qzBusy ? 'Connecting…' : 'Connect to QZ Tray'}</button>
             <button class="btn small" disabled={qzBusy} onClick={() => { launchQzTray(); setQzStatus('Launching QZ Tray…'); setTimeout(() => void connectQz(), 1500); }}>Launch QZ Tray</button>
-            <button class="btn small" disabled={qzBusy} onClick={async () => { await disconnectQz(); setQzPrinters([]); setQzStatus('Disconnected'); }}>Disconnect</button>
+            <button class="btn small" disabled={qzBusy} onClick={async () => { if (qzBusy) return; setQzBusy(true); try { await disconnectQz(); setQzPrinters([]); setQzStatus('Disconnected'); } finally { setQzBusy(false); } }}>Disconnect</button>
             <button class="btn small" disabled={qzBusy} onClick={async () => {
+              if (qzBusy) return;
+              setQzBusy(true);
               try {
                 const name = await qzTestPrint(qzSettings, cfg.printer);
                 mergeQzPrinter(name);
@@ -393,8 +413,11 @@ export function PrintDialog() {
                 s().toast(`Test label sent → ${name}`, 'success');
               }
               catch (e) { s().toast(`Test failed: ${(e as Error).message}`, 'error'); }
+              finally { setQzBusy(false); }
             }}>Print test label</button>
             <button class="btn small" disabled={qzBusy} onClick={async () => {
+              if (qzBusy) return;
+              setQzBusy(true);
               setCheck(null);
               try {
                 const res = await getQzPrinterStatus(qzSettings, cfg.printer);
@@ -408,6 +431,7 @@ export function PrintDialog() {
                 refreshQzList();
               }
               catch (e) { setCheck({ ok: false, text: (e as Error).message }); }
+              finally { setQzBusy(false); }
             }}>Check printer status</button>
             <span class={check ? (check.ok ? 'ok-text' : 'warn') : 'hint'} role="status">{check ? `${check.ok ? '● ' : '▲ '}${check.text}` : qzStatus}</span>
           </div>
@@ -487,12 +511,24 @@ export function LibraryDialog() {
   const [conflict, setConflict] = useState<number | null>(null);
   const load = () => api<ListedDoc[]>('/api/documents').then((d) => { setDocs(d); setError(''); }).catch((e) => setError((e as Error).message));
   useEffect(() => { void load(); }, []);
-  const close = () => s().set({ dialog: null });
+  const [saveBusy, setSaveBusy] = useState(false);
+  const [signBusy, setSignBusy] = useState(false);
+  const [templateBusy, setTemplateBusy] = useState(false);
+  const openSeq = useRef(0);
+  useEffect(() => () => { openSeq.current++; }, []);
+  const close = () => { openSeq.current++; s().set({ dialog: null }); };
 
   const save = async (force = false) => {
+    if (saveBusy) return;
+    setSaveBusy(true);
     const st = s();
     try {
-      const baseRev = st.remote?.id === st.doc.id ? st.remote.rev : undefined;
+      let baseRev = st.remote?.id === st.doc.id ? st.remote.rev : undefined;
+      // No known base revision (reloaded/imported document): learn the server's current
+      // revision first so a save based on stale content conflicts instead of overwriting.
+      if (baseRev === undefined && !force) {
+        try { baseRev = (await api<{ rev: number }>(`/api/documents/${encodeURIComponent(st.doc.id)}`)).rev; } catch { /* not stored yet */ }
+      }
       const r = await api<{ rev: number; status: string }>('/api/documents', { document: st.doc, note: 'saved from designer', baseRev, force });
       s().set({ remote: { id: st.doc.id, rev: r.rev }, staleRev: null });
       s().markSaved();
@@ -503,16 +539,18 @@ export function LibraryDialog() {
       const rev = Number(e instanceof ApiError ? e.data?.currentRev : undefined);
       if (e instanceof ApiError && e.code === 'CONFLICT' && Number.isFinite(rev)) setConflict(rev);
       else s().toast(`Save failed: ${(e as Error).message}`, 'error');
-    }
+    } finally { setSaveBusy(false); }
   };
 
   const openDoc = async (d: ListedDoc) => {
+    const seq = ++openSeq.current;
     try {
       const stored = await api<{ document: LabelDocument; rev: number }>(`/api/documents/${encodeURIComponent(d.id)}`);
+      if (openSeq.current !== seq) return; // closed or a newer open superseded this fetch
       s().openDocument(stored.document, `Opened ${d.name}`);
       s().set({ remote: { id: d.id, rev: stored.rev }, staleRev: null });
       close();
-    } catch (e) { s().toast((e as Error).message, 'error'); }
+    } catch (e) { if (openSeq.current === seq) s().toast((e as Error).message, 'error'); }
   };
 
   const expand = async (d: ListedDoc) => {
@@ -525,7 +563,8 @@ export function LibraryDialog() {
   };
 
   const sign = async () => {
-    if (!signing) return;
+    if (!signing || signBusy) return;
+    setSignBusy(true);
     const target = signing;
     try {
       await api(`/api/documents/${encodeURIComponent(target.id)}/transition`, { action: target.action, reason });
@@ -534,15 +573,19 @@ export function LibraryDialog() {
       await load();
       if (openRef.current === target.id) setSigs((await api<{ signatures: Sig[] }>(`/api/documents/${encodeURIComponent(target.id)}`)).signatures);
     } catch (e) { s().toast((e as Error).message, 'error'); }
+    finally { setSignBusy(false); }
   };
 
   return (
     <Modal title="Label library" onClose={close} wide footer={<>
       <button class="btn" onClick={close}>{t('Close')}</button>
-      <button class="btn" title="Make the current label available in the New label wizard" onClick={async () => {
+      <button class="btn" title="Make the current label available in the New label wizard" disabled={templateBusy} onClick={async () => {
+        if (templateBusy) return;
+        setTemplateBusy(true);
         try { const r = await api<{ id: string }>('/api/templates', { document: s().doc }); s().toast(`Saved as template ${r.id}`, 'success'); } catch (e) { s().toast((e as Error).message, 'error'); }
+        finally { setTemplateBusy(false); }
       }}>Save as template</button>
-      <button class="btn primary" onClick={() => void save()}><Icon name="save" size={15} /> {t('Save current label')}</button>
+      <button class="btn primary" disabled={saveBusy} onClick={() => void save()}><Icon name="save" size={15} /> {t('Save current label')}</button>
     </>}>
       {conflict !== null && (
         <div class="callout warn-box" role="alert">
@@ -578,7 +621,7 @@ export function LibraryDialog() {
                   {signing?.id === d.id && (
                     <div class="sign-box">
                       <TextField label={`Reason for “${signing.action}” (recorded with your name and the label’s fingerprint)`} value={reason} onChange={setReason} wide />
-                      <button class="btn small primary" disabled={!reason.trim()} onClick={() => void sign()}>Sign</button>
+                      <button class="btn small primary" disabled={!reason.trim() || signBusy} onClick={() => void sign()}>Sign</button>
                     </div>
                   )}
                   {sigs.length > 0 ? (
@@ -601,6 +644,15 @@ export function LibraryDialog() {
 function TokenField() {
   const [token, setToken] = useState(storedToken() ?? '');
   const [error, setError] = useState('');
+  const initialToken = useRef(storedToken());
+  // Restart credential-dependent effects (live updates) once, when the field unmounts
+  // with a different token than it opened with — not on every keystroke.
+  useEffect(() => () => {
+    if (storedToken() !== initialToken.current) {
+      const st = useStore.getState();
+      st.set({ authVersion: st.authVersion + 1 });
+    }
+  }, []);
   return <>
     <TextField label="Bearer token (only needed when the server uses OPENLABEL_TOKENS)" value={token} wide mono onChange={(v) => {
       setToken(v);
@@ -795,7 +847,7 @@ export function PluginsDialog() {
             <button class={`chip${pluginTheme ? '' : ' active'}`} onClick={() => s().set({ pluginTheme: null })}>Built-in</button>
             {themes.map((th) => (
               <button key={th.id} class={`chip${pluginTheme === th.id ? ' active' : ''}`} title={`${th.base} theme from ${th.pluginId}`} onClick={() => s().set({ pluginTheme: th.id })}>
-                <span class="theme-swatch" style={{ background: th.colors['--accent'] ?? 'var(--accent)' }} /> {th.label}
+                <span class="theme-swatch" style={{ background: th.colors?.['--accent'] ?? 'var(--accent)' }} /> {th.label}
               </button>
             ))}
           </div>

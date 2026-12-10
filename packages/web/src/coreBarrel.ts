@@ -22,7 +22,7 @@ export { bitmapCacheKey, needsBitmapFor, printerLanguageGaps, toEPL, toTSPL, toT
 // Plugin registries: the same module instances the lazily loaded renderer reads.
 export {
   ensurePluginsFor, getObjectType, isBuiltinObjectType, isKnownObjectType, listObjectTypes, loadedPluginVersion, missingPlugins,
-  objectTypeDefaults, onRegistryChange, pluginIdOf, registryVersion, setPluginLoader, syncRequires,
+  objectTypeDefaults, onRegistryChange, pluginIdOf, registryChanged, registryVersion, setPluginLoader, syncRequires,
 } from '../../core/dist/registry.js';
 export { CorePluginHost, corePluginData } from '../../core/dist/plugin-host.js';
 

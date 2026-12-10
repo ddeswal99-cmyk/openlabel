@@ -40,6 +40,8 @@ export function FormPage({ id }: { id: string }) {
 
   useEffect(() => {
     let live = true;
+    // A new id must not present (or print) the previous document/values while loading.
+    setDoc(null); setStatus(''); setValues({}); setErrors({}); setMessage(null); setLoadError(''); setPassword(''); setNeedPassword(false); setBusy(false);
     api<{ document: LabelDocument; status: string }>(`/api/documents/${encodeURIComponent(id)}`)
       .then((r) => {
         if (!live) return; // navigated away mid-fetch: don't touch state or the tab title
@@ -74,17 +76,20 @@ export function FormPage({ id }: { id: string }) {
   }, []);
   const svg = useMemo(() => (doc && renderSvg ? renderSvg(doc, { record: { ...(doc.defaults ?? {}), ...settledRecord }, single: true, dpi: 96 }) : ''), [doc, settledRecord, renderSvg]);
 
-  if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in with a token if the server requires one (Library → Server access token).</p></main>;
-  if (!doc) return <main class="form-page"><p class="hint">Loading…</p></main>;
-  if (!form?.fields.length) return <main class="form-page"><h1>{doc.name}</h1><p class="hint">This label has no print form yet. Add fields in the designer (Data → Print-time form).</p></main>;
-
+  // Before every early return: hook order must not depend on which document loaded.
   const cfg = useMemo<PrintCfg>(() => {
     try {
       const parsed: unknown = JSON.parse(readLocal('openlabel:print') ?? '{}');
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as PrintCfg : {};
     } catch { return {}; }
   }, []);
+
+  if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in with a token if the server requires one (Library → Server access token).</p></main>;
+  if (!doc) return <main class="form-page"><p class="hint">Loading…</p></main>;
+  if (!form?.fields.length) return <main class="form-page"><h1>{doc.name}</h1><p class="hint">This label has no print form yet. Add fields in the designer (Data → Print-time form).</p></main>;
+
   const print = async () => {
+    if (busy) return;
     const errs = validateForm(form!, values);
     setErrors(Object.fromEntries(errs.map((e) => [e.field, e.message])));
     if (errs.length) { setMessage({ ok: false, text: 'Please fix the highlighted fields.' }); return; }

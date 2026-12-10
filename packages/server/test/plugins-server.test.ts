@@ -361,3 +361,34 @@ describe('recheck regressions', () => {
     if (process.platform !== 'win32') expect((await import('node:fs')).statSync(f).mode & 0o777).toBe(0o600);
   });
 });
+
+describe('recheck regressions 2', () => {
+  it('re-registering the same route path updates the handler instead of failing activation', async () => {
+    const d = tmp();
+    writePlugin(d, 'acme.reregister', { main: { server: 'server.mjs' }, permissions: ['server.routes'] }, {
+      'server.mjs': `export function activate(ctx) {
+        ctx.routes.register([{ method: 'GET', path: '/x', handler: () => ({ v: 1 }) }]);
+        ctx.routes.register([{ method: 'GET', path: '/x', handler: () => ({ v: 2 }) }]);
+      }`,
+    });
+    const s = server(d);
+    const list = (await s.call('GET', '/api/plugins')).json().plugins as { id: string; status: string; errors: string[] }[];
+    expect(list.find((p) => p.id === 'acme.reregister')).toMatchObject({ status: 'active' });
+    expect((await s.call('GET', '/api/plugins/acme.reregister/x', 'v')).json()).toEqual({ v: 2 });
+    await s.app.close();
+  });
+
+  it('a file declared as both core and server entry is served to the browser', async () => {
+    const d = tmp();
+    writePlugin(d, 'acme.shared', { main: { core: 'main.mjs', server: 'main.mjs' }, permissions: ['server.routes'] }, {
+      'main.mjs': `export function activate(ctx) {
+        if (ctx.runtime === 'server') ctx.routes.register([{ method: 'GET', path: '/hi', handler: () => 'hi' }]);
+      }`,
+    });
+    const s = server(d);
+    const asset = await s.app.inject({ method: 'GET', url: '/plugin-assets/acme.shared/main.mjs' });
+    expect(asset.statusCode).toBe(200);
+    expect((await s.call('GET', '/api/plugins/acme.shared/hi', 'v')).body).toBe('hi');
+    await s.app.close();
+  });
+});
