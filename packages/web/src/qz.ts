@@ -59,10 +59,21 @@ const QZ_SETTINGS_KEY = 'openlabel:qz';
 export function loadQzSettings(): QzSettings {
   try {
     const parsed = JSON.parse(readLocal(QZ_SETTINGS_KEY) ?? '{}') as Partial<QzSettings>;
-    const merged: QzSettings = { ...QZ_DEFAULT_SETTINGS, ...parsed };
-    if (!['none', 'pem', 'url'].includes(merged.certMode)) merged.certMode = 'none';
-    if (!['none', 'local', 'server'].includes(merged.signMode)) merged.signMode = 'none';
-    if (!['SHA512', 'SHA256', 'SHA1'].includes(merged.algorithm)) merged.algorithm = 'SHA512';
+    const str = (v: unknown, fallback: string) => (typeof v === 'string' ? v : fallback);
+    const merged: QzSettings = {
+      ...QZ_DEFAULT_SETTINGS,
+      certMode: parsed.certMode === 'pem' || parsed.certMode === 'url' ? parsed.certMode : 'none',
+      certPem: str(parsed.certPem, ''),
+      certUrl: str(parsed.certUrl, QZ_DEFAULT_SETTINGS.certUrl),
+      signMode: parsed.signMode === 'local' || parsed.signMode === 'server' ? parsed.signMode : 'none',
+      privateKeyPem: str(parsed.privateKeyPem, ''),
+      signUrl: str(parsed.signUrl, QZ_DEFAULT_SETTINGS.signUrl),
+      algorithm: parsed.algorithm === 'SHA256' || parsed.algorithm === 'SHA1' ? parsed.algorithm : 'SHA512',
+      host: str(parsed.host, QZ_DEFAULT_SETTINGS.host),
+      backupPrinter: str(parsed.backupPrinter, ''),
+      forceRaw: parsed.forceRaw === true,
+      spool: parsed.spool === true,
+    };
     return merged;
   } catch { return { ...QZ_DEFAULT_SETTINGS }; }
 }
@@ -91,7 +102,9 @@ function authHeadersFor(url: URL): Record<string, string> {
 }
 
 async function signViaServer(signUrl: string, toSign: string, algorithm: QzSignAlgorithm): Promise<string> {
-  const url = new URL(signUrl, location.origin);
+  let url: URL;
+  try { url = new URL(signUrl, location.origin); }
+  catch { throw new Error(`Invalid signing server URL: ${signUrl}`); }
   url.searchParams.set('request', toSign);
   url.searchParams.set('alg', algorithm);
   const res = await fetch(url, { cache: 'no-store', headers: { accept: 'text/plain', ...authHeadersFor(url) } });
@@ -136,17 +149,50 @@ function applySecurity(qz: QzTrayApi, s: QzSettings): void {
   }
 }
 
-/** Connect to the local QZ Tray app (applying cert/signing settings first). */
+let connectPromise: Promise<QzTrayApi> | undefined;
+let appliedSecurityKey = '';
+const securityKey = (s: QzSettings) => JSON.stringify([s.certMode, s.certPem, s.certUrl, s.signMode, s.privateKeyPem, s.signUrl, s.algorithm, s.host]);
+
+/**
+ * Connect to the local QZ Tray app (applying cert/signing settings first).
+ * Concurrent callers share one attempt; if the security settings changed since the
+ * connection was made, it is torn down and re-established so the new certificate/
+ * signer actually takes effect (certificates are only sent during connect).
+ */
 export async function ensureQzConnected(s: QzSettings): Promise<QzTrayApi> {
   const qz = await loadQz();
-  applySecurity(qz, s);
-  if (qz.websocket.isActive()) return qz;
+  const key = securityKey(s);
+  if (connectPromise) return connectPromise;
+  if (qz.websocket.isActive() && key === appliedSecurityKey) return qz;
+  // Assign the shared promise synchronously (before any await) so concurrent callers —
+  // e.g. version + printer-list fired together — join this attempt instead of racing it.
+  connectPromise = (async () => {
+    if (qz.websocket.isActive()) {
+      await qz.websocket.disconnect().catch(() => undefined);
+      appliedSecurityKey = '';
+    }
+    applySecurity(qz, s);
+    appliedSecurityKey = key;
+    try {
+      await qz.websocket.connect({ host: s.host.trim() || 'localhost', retries: 1, delay: 1 });
+    } catch (e) {
+      appliedSecurityKey = '';
+      throw new Error(`Could not connect to QZ Tray at ${s.host || 'localhost'} — is QZ Tray running on this computer? (https://qz.io/download) ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return qz;
+  })();
   try {
-    await qz.websocket.connect({ host: s.host.trim() || 'localhost', retries: 1, delay: 1 });
-  } catch (e) {
-    throw new Error(`Could not connect to QZ Tray at ${s.host || 'localhost'} — is QZ Tray running on this computer? (https://qz.io/download) ${e instanceof Error ? e.message : String(e)}`);
+    return await connectPromise;
+  } finally {
+    connectPromise = undefined;
   }
-  return qz;
+}
+
+/** Disconnect from QZ Tray (the next print/connect will re-establish with current settings). */
+export async function disconnectQz(): Promise<void> {
+  const qz = await loadQz().catch(() => undefined);
+  appliedSecurityKey = '';
+  if (qz?.websocket.isActive()) await qz.websocket.disconnect().catch(() => undefined);
 }
 
 export interface QzPrinterList { names: string[]; defaultPrinter?: string }
@@ -305,6 +351,7 @@ export async function readScaleViaQz(settings: QzSettings, baudRate: number, col
     await new Promise((r) => setTimeout(r, collectMs));
   } finally {
     try { await qz.serial.closePort(port); } catch { /* already closed */ }
+    qz.serial.setSerialCallbacks(() => undefined); // don't keep collecting into a dead reader
   }
   return { port, text };
 }

@@ -3,7 +3,7 @@ import { MAX_DIMENSION_MM, STOCK_PRESETS, TEMPLATE_LIBRARY, applyStock, emptyDoc
 import { ApiError, api, readLocal, removeLocal, useStore, writeLocal } from '../store';
 import { useT } from '../i18n';
 import { download } from '../io';
-import { getQzPrinterStatus, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
+import { disconnectQz, getQzPrinterStatus, listQzPrinters, loadQzSettings, printViaQz, qzTestPrint, qzVersion, saveQzSettings, type QzSettings } from '../qz';
 import { QZ_DEMO_CERTIFICATE_PEM, QZ_DEMO_PRIVATE_KEY_PEM } from '../qzDemo';
 import { Field, Icon, Modal, NumberField, Select, TextField, Toggle } from '../ui';
 
@@ -221,7 +221,7 @@ export function PrintDialog() {
     </>}>
       <div class="seg wide" role="group" aria-label={t('Printer')}>
         {([['tcp', t('Network printer')], [sysTransport, t('System printer')], ['qz', 'QZ Tray'], ['file', t('Save to file')]] as const).map(([v, l]) => (
-          <button key={v} class={active === v ? 'active' : ''} onClick={() => { up({ transport: v as Transport }); if (v === 'qz') void connectQz(); }}>{l}</button>
+          <button key={v} class={active === v ? 'active' : ''} onClick={() => { up({ transport: v as Transport }); setCheck(null); if (v === 'qz') void connectQz(); }}>{l}</button>
         ))}
       </div>
       <div class="grid2">
@@ -270,6 +270,7 @@ export function PrintDialog() {
           </div>
           <div class="btn-row">
             <button class="btn small" disabled={qzBusy} onClick={() => void connectQz()}>{qzBusy ? 'Connecting…' : 'Connect to QZ Tray'}</button>
+            <button class="btn small" disabled={qzBusy} onClick={async () => { await disconnectQz(); setQzPrinters([]); setQzStatus('Disconnected'); }}>Disconnect</button>
             <button class="btn small" disabled={qzBusy} onClick={async () => {
               try { const name = await qzTestPrint(qzSettings, cfg.printer); s().toast(`Test label sent → ${name}`, 'success'); }
               catch (e) { s().toast(`Test failed: ${(e as Error).message}`, 'error'); }

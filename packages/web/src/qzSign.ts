@@ -27,6 +27,7 @@ export function pemToDer(pem: string): Uint8Array {
 const keyCache = new Map<string, Map<string, CryptoKey>>();
 
 async function importPrivateKey(pem: string, algorithm: QzSignAlgorithm): Promise<CryptoKey> {
+  if (!globalThis.crypto?.subtle) throw new Error('WebCrypto is unavailable in this browser context (needs HTTPS or localhost) — use signing-server mode instead');
   let byAlg = keyCache.get(pem);
   if (!byAlg) { byAlg = new Map(); keyCache.set(pem, byAlg); }
   const cached = byAlg.get(algorithm);
@@ -41,7 +42,7 @@ async function importPrivateKey(pem: string, algorithm: QzSignAlgorithm): Promis
       return key;
     } catch (e) { lastError = e; }
   }
-  throw new Error(`Could not import the private key (expected an RSA PKCS#8/PKCS#1 PEM): ${lastError instanceof Error ? lastError.message : String(lastError)}`);
+  throw new Error(`Could not import the private key (expected an RSA PKCS#8 PEM — "BEGIN PRIVATE KEY"): ${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }
 
 /** Sign `toSign` (the hex digest string QZ Tray provides) → base64 signature. */
