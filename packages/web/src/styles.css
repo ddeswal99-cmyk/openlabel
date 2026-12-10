@@ -200,6 +200,14 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 .page { position: relative; box-shadow: var(--shadow-lg); border-radius: 3px; touch-action: none; background: var(--surface); }
 .page.placing { cursor: crosshair; }
 .page-svg { display: block; position: absolute; inset: 0; }
+.page-margin-frame {
+  position: absolute; z-index: 0; pointer-events: none;
+  border: 1px dashed var(--border-strong); border-radius: 3px;
+  box-shadow: var(--shadow-lg);
+  background:
+    repeating-linear-gradient(45deg, color-mix(in srgb, var(--muted-foreground) 26%, transparent) 0 5px, transparent 5px 11px),
+    var(--muted);
+}
 .page-origin-arrow {
   position: absolute; top: 0; left: 0; width: 15px; height: 15px; z-index: 2;
   pointer-events: none; background: var(--accent); opacity: .9;

@@ -596,14 +596,23 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   return (
     <>
       <div class={`canvas-scroll${spaceHeld ? ' space-pan' : ''}${gesture?.kind === 'pan' ? ' panning' : ''}`} ref={scrollRef}>
-        <div class="canvas-stage" style={{ width: `${pageW * k + 120}px`, height: `${pageH * k + 120}px` }}>
+        <div class="canvas-stage" style={{ width: `${(pageW + mL + mR) * k + 120}px`, height: `${(pageH + mT + mB) * k + 120}px` }}>
           <div class="page-wrap">
             <Ruler length={pageW} k={k} axis="x" />
             <Ruler length={pageH} k={k} axis="y" />
+            {/* Margin frame (single-label pages): the hatched strip around the design area is
+                part of the page but unavailable for objects — placement clamps to the design area. */}
+            {(mL > 0 || mR > 0 || mT > 0 || mB > 0) && (
+              <div
+                class="page-margin-frame"
+                style={{ width: `${(pageW + mL + mR) * k}px`, height: `${(pageH + mT + mB) * k}px`, left: `${-mL * k}px`, top: `${-mT * k}px` }}
+                aria-hidden="true"
+              />
+            )}
             <div
               ref={hostRef}
               class={`page${tool !== 'select' ? ' placing' : ''}`}
-              style={{ width: `${pageW * k}px`, height: `${pageH * k}px`, '--grid': `${grid * k}px` } as never}
+              style={{ width: `${pageW * k}px`, height: `${pageH * k}px`, '--grid': `${grid * k}px`, boxShadow: (mL > 0 || mR > 0 || mT > 0 || mB > 0) ? 'none' : undefined } as never}
               onPointerDown={onBackgroundDown as never}
               onPointerMove={onMove as never}
               onPointerUp={onUp as never}
@@ -615,8 +624,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                 <rect width="100%" height="100%" fill={bg} />
                 {drawn.map((o) => <g key={o.id} dangerouslySetInnerHTML={{ __html: htmlById.get(o.id) ?? '' }} />)}
               </svg>
-              {/* Corner arrow: this surface is the label being designed; sheet margins/gaps
-                  around it are added at print time and are not part of the design area. */}
+              {/* Corner arrow: this surface is the design area (page minus margins). */}
               <div class="page-origin-arrow" title="Design area — the page size minus its margins" aria-hidden="true" />
               {showGrid && grid * k >= 5 && <div class="grid-overlay" />}
               {drawn.filter((o) => own.has(o.id) && (markupFn ? (htmlById.get(o.id) ?? '') !== '' : isObjectVisible(o, ctx))).map((o) => {
