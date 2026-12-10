@@ -50,15 +50,27 @@ export interface SheetGridMM {
 const len = (v: unknown, unit: Unit) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? toMm(v, unit) : 0);
 const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(1, Math.floor(v)) : 1);
 
-/** One definition of the sheet grid, shared by SVG/PDF/raster and the printer languages. */
+/**
+ * One definition of the sheet grid, shared by SVG/PDF/raster and the printer languages.
+ * Multi-label sheets: page.width/height is the label cell, margins/gaps sit around the
+ * cells on the sheet. Single-label pages (1×1, e.g. a thermal roll): page.width/height is
+ * the whole media size and the margins are *inside* it — the design cell is the page minus
+ * margins, so the printed sheet stays exactly page-sized.
+ */
 export function sheetGrid(page: PageDef, single = false): SheetGridMM {
   const unit = page.unit;
-  const cellW = toMm(page.width, unit), cellH = toMm(page.height, unit);
-  if (single) return { cellW, cellH, cols: 1, rows: 1, gapX: 0, gapY: 0, left: 0, top: 0, right: 0, bottom: 0, width: cellW, height: cellH };
+  const pageW = toMm(page.width, unit), pageH = toMm(page.height, unit);
   const cols = count(page.columns), rows = count(page.rows);
-  const gapX = len(page.gap?.horizontal, unit), gapY = len(page.gap?.vertical, unit);
   const left = len(page.margin?.left, unit), top = len(page.margin?.top, unit);
   const right = len(page.margin?.right, unit), bottom = len(page.margin?.bottom, unit);
+  const oneUp = cols === 1 && rows === 1;
+  const cellW = oneUp ? Math.max(0.01, pageW - left - right) : pageW;
+  const cellH = oneUp ? Math.max(0.01, pageH - top - bottom) : pageH;
+  if (single) return { cellW, cellH, cols: 1, rows: 1, gapX: 0, gapY: 0, left: 0, top: 0, right: 0, bottom: 0, width: cellW, height: cellH };
+  const gapX = len(page.gap?.horizontal, unit), gapY = len(page.gap?.vertical, unit);
+  if (oneUp) {
+    return { cellW, cellH, cols: 1, rows: 1, gapX: 0, gapY: 0, left, top, right, bottom, width: pageW, height: pageH };
+  }
   return {
     cellW, cellH, cols, rows, gapX, gapY, left, top, right, bottom,
     width: left + right + cols * cellW + (cols - 1) * gapX,

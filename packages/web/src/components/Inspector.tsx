@@ -168,7 +168,7 @@ function PagePanel() {
             <NumberField key={side} label={side[0]!.toUpperCase() + side.slice(1)} suffix={p.unit} value={margin[side]} min={0} max={maxDim} onChange={(v) => patchPage({ margin: { ...margin, [side]: v } })} />
           ))}
         </div>
-        <p class="hint">Margins sit outside the label and are added to the printed sheet size; new labels default to 1.3 mm left/right. The canvas shows the label itself — the corner arrow marks its origin.</p>
+        <p class="hint">On single-label pages the margins are inside the page size — the design area is the label size minus margins (sheet size stays the page size); new labels default to 1.3 mm left/right. On multi-label sheets, margins are the sheet edges. The canvas shows the design area — the corner arrow marks its origin.</p>
       </section>
       <section>
         <h3>{t('Printing')}</h3>

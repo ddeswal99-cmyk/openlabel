@@ -128,6 +128,17 @@ export function validateDocument(doc: LabelDocument): string[] {
         if (!(['tear', 'peel', 'cutter', 'partialCut', 'reprint'] as const).every((f) => printer[f] === undefined || typeof printer[f] === 'boolean')) errors.push('page.printer tear/peel/cutter/partialCut/reprint must be booleans');
       }
     }
+    // Single-label pages: margins are inside the page size, so they must leave a design area.
+    {
+      const cols1 = !finite(page.columns) || Math.floor(page.columns as number) <= 1;
+      const rows1 = !finite(page.rows) || Math.floor(page.rows as number) <= 1;
+      if (cols1 && rows1 && isObj(page.margin)) {
+        const margin = page.margin as Record<string, unknown>;
+        const mv = (k: string) => (finite(margin[k]) ? (margin[k] as number) : 0);
+        if (mv('left') + mv('right') >= (page.width as number)) errors.push('page margins must be smaller than the page width');
+        if (mv('top') + mv('bottom') >= (page.height as number)) errors.push('page margins must be smaller than the page height');
+      }
+    }
     if (!errors.length) {
       // Sanity limit: an unbounded page or sheet would rasterise to gigabytes.
       const sheet = sheetGrid(doc.page);

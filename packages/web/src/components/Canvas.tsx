@@ -105,8 +105,16 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
   const quickCancelRef = useRef(false);
   const clipLen = useStore((s) => s.clipboard.length);
 
-  const pageW = mmOf(doc.page.width, doc.page.unit);
-  const pageH = mmOf(doc.page.height, doc.page.unit);
+  // Design surface = label cell. On single-label pages the margins are inside the page
+  // size (sheetGrid semantics), so the surface is page minus margins; on multi-label
+  // sheets the surface is the cell and margins are sheet edges (not shown here).
+  const oneUp = (doc.page.columns ?? 1) <= 1 && (doc.page.rows ?? 1) <= 1;
+  const mL = oneUp ? mmOf(doc.page.margin?.left ?? 0, doc.page.unit) : 0;
+  const mR = oneUp ? mmOf(doc.page.margin?.right ?? 0, doc.page.unit) : 0;
+  const mT = oneUp ? mmOf(doc.page.margin?.top ?? 0, doc.page.unit) : 0;
+  const mB = oneUp ? mmOf(doc.page.margin?.bottom ?? 0, doc.page.unit) : 0;
+  const pageW = Math.max(1, mmOf(doc.page.width, doc.page.unit) - mL - mR);
+  const pageH = Math.max(1, mmOf(doc.page.height, doc.page.unit) - mT - mB);
   const k = zoom * PX_PER_MM; // screen px per mm
   const pageInvert = !!doc.page.invert;
 
@@ -609,7 +617,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
               </svg>
               {/* Corner arrow: this surface is the label being designed; sheet margins/gaps
                   around it are added at print time and are not part of the design area. */}
-              <div class="page-origin-arrow" title="Label you are designing — margins/gaps are outside this area and added at print time" aria-hidden="true" />
+              <div class="page-origin-arrow" title="Design area — the page size minus its margins" aria-hidden="true" />
               {showGrid && grid * k >= 5 && <div class="grid-overlay" />}
               {drawn.filter((o) => own.has(o.id) && (markupFn ? (htmlById.get(o.id) ?? '') !== '' : isObjectVisible(o, ctx))).map((o) => {
                 const sel = selectedSet.has(o.id);

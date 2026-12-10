@@ -1,23 +1,30 @@
-/** New labels default to 1.3 mm left/right page margins (thermal printers rarely print
- * right up to the media edge); margins are added around the label in the printed sheet
- * size and offset every object by the left/top margin. Explicit margins (stock presets,
- * sample label, .btw import) are unaffected. */
+/** Margins on single-label pages are inside the page size: the design cell is the page
+ * minus margins and the printed sheet stays exactly page-sized (a 100 mm label with the
+ * default 1.3 mm side margins prints SIZE 100 mm, objects offset by the margin). On
+ * multi-label sheets margins remain the sheet edges around the cells (unchanged). */
 import { describe, expect, it } from 'vitest';
-import { defaultPage, emptyDocument, sheetSizeMM, toTSPL, type LabelDocument } from '../src/index.js';
+import { defaultPage, emptyDocument, sheetSizeMM, toTSPL, validateDocument, type LabelDocument } from '../src/index.js';
 
-describe('default page margins', () => {
+describe('single-label margins are inside the page size', () => {
   it('defaultPage has 1.3 mm left/right margins and none top/bottom', () => {
     expect(defaultPage().margin).toEqual({ top: 0, right: 1.3, bottom: 0, left: 1.3 });
   });
-  it('a new blank label sheet is label width + 2.6 mm, height unchanged', () => {
-    expect(sheetSizeMM(emptyDocument('x'))).toEqual({ width: 102.6, height: 50 });
+  it('a new blank label sheet is exactly the page size (not page + margins)', () => {
+    expect(sheetSizeMM(emptyDocument('x'))).toEqual({ width: 100, height: 50 });
   });
-  it('objects are offset by the left margin in printer output', () => {
+  it('objects are offset by the left/top margin; SIZE stays the page size', () => {
     const d = emptyDocument('x');
     d.objects = [{ id: 't', type: 'text', text: 'hi', x: 0, y: 0, width: 30, height: 10, unit: 'mm' }] as LabelDocument['objects'];
-    // 1.3 mm at 203 dpi = 10.4 dots -> TEXT starts at x=10 (margin), not x=0
+    // 1.3 mm at 203 dpi = 10.4 dots -> TEXT starts at x=10 (margin). SIZE is the dot-rounded
+    // page: 10 + 778 + 10 dots = 99.8 mm (the unrounded sheet is exactly 100 mm).
+    expect(toTSPL(d)).toContain('SIZE 99.8 mm,50.0 mm');
     expect(toTSPL(d)).toMatch(/^TEXT 10,\d+,/m);
-    // SIZE is derived from the dot-rounded sheet (799 + 10 + 10 dots), so 102.5 mm not 102.6.
-    expect(toTSPL(d)).toContain('SIZE 102.5 mm,50.0 mm');
+  });
+  it('validation rejects margins that consume a single-label page, but not multi-up sheets', () => {
+    const d = emptyDocument('x');
+    d.page = { ...d.page, margin: { top: 0, right: 60, bottom: 0, left: 60 } };
+    expect(validateDocument(d).join()).toMatch(/margins must be smaller than the page width/);
+    const multi = { ...d, page: { ...d.page, columns: 2 } };
+    expect(validateDocument(multi).join()).not.toMatch(/margins must be smaller/);
   });
 });
