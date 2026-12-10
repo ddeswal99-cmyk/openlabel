@@ -88,7 +88,7 @@ export function FormPage({ id }: { id: string }) {
     } catch { return {}; }
   }, []);
 
-  if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in with a token if the server requires one (Library → Server access token).</p></main>;
+  if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in if the server requires it (open the designer home page and use the account button there).</p></main>;
   if (!doc) return <main class="form-page"><p class="hint">Loading…</p></main>;
   if (!form?.fields.length) return <main class="form-page"><h1>{doc.name}</h1><p class="hint">This label has no print form yet. Add fields in the designer (Data → Print-time form).</p></main>;
 

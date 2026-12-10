@@ -7,6 +7,7 @@ import { loadPlugin, startPluginRuntime } from './pluginHooks';
 import { ensureFontFaces } from './fonts';
 import { Icon, IconButton, Modal } from './ui';
 import { Canvas, onSide } from './components/Canvas';
+import { AccountDialog, LoginGate, UsersDialog, initAuth } from './components/Auth';
 import { Inspector, ObjectPanel } from './components/Inspector';
 import { pluginToolId, tools, type ToolId } from './components/tools';
 
@@ -29,10 +30,18 @@ export default function App() {
   const theme = useStore((s) => s.theme);
   const pluginTheme = useStore((s) => s.pluginTheme);
   const themes = useStore((s) => s.plugins.themes);
+  const authState = useStore((s) => s.authState);
+  const account = useStore((s) => s.account);
   const [contribLoaded, setContribLoaded] = useState(false);
+  // Resolve sign-in once at startup; the designer (and plugin contributions) wait for it
+  // so an anonymous visitor sees the sign-in gate instead of a half-loaded designer.
+  useEffect(() => { void initAuth(); }, []);
   // Only a successful load marks contributions as loaded: a failed fetch must not let
   // the theme effect below clear a persisted plugin theme against an empty list.
-  useEffect(() => { void loadPluginContributions().then((ok) => { if (ok) { setContribLoaded(true); startPluginRuntime(useStore.getState().plugins); } }); }, []);
+  useEffect(() => {
+    if (authState !== 'authed' && authState !== 'off') return;
+    void loadPluginContributions().then((ok) => { if (ok) { setContribLoaded(true); startPluginRuntime(useStore.getState().plugins); } });
+  }, [authState]);
   // A plugin theme sets its base (light/dark) plus validated colour tokens as inline CSS variables.
   useEffect(() => {
     // A persisted theme the (now loaded) plugin list no longer has: clear it instead of
@@ -55,6 +64,9 @@ export default function App() {
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form?.[1]]);
+
+  if (authState === 'checking') return <main class="form-page"><p class="hint">Loading…</p></main>;
+  if (authState === 'anon' || (authState === 'authed' && account?.mustChangePassword)) return <LoginGate />;
 
   if (form) {
     // A malformed percent-escape must show the not-found page, not crash the app.
@@ -227,6 +239,8 @@ function Designer() {
       {dialog === 'wizard' && (dialogs ? <dialogs.WizardDialog /> : <DialogLoading title="New label" />)}
       {dialog === 'plugins' && (dialogs ? <dialogs.PluginsDialog /> : <DialogLoading title="Plugins" />)}
       {dialog === 'help' && <HelpDialog />}
+      {dialog === 'account' && <AccountDialog />}
+      {dialog === 'users' && <UsersDialog />}
     </div>
   );
 }
@@ -331,6 +345,9 @@ async function handleImport(file: File, confirmDrop = false) {
 }
 
 function TopBar() {
+  const account = useStore((s) => s.account);
+  const pluginsAllowed = !account || account.role === 'admin' || account.features.plugins !== false;
+  const printingAllowed = !account || account.role === 'admin' || account.features.printing !== false;
   const docName = useStore((s) => s.doc.name);
   const canUndo = useStore((s) => s.history.length > 0);
   const canRedo = useStore((s) => s.future.length > 0);
@@ -387,7 +404,7 @@ function TopBar() {
             <button role="menuitem" onClick={() => { setMenu(null); fileRef.current?.click(); }}><Icon name="upload" size={15} /> {t('Open / import…')} <kbd>.json .btw .xml</kbd></button>
             <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'library' }); }}><Icon name="save" size={15} /> {t('Library…')} <kbd>Ctrl S</kbd></button>
             <button role="menuitem" onClick={() => { setMenu(null); saveJson(s().doc); s().markSaved(); }}><Icon name="download" size={15} /> {t('Download .label.json')}</button>
-            <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'plugins' }); }}><Icon name="layers" size={15} /> {t('Plugins…')}</button>
+            {pluginsAllowed && <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'plugins' }); }}><Icon name="layers" size={15} /> {t('Plugins…')}</button>}
             <hr />
             <span class="menu-label">{t('Templates')}</span>
             {TEMPLATE_LIBRARY.map((tp) => (
@@ -419,6 +436,8 @@ function TopBar() {
         {dirty && <span class="dot" title="Unsaved changes" />}
       </div>
       <div class="spacer" />
+      <button class="btn ghost account-btn" title={account ? `${account.username} · ${account.role} — your account` : 'Your account'} onClick={() => s().set({ dialog: 'account' })}><Icon name="user" size={15} /><span>{account?.username ?? 'Account'}</span></button>
+      {account?.role === 'admin' && <button class="btn ghost" title="Manage users" onClick={() => s().set({ dialog: 'users' })}>Users</button>}
       <IconButton icon="help" label="Keyboard shortcuts (?)" onClick={() => s().set({ dialog: 'help' })} />
       <select class="mini lang" value={uiLang} aria-label={t('Language')} title={t('Language')} onChange={(e) => s().set({ lang: (e.target as HTMLSelectElement).value })}>
         {languages.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
@@ -434,7 +453,7 @@ function TopBar() {
           </div>
         )}
       </div>
-      <button class="btn primary" onClick={() => s().set({ dialog: 'print' })}><Icon name="print" size={15} /> {t('Print')}</button>
+      <button class="btn primary" disabled={!printingAllowed} title={printingAllowed ? undefined : 'Printing is disabled for your account'} onClick={() => s().set({ dialog: 'print' })}><Icon name="print" size={15} /> {t('Print')}</button>
     </header>
   );
 }

@@ -8,6 +8,20 @@ import { repairMargins } from './pageMargins';
 export { repairMargins };
 
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
+
+/** The signed-in account as the server reports it (features gate the UI; the server enforces). */
+export interface AccountUser {
+  id?: string;
+  username: string;
+  displayName?: string;
+  role: string;
+  status?: string;
+  features: Record<string, boolean>;
+  mustChangePassword?: boolean;
+  legacy?: boolean;
+}
+
+export type AuthState = 'checking' | 'anon' | 'authed' | 'off';
 export type Tab = 'design' | 'data' | 'layers';
 
 interface HistoryEntry { doc: LabelDocument; key?: string; at: number }
@@ -28,7 +42,11 @@ interface State {
   future: HistoryEntry[];
   dirty: boolean;
   toasts: Toast[];
-  dialog: null | 'print' | 'library' | 'export' | 'wizard' | 'help' | 'plugins';
+  dialog: null | 'print' | 'library' | 'export' | 'wizard' | 'help' | 'plugins' | 'account' | 'users';
+  /** Signed-in account (null in legacy-token/loopback mode, where `account` stays null but authState is 'off'). */
+  account: AccountUser | null;
+  /** 'checking' until /api/auth/config answers; 'off' when the server has no user accounts. */
+  authState: AuthState;
   /** Declarative plugin content loaded by the server at its last start (stock, templates, phrases, themes). */
   plugins: DeclarativeContributions;
   /** Qualified id of the plugin theme in use, or null for the built-in light/dark theme. */
@@ -63,7 +81,7 @@ interface State {
   select: (ids: string[] | string | null, additive?: boolean) => void;
   undo: () => void;
   redo: () => void;
-  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'pluginTheme' | 'plugins' | 'authVersion'>>) => void;
+  set: (patch: Partial<Pick<State, 'zoom' | 'grid' | 'snap' | 'showGrid' | 'side' | 'theme' | 'tab' | 'dialog' | 'lang' | 'remote' | 'staleRev' | 'editorFor' | 'pluginTheme' | 'plugins' | 'authVersion' | 'account' | 'authState'>>) => void;
   cancelTxn: () => void;
   setRecords: (records: Record<string, unknown>[]) => void;
   setActiveRecord: (i: number) => void;
@@ -104,6 +122,15 @@ export function writeLocal(key: string, value: string): boolean {
 export function removeLocal(key: string): void {
   try { localStorage.removeItem(key); } catch { /* storage disabled */ }
 }
+
+/**
+ * CSRF token for cookie-session requests, held in memory only (a reload re-obtains one
+ * from GET /api/auth/me, which rotates it). Its presence also means "signed in": the
+ * legacy bearer token is then not sent, so a stale one cannot shadow the session.
+ */
+let csrfToken: string | null = null;
+export const setCsrfToken = (t: string | null) => { csrfToken = t; };
+export const getCsrfToken = (): string | null => csrfToken;
 
 /** The API bearer token (trimmed: a paste with surrounding spaces must not 401 forever). */
 export const storedToken = (): string | null => readLocal('openlabel:token')?.trim() || null;
@@ -202,6 +229,8 @@ export const useStore = create<State>((set, get) => {
     lang: readLocal('openlabel:lang') ?? (navigator.language || 'en').slice(0, 2),
     remote: restored.hadAutosave ? restoreRemote(restored.doc.id) : null,
     authVersion: 0,
+    account: null,
+    authState: 'checking',
     staleRev: null,
     clipboard: [],
     editorFor: null,
@@ -467,14 +496,16 @@ export class ApiError extends Error {
 }
 
 /** fetch wrapper for the OpenLabel API (adds the optional bearer token, surfaces errors with their code). */
-export async function api<T = unknown>(path: string, body?: unknown, raw = false): Promise<T> {
-  const token = storedToken();
+export async function api<T = unknown>(path: string, body?: unknown, raw = false, method?: string): Promise<T> {
+  const token = csrfToken ? null : storedToken();
+  const verb = method ?? (body === undefined ? 'GET' : 'POST');
   // Bound every request: a hung server (or a printer that never answers) must surface as an
   // error the user can see, not as a spinner that never ends. Rendering/printing large
   // batches legitimately takes a while, hence the generous ceiling.
   const res = await fetch(path, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    method: verb,
+    credentials: 'same-origin',
+    headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(csrfToken && verb !== 'GET' ? { 'x-csrf-token': csrfToken } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(120_000) : undefined,
   });
