@@ -480,7 +480,7 @@ function TopBar() {
 
   return (
     <header class="topbar">
-      <div class="brand"><span class="brand-mark"><Icon name="logo" size={18} /></span><span class="brand-name">OpenLabel</span></div>
+      <div class="brand"><img class="brand-mark" src="/logo.png" alt="" width={30} height={30} /><span class="brand-name">OpenLabel</span></div>
       <div class="menu-wrap">
         <button class="btn ghost" onPointerDown={(e) => e.stopPropagation()} onClick={() => setMenu(menu === 'file' ? null : 'file')} aria-expanded={menu === 'file'} aria-haspopup="menu"><Icon name="folder" size={15} /> {t('File')}</button>
         {menu === 'file' && (

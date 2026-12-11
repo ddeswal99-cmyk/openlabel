@@ -209,6 +209,7 @@ export function LoginGate() {
   const effectiveMode = signupOff ? 'signin' : mode;
   return (
     <main class="auth-page"><section class="auth-card">
+      <img class="auth-logo" src="/logo.png" alt="OpenLabel" width={56} height={56} />
       <h1>{effectiveMode === 'signin' ? 'Sign in to OpenLabel' : 'Create your account'}</h1>
       {!signupOff && (
         <div class="seg wide" role="group" aria-label="Sign in or create account">

@@ -149,7 +149,7 @@ export function FormPage({ id }: { id: string }) {
 
   return (
     <main class="form-page">
-      <header><Icon name="logo" size={22} /><h1>{doc.name}</h1><span class={`badge ${status}`}>{status}</span></header>
+      <header><img class="brand-mark" src="/logo.png" alt="" width={30} height={30} /><h1>{doc.name}</h1><span class={`badge ${status}`}>{status}</span></header>
       <div class="form-page-body">
         <section>
           <FormFields form={form!} values={values} errors={errors} onChange={(name, v) => { setValues((prev) => ({ ...prev, [name]: v })); setMessage(null); setErrors((prev) => { if (!(name in prev)) return prev; const next = { ...prev }; delete next[name]; return next; }); }} />
