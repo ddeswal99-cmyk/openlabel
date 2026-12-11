@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   MAX_DIMENSION_MM, MAX_GRID, SHAPE_KINDS, SYMBOLOGIES, getObjectType, getSymbol, isBuiltinObjectType, listSymbols, mediaSensing, pluginIdOf, toMm, validateBarcodeData, validateDocument,
   columnSpans, columnWeights, resolveTableCell, rowSpans, rowWeights,
@@ -19,6 +19,15 @@ type DataTabComponent = import('preact').FunctionComponent;
 /** Downscale an oversized picture before embedding it as a data URL. */
 async function embeddableDataUrl(file: File): Promise<string> {
   if (file.size > 20 * 1024 * 1024) throw new Error('Image is larger than 20 MB');
+  if (file.type === 'image/gif' || file.type === 'image/webp') {
+    // Resizing would flatten animation to one frame: keep the original (size-capped above).
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+  }
   const readOriginal = () => new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
@@ -156,7 +165,7 @@ function PagePanel() {
           <Select<Unit> label={t('Units')} value={p.unit} options={[['mm', 'Millimetres'], ['in', 'Inches'], ['pt', 'Points'], ['px', 'Pixels (96 dpi)']]} onChange={(v) => {
             // Same physical label, new unit: convert every page measurement.
             const k = toMm(1, p.unit) / toMm(1, v);
-            const c = (n: number) => +(n * k).toFixed(4);
+            const c = (n: number) => +(n * k).toFixed(6);
             patchPage({
               unit: v, width: c(p.width), height: c(p.height),
               margin: { top: c(margin.top), right: c(margin.right), bottom: c(margin.bottom), left: c(margin.left) },
@@ -276,13 +285,13 @@ export function ObjectPanel({ o }: { o: LabelObject }) {
         </div>
         <TextField label="Name" value={o.name ?? ''} onChange={(v) => up({ name: v })} wide />
         <div class="grid2">
-          <NumberField label="X" suffix={o.unit} value={o.x} onChange={(v) => {
+          <NumberField label="X" suffix={o.unit} min={-10000} max={10000} value={o.x} onChange={(v) => {
             // Moving a line's start moves its absolute end by the same delta.
             const patch: Partial<LabelObject> & { x2?: number; y2?: number } = { x: v };
             if (o.type === 'shape' && o.shape === 'line' && o.x2 !== undefined) patch.x2 = +(o.x2 + v - o.x).toFixed(4);
             up(patch);
           }} />
-          <NumberField label="Y" suffix={o.unit} value={o.y} onChange={(v) => {
+          <NumberField label="Y" suffix={o.unit} min={-10000} max={10000} value={o.y} onChange={(v) => {
             const patch: Partial<LabelObject> & { x2?: number; y2?: number } = { y: v };
             if (o.type === 'shape' && o.shape === 'line' && o.y2 !== undefined) patch.y2 = +(o.y2 + v - o.y).toFixed(4);
             up(patch);
@@ -304,7 +313,7 @@ export function ObjectPanel({ o }: { o: LabelObject }) {
         <Select<Unit> label="Units" value={o.unit} options={[['mm', 'Millimetres'], ['in', 'Inches'], ['pt', 'Points'], ['px', 'Pixels (96 dpi)']]} onChange={(v) => {
           // Same physical object, new unit: convert its geometry (the <Select> is wide below).
           const k = toMm(1, o.unit) / toMm(1, v);
-          const c = (n: number) => +(n * k).toFixed(4);
+          const c = (n: number) => +(n * k).toFixed(6);
           const line = o.type === 'shape' && o.shape === 'line' ? o : null;
           up({
             unit: v, x: c(o.x), y: c(o.y), width: c(o.width), height: c(o.height),
@@ -346,7 +355,7 @@ function TextProps({ o }: { o: TextObject }) {
         <FontPicker value={o.fontFamily ?? 'Arial'} onChange={(v) => up({ fontFamily: v })} />
         <NumberField label="Size" suffix="pt" value={o.fontSize ?? 10} min={2} step={1} onChange={(v) => up({ fontSize: v })} />
         <ColorField label="Colour" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
-        <NumberField label="Line height" value={o.lineHeight ?? 1.2} step={0.1} min={0.5} onChange={(v) => up({ lineHeight: v })} />
+        <NumberField label="Line height" value={o.lineHeight ?? 1.2} step={0.1} min={0.5} max={10} onChange={(v) => up({ lineHeight: v })} />
       </div>
       <div class="seg" role="group" aria-label="Style">
         <button class={o.bold ? 'active' : ''} onClick={() => up({ bold: !o.bold })}><b>B</b></button>
@@ -426,7 +435,7 @@ function ShapeProps({ o }: { o: ShapeObject }) {
         <Select label="Line style" value={o.lineStyle ?? 'solid'} options={[['solid', 'Solid'], ['dash', 'Dashed'], ['dot', 'Dotted'], ['dashdot', 'Dash-dot']]} onChange={(v) => up({ lineStyle: v as ShapeObject['lineStyle'] })} />
         {o.shape !== 'line' && <ColorField label="Fill" value={o.fill} allowNone onChange={(v) => up({ fill: v })} />}
         <ColorField label="Stroke" value={o.stroke ?? '#000000'} allowNone onChange={(v) => up({ stroke: v })} />
-        <NumberField label="Stroke width" suffix="mm" value={o.strokeWidth ?? 0.3} step={0.1} min={0} onChange={(v) => up({ strokeWidth: v })} />
+        <NumberField label="Stroke width" suffix="mm" value={o.strokeWidth ?? 0.3} step={0.1} min={0} max={100} onChange={(v) => up({ strokeWidth: v })} />
         {o.shape === 'rect' && <NumberField label="Corner radius" suffix="mm" value={o.radius ?? 0} step={0.5} min={0} onChange={(v) => up({ radius: v })} />}
       </div>
       {o.shape === 'line' && (
@@ -453,6 +462,7 @@ function ShapeProps({ o }: { o: ShapeObject }) {
 }
 
 function ImageProps({ o }: { o: ImageObject }) {
+  const embedRef = useRef<HTMLInputElement>(null);
   const up = (p: Partial<ImageObject>) => useStore.getState().updateObject(o.id, p);
   const src = o.src ?? '';
   const f = o.filters ?? {};
@@ -462,17 +472,26 @@ function ImageProps({ o }: { o: ImageObject }) {
       <h3>Image</h3>
       {/* An embedded image shows a placeholder, not a fake value: typing into "(embedded image)" used to overwrite the picture. */}
       <TextField label="Source — URL, data URI or {field}" value={src.startsWith('data:') ? '' : src} placeholder={src.startsWith('data:') ? '(embedded image — type a URL or {field} to replace it)' : undefined} onChange={(v) => up({ src: v })} mono wide />
-      <label class="btn file-btn">
+      <button type="button" class="btn file-btn" onClick={() => embedRef.current?.click()}>
         <Icon name="upload" size={15} /> Embed image…
-        <input type="file" accept="image/*" hidden onChange={async (e) => {
-          const input = e.target as HTMLInputElement;
-          const file = input.files?.[0];
-          input.value = '';
-          if (!file) return;
-          try { up({ src: await embeddableDataUrl(file) }); }
-          catch (err) { useStore.getState().toast(`Could not embed ${file.name}: ${(err as Error).message}`, 'error'); }
-        }} />
-      </label>
+      </button>
+      <input ref={embedRef} type="file" accept="image/*" hidden onChange={async (e) => {
+        const input = e.target as HTMLInputElement;
+        const file = input.files?.[0];
+        input.value = '';
+        if (!file) return;
+        try {
+          const src = await embeddableDataUrl(file);
+          await new Promise<void>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error('not a readable image'));
+            img.src = src;
+          });
+          up({ src });
+        }
+        catch (err) { useStore.getState().toast(`Could not embed ${file.name}: ${(err as Error).message}`, 'error'); }
+      }} />
       <div class="grid2">
         <Select label="Fit" value={o.fit ?? 'contain'} options={[['contain', 'Contain'], ['cover', 'Cover'], ['fill', 'Stretch']]} onChange={(v) => up({ fit: v as ImageObject['fit'] })} />
         <NumberField label="Opacity" value={o.opacity ?? 1} step={0.1} min={0} max={1} onChange={(v) => up({ opacity: v })} />
@@ -556,7 +575,7 @@ export function CellFormatPanel({ o, r, c }: { o: TableObject; r: number; c: num
         </div>
       </div>
       <div class="grid2">
-        <NumberField label="Font size" suffix="pt" value={resolved.fontSize} step={1} min={3} onChange={(v) => patchCell({ fontSize: v })} />
+        <NumberField label="Font size" suffix="pt" value={resolved.fontSize} step={1} min={3} max={1000} onChange={(v) => patchCell({ fontSize: v })} />
         <NumberField label="Padding" suffix="mm" value={own.padding ?? o.padding ?? 1} step={0.25} min={0} onChange={(v) => patchCell({ padding: v })} />
         <ColorField label="Text colour" value={resolved.color ?? '#000000'} onChange={(v) => patchCell({ color: v })} />
         <ColorField label="Cell fill" value={resolved.fill} allowNone onChange={(v) => patchCell({ fill: v === 'none' ? undefined : v })} />
@@ -608,7 +627,7 @@ function TableProps({ o }: { o: TableObject }) {
       <div class="grid2">
         <NumberField label="Rows" value={o.rows} step={1} min={1} max={50} onChange={(v) => resize(Math.round(v), o.columns)} />
         <NumberField label="Columns" value={o.columns} step={1} min={1} max={20} onChange={(v) => resize(o.rows, Math.round(v))} />
-        <NumberField label="Font size" suffix="pt" value={o.fontSize ?? 8} step={1} min={3} onChange={(v) => up({ fontSize: v })} />
+        <NumberField label="Font size" suffix="pt" value={o.fontSize ?? 8} step={1} min={3} max={1000} onChange={(v) => up({ fontSize: v })} />
         <NumberField label="Border" suffix="mm" value={o.borderWidth ?? 0.2} step={0.1} min={0} onChange={(v) => up({ borderWidth: v })} />
         <ColorField label="Text" value={o.color ?? '#000000'} onChange={(v) => up({ color: v })} />
         <ColorField label="Border colour" value={o.border} allowNone onChange={(v) => up({ border: v === 'none' ? undefined : v })} />
@@ -768,6 +787,8 @@ let fontListSeq = 0;
 function FontPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   // Unique datalist id per mounted picker (inspector + floating windows can coexist).
   const [listId] = useState(() => `ol-fonts-${++fontListSeq}`);
+  const fontUploadRef = useRef<HTMLInputElement>(null);
+  const fontLocalRef = useRef<HTMLInputElement>(null);
   const [fonts, setFonts] = useState<ServerFont[]>(COMMON_FONTS.map((family) => ({ family, custom: false })));
   useEffect(() => {
     let live = true;
@@ -779,26 +800,26 @@ function FontPicker({ value, onChange }: { value: string; onChange: (v: string) 
     <Field label="Font">
       <div class="color">
         <input list={listId} value={value} onInput={(e) => onChange((e.target as HTMLInputElement).value)} />
-        <label class="icon-btn" title="Upload a .ttf / .otf font to the server (shared with everyone)" style="cursor:pointer">
+        <button type="button" class="icon-btn" title="Upload a .ttf / .otf font to the server (shared with everyone)" aria-label="Upload font to server" onClick={() => fontUploadRef.current?.click()}>
           <Icon name="upload" size={16} />
-          <input type="file" accept=".ttf,.otf,.ttc" hidden onChange={async (e) => {
-            const f = (e.target as HTMLInputElement).files?.[0];
-            (e.target as HTMLInputElement).value = '';
-            if (!f) return;
-            try { onChange(await uploadFont(f)); setFonts(await fetchServerFonts(true)); }
-            catch (err) { useStore.getState().toast(`Font upload failed: ${(err as Error).message}`, 'error'); }
-          }} />
-        </label>
-        <label class="icon-btn" title="Load a font from your computer into this browser only (TTF/OTF/WOFF/WOFF2/TTC)" style="cursor:pointer">
+        </button>
+        <input ref={fontUploadRef} type="file" accept=".ttf,.otf,.ttc" hidden onChange={async (e) => {
+          const f = (e.target as HTMLInputElement).files?.[0];
+          (e.target as HTMLInputElement).value = '';
+          if (!f) return;
+          try { onChange(await uploadFont(f)); setFonts(await fetchServerFonts(true)); }
+          catch (err) { useStore.getState().toast(`Font upload failed: ${(err as Error).message}`, 'error'); }
+        }} />
+        <button type="button" class="icon-btn" title="Load a font from your computer into this browser only (TTF/OTF/WOFF/WOFF2/TTC)" aria-label="Load local font" onClick={() => fontLocalRef.current?.click()}>
           <Icon name="text" size={16} />
-          <input type="file" accept=".ttf,.otf,.ttc,.woff,.woff2,font/*" hidden onChange={async (e) => {
-            const f = (e.target as HTMLInputElement).files?.[0];
-            (e.target as HTMLInputElement).value = '';
-            if (!f) return;
-            try { onChange(await loadLocalFont(f)); }
-            catch (err) { useStore.getState().toast(`Could not load ${f.name}: ${(err as Error).message}`, 'error'); }
-          }} />
-        </label>
+        </button>
+        <input ref={fontLocalRef} type="file" accept=".ttf,.otf,.ttc,.woff,.woff2,font/*" hidden onChange={async (e) => {
+          const f = (e.target as HTMLInputElement).files?.[0];
+          (e.target as HTMLInputElement).value = '';
+          if (!f) return;
+          try { onChange(await loadLocalFont(f)); }
+          catch (err) { useStore.getState().toast(`Could not load ${f.name}: ${(err as Error).message}`, 'error'); }
+        }} />
       </div>
       <datalist id={listId}>{names.map((n) => <option key={n} value={n} />)}</datalist>
     </Field>

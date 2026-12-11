@@ -1,6 +1,6 @@
 /** Integrations: File Drop watcher and TCP/IP socket trigger. Node only. */
 import { createHash } from 'node:crypto';
-import { watch, type FSWatcher } from 'node:fs';
+import { statSync, watch, type FSWatcher } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
@@ -24,19 +24,29 @@ export function watchFileDrop(options: FileDropOptions): FSWatcher {
   const exts = options.extensions?.map((e) => e.toLowerCase());
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const delivered = new Map<string, string>(); // name -> hash of last delivered contents
-  const fail = (path: string, e: unknown) => { try { options.onError?.(path, e instanceof Error ? e : new Error(String(e))); } catch { /* ignore */ } };
+  let closed = false;
+  const fail = (path: string, e: unknown) => {
+    if (closed) return;
+    try { options.onError?.(path, e instanceof Error ? e : new Error(String(e))); } catch { /* ignore */ }
+  };
   const process = async (name: string, path: string, debounceMs: number) => {
     try {
-      // Stability: read only once size+mtime stop changing across a full debounce window,
-      // so a writer that pauses mid-file cannot trigger a partial print.
+      // Stability: the file must be quiet for a full window (at least 1s, spread over
+      // several checks) before it is read: a writer pausing mid-file longer than one
+      // debounce beat must not trigger a partial print.
+      const quietMs = Math.max(debounceMs, 1000);
       let prev = await stat(path);
-      for (let attempt = 0; attempt < 40; attempt++) {
+      let stableSince = Date.now();
+      for (;;) {
+        if (closed) return;
         await sleep(debounceMs);
+        if (closed) return;
         const cur = await stat(path).catch(() => undefined);
         if (!cur) return; // deleted while writing
-        if (cur.size === prev.size && cur.mtimeMs === prev.mtimeMs) break;
-        prev = cur;
-        if (attempt === 39) { fail(path, new Error('file kept changing; not read')); return; }
+        if (cur.size === prev.size && cur.mtimeMs === prev.mtimeMs) {
+          if (Date.now() - stableSince >= quietMs) break;
+        } else { prev = cur; stableSince = Date.now(); }
+        if (Date.now() - stableSince > 30_000) { fail(path, new Error('file kept changing; not read')); return; }
       }
       // Containment: a symlink in the folder must not pull in files from outside it.
       const [rootReal, fileReal] = await Promise.all([realpath(options.directory), realpath(path)]);
@@ -44,39 +54,73 @@ export function watchFileDrop(options: FileDropOptions): FSWatcher {
         fail(path, new Error(`resolves outside the watched directory (${fileReal})`));
         return;
       }
-      const contents = await readFile(path);
-      // Identical rewrites (same name, same bytes) are not delivered twice.
+      const contents = await readFile(fileReal);
+      // Identical rewrites (same name, same bytes) are not delivered twice — but the hash
+      // is only recorded AFTER successful delivery, so a failed print can be retried by
+      // rewriting the same file.
       const hash = createHash('sha256').update(contents).digest('hex');
       if (delivered.get(name) === hash) return;
-      delivered.set(name, hash);
+      if (closed) return;
       await options.onFile(path, contents);
+      delivered.set(name, hash);
     } catch (e) { fail(path, e); }
   };
-  const watcher = watch(options.directory, { persistent: true }, (event, filename) => {
-    if (!filename) return;
-    const name = filename.toString();
-    if (exts && !exts.some((e) => name.toLowerCase().endsWith(e))) return;
-    const path = `${options.directory}/${name}`;
-    // Trailing debounce per file: reset on every event so a burst is read once, when the
-    // writer has stopped touching it (the stability check above then confirms it).
-    const pending = timers.get(name);
-    if (pending) clearTimeout(pending);
-    const debounceMs = options.debounceMs ?? 250;
-    const timer = setTimeout(() => {
-      timers.delete(name);
-      void process(name, path, debounceMs);
-    }, debounceMs);
-    timer.unref?.();
-    timers.set(name, timer);
-  });
-  const originalClose = watcher.close.bind(watcher);
-  watcher.close = () => {
+  let dirKey = '';
+  let watcher: FSWatcher | undefined;
+  const attach = (key: string): void => {
+    dirKey = key;
+    try { watcher?.close(); } catch { /* already gone */ }
+    watcher = undefined;
+    if (!key) return;
+    const w = watch(options.directory, { persistent: true }, (event, filename) => {
+      if (closed || !filename) return;
+      const name = filename.toString();
+      if (exts && !exts.some((e) => name.toLowerCase().endsWith(e))) return;
+      const path = `${options.directory}/${name}`;
+      // Trailing debounce per file: reset on every event so a burst is read once, when the
+      // writer has stopped touching it (the stability check above then confirms it).
+      const pending = timers.get(name);
+      if (pending) clearTimeout(pending);
+      const debounceMs = options.debounceMs ?? 250;
+      const timer = setTimeout(() => {
+        timers.delete(name);
+        if (!closed) void process(name, path, debounceMs);
+      }, debounceMs);
+      timer.unref?.();
+      timers.set(name, timer);
+    });
+    // A deleted/replaced directory can kill the underlying watcher silently; the
+    // identity poll below re-attaches when the directory (re)appears.
+    w.on('error', () => undefined);
+    watcher = w;
+  };
+  const keyOf = (): string => {
+    try { const s = statSync(options.directory); return `${s.dev}:${s.ino}`; } catch { return ''; }
+  };
+  attach(keyOf());
+  if (!watcher) {
+    // Preserve the original failure for a directory that does not exist at start.
+    attach(keyOf());
+    if (!watcher) throw new Error(`watch directory does not exist: ${options.directory}`);
+  }
+  const rewatchTimer = setInterval(() => {
+    if (closed) return;
+    const key = keyOf();
+    if (key !== dirKey) attach(key);
+  }, 500);
+  rewatchTimer.unref?.();
+  const result = watcher;
+  const originalClose = result.close.bind(result);
+  result.close = () => {
+    closed = true;
+    clearInterval(rewatchTimer);
     for (const t of timers.values()) clearTimeout(t);
     timers.clear();
     delivered.clear();
-    originalClose();
+    try { watcher?.close(); } catch { /* already gone */ }
+    try { originalClose(); } catch { /* replaced watcher already closed */ }
   };
-  return watcher;
+  return result;
 }
 
 export interface SocketOptions {
@@ -100,12 +144,17 @@ export async function startSocketTrigger(options: SocketOptions): Promise<Server
     // Lines are handled strictly in arrival order (one at a time): concurrent handling
     // would reorder replies and could mis-pair serials with records.
     let chain: Promise<void> = Promise.resolve();
+    let pending = 0;
     const enqueue = (line: string) => {
+      // Bound the backlog: a sender flooding lines faster than they print must not grow
+      // memory without limit (the connection is dropped past the cap).
+      if (++pending > 1000) { socket.destroy(); return; }
       chain = chain.then(async () => {
         try {
           const reply = await options.onLine(line, socket);
           if (reply && !socket.destroyed) socket.write(`${reply}\n`);
         } catch { /* a failed line must not wedge the connection */ }
+        finally { pending--; }
       });
     };
     socket.on('data', (chunk) => {

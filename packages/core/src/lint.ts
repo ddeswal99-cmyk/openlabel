@@ -10,6 +10,7 @@ import { validateDocument } from './document.js';
 import { conditionError } from './expr.js';
 import { isKnownSymbology, validateBarcodeData } from './symbologies.js';
 import { getSymbol } from './shapes.js';
+import { isSafeColorString } from './colors.js';
 import { isKnownObjectType, pluginIdOf } from './registry.js';
 
 export interface LintIssue { level: 'error' | 'warning'; objectId?: string; where: string; message: string }
@@ -58,6 +59,12 @@ export function lintDocument(doc: LabelDocument): LintResult {
     if (o.type === 'symbol' && typeof o.symbol === 'string' && !o.symbol.includes('{') && !getSymbol(o.symbol)) {
       const plugin = pluginIdOf(o.symbol);
       issues.push({ level: 'warning', objectId: id, where, message: plugin ? `Needs plugin ${plugin} (symbol '${o.symbol}'); it is not printed without it` : `Unknown symbol '${o.symbol}'` });
+    }
+    // Invalid colour strings silently render black in the inspector/printers: warn at lint.
+    const rec = o as unknown as Record<string, unknown>;
+    const colorFields: [string, unknown][] = [['color', rec.color], ['fill', rec.fill], ['stroke', rec.stroke]];
+    for (const [k, v] of colorFields) {
+      if (typeof v === 'string' && v !== 'none' && !isSafeColorString(v)) issues.push({ level: 'warning', objectId: id, where, message: `Invalid ${k} colour '${v}' (renders as black)` });
     }
     if (o.type === 'table' && (!Array.isArray(o.cells) || !o.cells.length)) issues.push({ level: 'warning', objectId: id, where, message: 'Table has no cells' });
   }

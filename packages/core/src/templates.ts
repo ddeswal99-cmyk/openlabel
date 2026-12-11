@@ -200,9 +200,11 @@ export function selectTemplate(
   templates: TemplateDef[] | undefined,
   record: Record<string, unknown>,
   ctx: InterpolateContext = {},
+  side?: string,
 ): TemplateDef | undefined {
   if (!templates?.length) return undefined;
   for (const tpl of templates) {
+    if (side && tpl.objects.length && tpl.objects.every((o) => o.side && o.side !== side)) continue;
     if (!tpl.when || tpl.when.trim() === '') return tpl;
     if (evaluateConditionSafe(tpl.when, { ...ctx, record })) return tpl;
   }
@@ -264,7 +266,7 @@ export function expandBarcodeCaption(o: LabelObject): LabelObject[] {
 
 /** Objects to draw for one record: base objects + selected template, rules applied, filtered by side. */
 export function effectiveObjects(doc: LabelDocument, ctx: InterpolateContext, side?: Side): LabelObject[] {
-  const tpl = selectTemplate(doc.templates, ctx.record ?? {}, ctx);
+  const tpl = selectTemplate(doc.templates, ctx.record ?? {}, ctx, side);
   const objects = mergeTemplateObjects(doc, tpl).map((o) => applyRules(o, ctx)).flatMap(expandBarcodeCaption);
   // An explicit side always filters, even on a page not flagged two-sided: objects
   // assigned to the other side must never leak into this side's render.

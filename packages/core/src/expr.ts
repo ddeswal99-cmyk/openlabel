@@ -11,10 +11,17 @@
  */
 import { interpolate, type InterpolateContext } from './interpolate.js';
 
-type Tok = { t: 'v'; v: string } | { t: 'op'; v: string };
+type Tok = { t: 'v'; v: string; bare?: boolean } | { t: 'op'; v: string };
 
 const OPS = ['==', '!=', '>=', '<=', '&&', '||', '>', '<', '!', '(', ')', '='];
-const WORD_OPS = new Set(['contains', 'startsWith', 'endsWith', 'and', 'or', 'not']);
+const WORD_OPS = new Map<string, string>([
+  ['contains', 'contains'], ['startswith', 'startsWith'], ['endswith', 'endsWith'],
+  ['in', 'in'], ['and', '&&'], ['or', '||'], ['not', '!'],
+]);
+/** Bare words in operator position that look like operators but are not implemented: refuse
+ *  them instead of silently merging them into a truthy literal value. */
+const SUSPECT_OPS = new Set(['is', 'eq', 'ne', 'gt', 'lt', 'ge', 'le', 'equals', 'equal', 'notcontains', 'not-contains', 'like', 'matches', 'between']);
+const UNSUPPORTED_SYMBOL_OPS = new Set(['+', '*', '/', '%']);
 
 function tokenize(src: string, ctx: InterpolateContext): Tok[] {
   const out: Tok[] = [];
@@ -43,16 +50,20 @@ function tokenize(src: string, ctx: InterpolateContext): Tok[] {
     // A character that starts nothing (a lone '&', '|' or '}') would otherwise never be consumed.
     if (j === i) throw new Error(`Unexpected '${c}' in expression: ${src}`);
     const word = src.slice(i, j);
-    if (WORD_OPS.has(word)) {
-      out.push({ t: 'op', v: word === 'and' ? '&&' : word === 'or' ? '||' : word === 'not' ? '!' : word });
-    } else out.push({ t: 'v', v: word });
+    const canonical = WORD_OPS.get(word.toLowerCase());
+    if (canonical !== undefined) {
+      out.push({ t: 'op', v: canonical });
+    } else out.push({ t: 'v', v: word, bare: true });
     i = j;
   }
   // Unquoted multi-word values ("Demo product", "{first} {last}") are one value: join neighbours.
   const merged: Tok[] = [];
   for (const tok of out) {
     const prev = merged[merged.length - 1];
-    if (tok.t === 'v' && prev?.t === 'v') prev.v = `${prev.v} ${tok.v}`; else merged.push({ ...tok });
+    if (tok.t === 'v' && prev?.t === 'v') {
+      if (tok.bare && (SUSPECT_OPS.has(tok.v.toLowerCase()) || UNSUPPORTED_SYMBOL_OPS.has(tok.v))) throw new Error(`Unknown operator '${tok.v}' in expression: ${src}`);
+      prev.v = `${prev.v} ${tok.v}`;
+    } else merged.push({ ...tok });
   }
   return merged;
 }
@@ -76,6 +87,10 @@ function compare(a: string, op: string, b: string): boolean {
     case 'contains': return a.includes(b);
     case 'startsWith': return a.startsWith(b);
     case 'endsWith': return a.endsWith(b);
+    case 'in': {
+      const parts = b.split(',').map((x) => x.trim());
+      return parts.length > 1 ? parts.some((x) => (numeric && !Number.isNaN(Number(x)) ? Number(x) === na : x === a)) : b.includes(a);
+    }
     default: return false;
   }
 }
@@ -108,7 +123,7 @@ export function evaluateCondition(expr: string, ctx: InterpolateContext = {}): b
   const cmp = (): boolean => {
     const a = value();
     const t = peek();
-    if (t?.t === 'op' && ['==', '!=', '>', '<', '>=', '<=', 'contains', 'startsWith', 'endsWith'].includes(t.v)) {
+    if (t?.t === 'op' && ['==', '!=', '>', '<', '>=', '<=', 'contains', 'startsWith', 'endsWith', 'in'].includes(t.v)) {
       p++;
       const b = value();
       return compare(String(a), t.v, String(b));

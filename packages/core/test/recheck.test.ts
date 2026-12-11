@@ -361,7 +361,9 @@ describe('file drop watcher', () => {
       writeFileSync(file, 'sku\nA');
       await new Promise((r) => setTimeout(r, 30));
       appendFileSync(file, '1\n');
-      await new Promise((r) => setTimeout(r, 300));
+      // Stability now requires a >=1s quiet window, so poll instead of a fixed sleep.
+      const deadline = Date.now() + 5000;
+      while (!seen.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
       expect(seen).toEqual(['sku\nA1\n']);
     } finally { watcher.close(); rmSync(dir, { recursive: true, force: true }); }
   });

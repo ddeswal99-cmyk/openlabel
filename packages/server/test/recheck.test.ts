@@ -222,15 +222,14 @@ describe('monitors', () => {
       async (c, rows) => { handled.push({ doc: c.documentId, ids: rows.map((r) => r.id) }); });
     const first = m.start({ id: 'm1', documentId: 'doc-a', keyField: 'id', intervalSec: 30 });
     const second = m.start({ id: 'm1', documentId: 'doc-b', keyField: 'id', intervalSec: 30, printExisting: true });
-    // Polls for one monitor id are serialized: the new generation's first poll waits
-    // (its start returns right away), so only the old fetch is in flight.
+    // Generations isolate by token, not by mutual exclusion: the new generation polls
+    // immediately (a hung old fetch cannot wedge it), and the old fetch's rows are
+    // discarded when they eventually arrive.
     releases[0]!([{ id: 'old' }]);
     await new Promise((r) => setTimeout(r, 20));
     expect(handled).toEqual([]);
-    await second;
-    const manual = m.poll('m1');
     releases[1]!([{ id: 'new' }]);
-    await manual;
+    await second;
     await first;
     expect(handled).toEqual([{ doc: 'doc-b', ids: ['new'] }]);
     m.stopAll();

@@ -9,7 +9,7 @@
  * Drivers load on first use, so an unused connection type costs nothing.
  */
 import { resolve, sep } from 'node:path';
-import { assertSelectOnly, capSelect, sqliteQueryRows, sqliteRun, stripSqlNoise } from '@openlabel/core/node';
+import { assertSelectOnly, capSelect, MAX_SQL_ROWS, sqliteQueryRows, sqliteRun, stripSqlNoise } from '@openlabel/core/node';
 
 /** Every statement is bounded; a runaway query must not hold a pooled connection forever. */
 const STATEMENT_TIMEOUT_MS = 30_000;
@@ -28,6 +28,7 @@ interface Pool {
 }
 
 export class Connections {
+  private closed = false;
   private urls = new Map<string, string>();
   private pools = new Map<string, Pool>();
   private opening = new Map<string, Promise<Pool>>();
@@ -70,7 +71,15 @@ export class Connections {
       const sql = postgres(url, { max: 2, idle_timeout: 20, connect_timeout: 10 });
       pool = {
         run: async (q, p) => { await sql.begin(async (tx) => { await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`); await tx.unsafe(q, p as never[]); }); },
-        read: async (q) => (await sql.begin('read only', async (tx) => { await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`); return [...(await tx.unsafe(q))]; })) as Row[],
+        read: async (q) => {
+          // statement_timeout bounds the server side; the client race bounds the caller
+          // when the TCP connection itself is half-open and the query never arrives.
+          const work = sql.begin('read only', async (tx) => { await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`); return [...(await tx.unsafe(q))]; });
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([work, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`Postgres query timed out after ${STATEMENT_TIMEOUT_MS / 1000}s`)), STATEMENT_TIMEOUT_MS); })]) as Row[];
+          } finally { if (timer) clearTimeout(timer); }
+        },
         close: () => sql.end(),
       };
     } else if (kind === 'mysql') {
@@ -91,14 +100,15 @@ export class Connections {
         },
         read: async (q) => {
           const c = await conn.getConnection();
+          const timer = setTimeout(() => { c.destroy(); }, STATEMENT_TIMEOUT_MS);
           try {
             await c.query('START TRANSACTION READ ONLY');
             try {
               await c.query(`SET SESSION max_execution_time = ${STATEMENT_TIMEOUT_MS}`);
               const [rows] = await c.query(q);
               return Array.isArray(rows) ? (rows as Row[]) : [];
-            } finally { await c.query('ROLLBACK'); }
-          } finally { c.release(); }
+            } finally { try { await c.query('ROLLBACK'); } catch { /* timed out/destroyed */ } }
+          } finally { clearTimeout(timer); c.release(); }
         },
         close: () => conn.end(),
       };
@@ -124,6 +134,10 @@ export class Connections {
         };
       }
     }
+    if (this.closed) {
+      await pool.close().catch(() => undefined);
+      throw new Error('Connections are closed');
+    }
     this.pools.set(key, pool);
     return pool;
   }
@@ -132,7 +146,7 @@ export class Connections {
   async select(name: string, query: string): Promise<Row[]> {
     const kind = kindOf(this.urls.get(name.toLowerCase()) ?? '');
     assertSelectOnly(query, 'SQL source query', kind);
-    return (await this.open(name)).read(capSelect(query));
+    return (await this.open(name)).read(capSelect(query, MAX_SQL_ROWS, kind));
   }
 
   /** Write-back: one INSERT/UPDATE/DELETE with bound parameters (never string-built). */
@@ -144,6 +158,8 @@ export class Connections {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    await Promise.allSettled([...this.opening.values()]);
     await Promise.all([...this.pools.values()].map((p) => p.close().catch(() => undefined)));
     this.pools.clear();
     this.opening.clear();

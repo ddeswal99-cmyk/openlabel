@@ -64,16 +64,16 @@ describe('print password', () => {
 
   it('blocks missing and wrong passwords, allows the right one', async () => {
     const none = await post(app, '/api/print', body());
-    expect(none.statusCode).toBe(401);
+    expect(none.statusCode).toBe(403);
     expect(none.json().code).toBe('PRINT_PASSWORD');
-    expect((await post(app, '/api/print', body({ printPassword: 'nope' }))).statusCode).toBe(401);
+    expect((await post(app, '/api/print', body({ printPassword: 'nope' }))).statusCode).toBe(403);
     expect((await post(app, '/api/print', body({ printPassword: 'open sesame' }))).statusCode).toBe(200);
   });
   it('cannot be bypassed by sending the stored document without its security block', async () => {
     await post(app, '/api/documents', { document: doc });
     const stripped = { ...doc, security: undefined };
     const res = await post(app, '/api/print', { document: stripped, transport: 'file', path: 'x.zpl' });
-    expect(res.statusCode).toBe(401);
+    expect(res.statusCode).toBe(403);
   });
   it('records denied attempts in the audit log', async () => {
     const log = (await app.inject({ url: '/api/audit', ...local })).json() as { action: string }[];

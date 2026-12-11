@@ -282,8 +282,17 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     const area = scrollRef.current?.parentElement?.getBoundingClientRect();
     if (!area) return;
     const w = pageW * PX_PER_MM, h = pageH * PX_PER_MM;
-    st().set({ zoom: clampZoom(Math.min((area.width - 160) / w, (area.height - 160) / h)) });
+    const padX = Math.min(160, area.width * 0.12), padY = Math.min(160, area.height * 0.12);
+    st().set({ zoom: clampZoom(Math.min((area.width - padX) / w, (area.height - padY) / h)) });
   };
+  const autoFitDone = useRef(false);
+  useEffect(() => {
+    if (autoFitDone.current) return;
+    autoFitDone.current = true;
+    const area = scrollRef.current?.parentElement?.getBoundingClientRect();
+    if (area && pageW * PX_PER_MM > area.width) fit();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** Apply a move/resize drag step. Pointermove is coalesced to one store update per frame. */
   const applyDrag = (g: Gesture, p: Pt, mods: Mods) => {
@@ -328,12 +337,28 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       if (guideY !== undefined) snapY = false;
       setGuides({ x: guideX, y: guideY });
       const patches: Record<string, Partial<LabelObject>> = {};
-      for (const [id, start] of Object.entries(g.start)) {
+      const entries = Object.entries(g.start).flatMap(([id, start]) => {
         const o = s.doc.objects.find((x) => x.id === id);
-        if (!o) continue;
-        // Keep at least a sliver of the object on the page so it stays grabbable.
-        const cx = Math.min(pageW - 5, Math.max(-start.w + 5, snapX ? snapV(start.x + dx, mods) : Math.round((start.x + dx) * 100) / 100));
-        const cy = Math.min(pageH - 5, Math.max(-start.h + 5, snapY ? snapV(start.y + dy, mods) : Math.round((start.y + dy) * 100) / 100));
+        return o ? [{ id, start, o }] : [];
+      });
+      // One common delta for the whole group: snap/clamp derived from a single anchor, so
+      // relative offsets survive (per-object snapping would stack objects placed between grid lines).
+      let dxCommon = dx, dyCommon = dy;
+      if (entries.length) {
+        const anchorX = entries.reduce((a, e) => (e.start.x < a.start.x ? e : a));
+        const anchorY = entries.reduce((a, e) => (e.start.y < a.start.y ? e : a));
+        if (snapX) dxCommon = snapV(anchorX.start.x + dx, mods) - anchorX.start.x;
+        if (snapY) dyCommon = snapV(anchorY.start.y + dy, mods) - anchorY.start.y;
+        // Keep the whole group on the page (creation clamps likewise): common-delta bounds
+        // from the extreme objects, so relative offsets survive at the edges too.
+        const dxLo = Math.max(...entries.map((e) => -e.start.x)), dxHi = Math.min(...entries.map((e) => pageW - e.start.w - e.start.x));
+        dxCommon = dxLo <= dxHi ? Math.min(dxHi, Math.max(dxLo, dxCommon)) : dxLo;
+        const dyLo = Math.max(...entries.map((e) => -e.start.y)), dyHi = Math.min(...entries.map((e) => pageH - e.start.h - e.start.y));
+        dyCommon = dyLo <= dyHi ? Math.min(dyHi, Math.max(dyLo, dyCommon)) : dyLo;
+      }
+      for (const { id, start, o } of entries) {
+        const cx = Math.round((start.x + dxCommon) * 100) / 100;
+        const cy = Math.round((start.y + dyCommon) * 100) / 100;
         const patch: Partial<LabelObject> & { x2?: number; y2?: number } = { x: fromMm(cx, o.unit), y: fromMm(cy, o.unit) };
         // A line's endpoint is absolute page geometry: it moves with the box.
         if (o.type === 'shape' && o.shape === 'line') {
@@ -375,6 +400,12 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       else if (handle.includes('e')) lw = Math.max(min, lw);
       if (handle.includes('n')) { lh = Math.max(min, lh); ly = box.y + box.h - lh; }
       else if (handle.includes('s')) lh = Math.max(min, lh);
+      if ((((o.rotation ?? 0) % 360) + 360) % 360 === 0) {
+        if (handle.includes('w')) { lx = Math.max(0, lx); lw = box.x + box.w - lx; if (lw < min) { lw = min; lx = box.x + box.w - lw; } }
+        if (handle.includes('n')) { ly = Math.max(0, ly); lh = box.y + box.h - ly; if (lh < min) { lh = min; ly = box.y + box.h - lh; } }
+        lw = Math.min(lw, Math.max(min, pageW - lx));
+        lh = Math.min(lh, Math.max(min, pageH - ly));
+      }
       const dcx = (lx + lw / 2) - (box.x + box.w / 2);
       const dcy = (ly + lh / 2) - (box.y + box.h / 2);
       const ccx = box.x + box.w / 2 + (dcx * cos - dcy * sin);
@@ -510,6 +541,29 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
     s.updateObjects(patches);
   };
 
+  // Double-clicking the hollow interior of a shape (click-through by design) still
+  // opens its Properties: hit-test the point against hollow boxes (rotation-aware).
+  const onPageDblClick = (e: MouseEvent) => {
+    if ((e.target as HTMLElement | null)?.closest?.('.hit')) return;
+    const p = toPage(e as unknown as PointerEvent);
+    const s = st();
+    for (const o of [...s.doc.objects].reverse()) {
+      if (o.type !== 'shape' || o.shape === 'line' || !o.fill || o.fill === 'none' || o.locked) continue;
+      if (!onSide(o, s.doc, side)) continue;
+      const cx = mmOf(o.x, o.unit) + mmOf(o.width, o.unit) / 2;
+      const cy = mmOf(o.y, o.unit) + mmOf(o.height, o.unit) / 2;
+      const th = (((o.rotation ?? 0) % 360) * Math.PI) / 180;
+      const rx = p.x - cx, ry = p.y - cy;
+      const lx = rx * Math.cos(th) + ry * Math.sin(th);
+      const ly = -rx * Math.sin(th) + ry * Math.cos(th);
+      if (Math.abs(lx) <= mmOf(o.width, o.unit) / 2 && Math.abs(ly) <= mmOf(o.height, o.unit) / 2) {
+        s.select(o.id);
+        s.set({ editorFor: o.id });
+        return;
+      }
+    }
+  };
+
   const onBackgroundDown = (e: PointerEvent) => {
     if (gestureRef.current) return; // a second pointer must not hijack the running gesture
     if (spaceRef.current || e.button === 1) {
@@ -571,9 +625,15 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
       const moved = (g.kind === 'move' || g.kind === 'resize')
         ? Math.abs(end.x - g.x0) > 0.001 || Math.abs(end.y - g.y0) > 0.001
         : dragAppliedRef.current;
-      if (moved || dragAppliedRef.current) applyDrag(g, end, mods); // land exactly where the pointer was released
+      if (g.kind === 'endpoint' && !dragAppliedRef.current) {
+        // Clicking an endpoint handle without dragging must not materialise explicit
+        // endpoints as a phantom undo step: roll the transaction back.
+        s.cancelTxn();
+      } else {
+        if (moved || dragAppliedRef.current) applyDrag(g, end, mods); // land exactly where the pointer was released
+        s.commit();
+      }
       setGuides({});
-      s.commit();
       // A click (no drag) on a table cell selects that cell for the inspector.
       if (g.kind === 'move' && !moved && !dragAppliedRef.current && pendingCellRef.current) {
         s.set({ tableCell: pendingCellRef.current });
@@ -939,6 +999,7 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
               class={`page${tool !== 'select' ? ' placing' : ''}`}
               style={{ width: `${pageW * k}px`, height: `${pageH * k}px`, '--grid': `${grid * k}px`, boxShadow: (mL > 0 || mR > 0 || mT > 0 || mB > 0) ? 'none' : undefined } as never}
               onPointerDown={onBackgroundDown as never}
+              onDblClick={onPageDblClick as never}
               onPointerMove={onMove as never}
               onPointerUp={onUp as never}
               onPointerCancel={onCancel}
@@ -970,6 +1031,15 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                       left: `${db.x * k}px`, top: `${db.y * k}px`,
                       width: `${Math.max(1, db.w) * k}px`, height: `${Math.max(1, db.h) * k}px`,
                       transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
+                    }}
+                    tabIndex={sel || (!selectedSet.size && o.id === drawn[0]?.id) ? 0 : -1}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); st().select(o.id); }
+                      else if (e.key === 'F10' && e.shiftKey) {
+                        e.preventDefault(); e.stopPropagation();
+                        const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                        openObjectMenu({ clientX: r.left + r.width / 2, clientY: r.bottom, preventDefault: () => {}, stopPropagation: () => {}, target: e.currentTarget }, o);
+                      }
                     }}
                     onPointerDown={(e) => onObjectDown(e as unknown as PointerEvent, o)}
                     onContextMenu={(e) => openObjectMenu(e as never, o)}

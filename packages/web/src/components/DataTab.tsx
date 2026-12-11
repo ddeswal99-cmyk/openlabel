@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { defaultValues, validateDocument, validateForm, type DataSource, type FormField, type FormValues } from '@openlabel/core';
 import { api, useStore } from '../store';
 import { Field, Icon, IconButton, Select, TextField } from '../ui';
@@ -60,6 +60,7 @@ function parseCsv(text: string): Record<string, unknown>[] {  const rows: string
 }
 
 export function DataTab() {
+  const loadRef = useRef<HTMLInputElement>(null);
   const doc = useStore((s) => s.doc);
   const records = useStore((s) => s.records);
   const active = useStore((s) => s.activeRecord);
@@ -91,15 +92,17 @@ export function DataTab() {
             ))}
           </div>
         ) : <p class="hint">Type <code>{'{field}'}</code> into any text or barcode and the field appears here.</p>}
-        <label class="btn file-btn">
+        <button type="button" class="btn file-btn" onClick={() => loadRef.current?.click()}>
           <Icon name="upload" size={15} /> Load CSV / JSON…
-          <input type="file" accept=".csv,.txt,.json" hidden onChange={async (e) => {
+        </button>
+        <input ref={loadRef} type="file" accept=".csv,.txt,.json" hidden onChange={async (e) => {
             const input = e.target as HTMLInputElement;
             const file = input.files?.[0];
             // Reset so choosing the same file again fires a change event.
             input.value = '';
             if (!file) return;
             const docIdAtStart = s().doc.id;
+            const recordsAtStart = s().recordsVersion;
             try {
               const text = (await file.text()).replace(/^\uFEFF/, '');
               let rows: Record<string, unknown>[];
@@ -113,6 +116,7 @@ export function DataTab() {
               } else rows = parseCsv(text);
               if (!rows.length) { s().toast(`${file.name} contains no records`, 'error'); return; }
               if (s().doc.id !== docIdAtStart) { s().toast(`Load of ${file.name} discarded: the label changed while it was being read.`, 'error'); return; }
+              if (s().recordsVersion !== recordsAtStart) { s().toast(`Load of ${file.name} discarded: the records changed while the file was being read.`, 'error'); return; }
               // Patch the doc first with the same array, then setRecords: the store recognises
               // the identical array and does not spend a second undo step re-applying it.
               s().patchDoc({ data: { kind: 'inline', name: file.name, records: rows } }, 'data');
@@ -120,7 +124,6 @@ export function DataTab() {
               s().toast(`Loaded ${rows.length} record(s) from ${file.name}`, 'success');
             } catch (err) { s().toast(`Could not read ${file.name}: ${String(err)}`, 'error'); }
           }} />
-        </label>
       </section>
       <DataSourcePanel source={doc.data} />
       <FormPanel />
@@ -228,7 +231,7 @@ function FormPanel() {
       ))}
       {!!formFields.length && (
         <div class="form-run">
-          <FormFields form={{ ...(form ?? {}), fields: formFields }} values={values} errors={errors} onChange={(name, v) => setValues((prev) => { const next = { ...prev, [name]: v }; draftFormValues = { docId: doc.id, values: next }; return next; })} />
+          <FormFields form={{ ...(form ?? {}), fields: formFields }} values={values} errors={errors} onChange={(name, v) => { setValues((prev) => { const next = { ...prev, [name]: v }; draftFormValues = { docId: doc.id, values: next }; return next; }); setErrors((prev) => { if (!(name in prev)) return prev; const next = { ...prev }; delete next[name]; return next; }); }} />
           <button class="btn primary" onClick={() => {
             const errs = validateForm(form!, values);
             setErrors(Object.fromEntries(errs.map((e) => [e.field, e.message])));

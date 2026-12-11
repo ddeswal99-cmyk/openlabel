@@ -373,8 +373,8 @@ describe('audit fixes', () => {
     expect((await call(app, nodl, 'POST', '/api/render', { document: doc, format: 'zpl' })).statusCode).toBe(403);
     expect((await call(app, nodl, 'POST', '/api/render', { document: doc, format: 'svg' })).statusCode).toBe(200);
     const op = await withUser(app, admin, 'oper1', 'operator', {});
-    expect((await call(app, op, 'POST', '/api/render', { documentId: 'pw-doc', format: 'zpl' })).statusCode).toBe(401);
-    expect((await call(app, op, 'POST', '/api/render', { documentId: 'pw-doc', format: 'pdf' })).statusCode).toBe(401);
+    expect((await call(app, op, 'POST', '/api/render', { documentId: 'pw-doc', format: 'zpl' })).statusCode).toBe(403);
+    expect((await call(app, op, 'POST', '/api/render', { documentId: 'pw-doc', format: 'pdf' })).statusCode).toBe(403);
     expect((await call(app, op, 'POST', '/api/render', { documentId: 'pw-doc', format: 'zpl', printPassword: 'pw-123' })).statusCode).toBe(200);
     await app.close();
   });
@@ -471,7 +471,7 @@ describe('server-wide audit fixes', () => {
     expect((await call(app, des, 'POST', '/api/documents', { document: { ...got.document, name: 'Renamed' }, baseRev: got.rev })).statusCode).toBe(200);
     expect((await call(app, admin, 'GET', '/api/documents/prot')).json().document.security.printPassword).toBe(hash);
     // Printing the inline copy with the placeholder still needs the real password.
-    expect((await call(app, des, 'POST', '/api/print', { document: got.document, format: 'zpl', transport: 'download' })).statusCode).toBe(401);
+    expect((await call(app, des, 'POST', '/api/print', { document: got.document, format: 'zpl', transport: 'download' })).statusCode).toBe(403);
     expect((await call(app, des, 'POST', '/api/print', { document: got.document, format: 'zpl', transport: 'download', printPassword: 'pw-123' })).statusCode).toBe(200);
     await app.close();
   });

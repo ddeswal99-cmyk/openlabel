@@ -53,7 +53,10 @@ function pad(value: string, len: number, char = '0', dir = 'left'): string {
   if (cps.length >= width) return value;
   const fillChar = [...String(char || '0')][0] ?? '0';
   const fill = fillChar.repeat(width - cps.length);
-  return dir === 'right' ? value + fill : fill + value;
+  if (dir === 'right') return value + fill;
+  // Zero-padding a negative number keeps the sign first: -5 pad 3 -> -05, not 0-5.
+  if (fillChar === '0' && value.startsWith('-')) return `-${fill}${value.slice(1)}`;
+  return fill + value;
 }
 const cpSlice = (value: string, a: number, b?: number): string => [...value].slice(a, b).join('');
 
@@ -106,8 +109,11 @@ function toBase(n: number, base: number): string {
   return n.toString(b).toUpperCase();
 }
 
-function titleCase(s: string): string {
-  return s.replace(/\w\S*/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+export function titleCase(s: string): string {
+  return s.replace(/[\p{L}\p{N}][^\s]*/gu, (w) => {
+    const cps = [...w];
+    return `${(cps[0] ?? '').toUpperCase()}${cps.slice(1).join('').toLowerCase()}`;
+  });
 }
 
 function evalToken(token: string, ctx: InterpolateContext): string {
@@ -131,11 +137,12 @@ function evalToken(token: string, ctx: InterpolateContext): string {
     const a = parseArgs(t.slice(8, -1));
     const index = ctx.index ?? 0;
     const counterValue = a.key !== undefined ? ownValue(ctx.counters, a.key) : undefined;
-    const numOr = (v: string | undefined, fb: number): number => { const n = Number(v ?? fb); return Number.isFinite(n) ? n : fb; };
-    const start = counterValue !== undefined ? Number(counterValue) : numOr(a.start, 1);
+    const numOr = (v: string | undefined, fb: number): number => { const n = Number(v ?? fb); return Number.isFinite(n) ? Math.trunc(n) : fb; };
+    const counterNum = counterValue !== undefined ? Number(counterValue) : NaN;
+    const start = Number.isFinite(counterNum) ? Math.trunc(counterNum) : numOr(a.start, 1);
     const step = numOr(a.step, 1);
     const base = Number(a.base ?? 10);
-    const n = start + index * step;
+    const n = Math.max(-Number.MAX_SAFE_INTEGER, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(start + index * step)));
     let value = pad(toBase(n, base), Number(a.pad ?? 0), a.padchar ?? '0');
     value = `${a.prefix ?? ''}${value}${a.suffix ?? ''}`;
     return value;
@@ -188,8 +195,8 @@ function evalToken(token: string, ctx: InterpolateContext): string {
         break;
       }
       case 'slice': {
-        const [a, b] = arg.split(',').map(Number);
-        value = cpSlice(value, a, b);
+        const [aS, bS] = arg.split(',');
+        value = cpSlice(value, Number(aS), bS === undefined || bS.trim() === '' ? undefined : Number(bS));
         break;
       }
       case 'left': { const n = Number(arg); value = n > 0 ? cpSlice(value, 0, n) : ''; break; }
@@ -207,7 +214,7 @@ function evalToken(token: string, ctx: InterpolateContext): string {
       }
       case 'format': {
         const n = Number(value);
-        if (!Number.isNaN(n)) value = n.toFixed(clampInt(arg || 2, 0, 100, 2));
+        if (!Number.isNaN(n)) value = n.toFixed(clampInt(arg || 2, 0, 20, 2));
         break;
       }
       case 'json': { try { value = JSON.stringify(source) ?? ''; } catch { value = ''; } break; }
@@ -249,7 +256,11 @@ export function interpolateDeep<T>(value: T, ctx: InterpolateContext = {}, seen:
     if (seen.has(value)) return value;
     seen.add(value);
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = interpolateDeep(v, ctx, seen);
+    for (const [k, v] of Object.entries(value)) {
+      const resolved = interpolateDeep(v, ctx, seen);
+      if (k === '__proto__') Object.defineProperty(out, k, { value: resolved, enumerable: true, writable: true, configurable: true });
+      else out[k] = resolved;
+    }
     seen.delete(value);
     return out as T;
   }

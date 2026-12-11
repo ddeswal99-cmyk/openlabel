@@ -60,6 +60,12 @@ function delimitedRows(text: string, delimiter: string): string[][] {
   return rows;
 }
 
+/** Assign a record field without losing `__proto__` (plain assignment would swallow it). */
+export function setRecordField(rec: RecordData, key: string, value: unknown): void {
+  if (key === '__proto__') Object.defineProperty(rec, key, { value, enumerable: true, writable: true, configurable: true });
+  else rec[key] = value;
+}
+
 export function parseDelimited(text: string, delimiter: string): RecordData[] {
   if (delimiter.length !== 1) throw new Error(`CSV delimiter must be a single character, got ${JSON.stringify(delimiter)}`);
   const rows = delimitedRows(stripBom(text), delimiter);
@@ -73,7 +79,7 @@ export function parseDelimited(text: string, delimiter: string): RecordData[] {
   });
   return rows.slice(1).map((cells) => {
     const rec: RecordData = {};
-    headers.forEach((h, i) => { rec[h] = cells[i] ?? ''; });
+    headers.forEach((h, i) => { setRecordField(rec, h, (cells[i] ?? '').replace(/\0/g, '')); });
     return rec;
   });
 }
@@ -86,7 +92,11 @@ function resolvePathImpl(p: string, baseDir: string, sandbox?: string, deny?: (r
     // reject every in-sandbox path on win32.
     const root = sandbox.replace(/[\\/]+$/, '').replace(/\\/g, '/');
     const parts: string[] = [];
-    for (const seg of (abs ? p : `${root}/${p}`).split(/[\\/]+/)) {
+    for (const rawSeg of (abs ? p : `${root}/${p}`).split(/[\\/]+/)) {
+      // Windows canonicalisation: trailing dots/spaces are stripped per component and
+      // ':stream' is an alternate data stream — canonicalise BEFORE containment/deny
+      // checks so `users.json.` / `.. ` / `logs./x` cannot smuggle past either.
+      const seg = process.platform === 'win32' && !/^[A-Za-z]:$/.test(rawSeg) ? rawSeg.replace(/[. ]+$/, '').split(':')[0]! : rawSeg;
       if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg);
     }
     const full = (root.startsWith('/') ? '/' : '') + parts.join('/');
@@ -136,12 +146,16 @@ function asRecords(v: unknown, what: string): RecordData[] {
 /** Spreadsheet cell → plain record value (formula result, rich-text runs joined, dates as ISO text). */
 function cellValue(v: unknown): unknown {
   if (v === null || v === undefined) return '';
-  if (v instanceof Date) return v.toISOString();
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? '' : v.toISOString();
   if (Array.isArray(v)) return v.map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text: unknown }).text) : '')).join('');
   if (typeof v === 'object') {
     const o = v as Record<string, unknown>;
     if (Array.isArray(o.richText)) return cellValue(o.richText);
-    if ('result' in o) return cellValue(o.result);
+    if ('result' in o) {
+      const r = o.result;
+      if (r && typeof r === 'object' && 'error' in r) return String((r as { error: unknown }).error);
+      return cellValue(r);
+    }
     if ('text' in o && 'hyperlink' in o) return String(o.text);
     return '';
   }
@@ -234,10 +248,17 @@ export function assertSelectOnly(query: string, what = 'SQL source query', diale
     const next = tokens[i + 1] ?? '';
     if (next === '(') continue; // a function call: replace(sku, …) is a read-only string function
     if (prev === '.' || prev === ':') continue; // qualified name / cast: t.update, x::delete are identifiers
+    if (w === 'update' && prevW === 'for') continue; // FOR UPDATE locking read (read-only execution rejects it where configured)
     // Alias / select-list / FROM-JOIN-WHERE-ORDER BY positions name identifiers, not statements.
     if (prev === ',' || SQL_IDENT_PREV.has(prevW)) continue;
-    if (w === 'update' && prevW === 'for') continue; // FOR UPDATE locking read (the DB enforces read-only where configured)
     throw new Error(`${what} must be a SELECT`);
+  }
+  // File/system functions read outside the query's data scope even in a SELECT
+  // (MySQL LOAD_FILE returns DB-server files under READ ONLY; PG pg_read_file family;
+  // setval/nextval mutate sequences). Deny by name when called.
+  const DENIED_FNS = new Set(['load_file', 'load_extension', 'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_stat_file', 'setval', 'nextval', 'pg_terminate_backend', 'pg_cancel_backend']);
+  for (let i = 0; i < tokens.length; i++) {
+    if (DENIED_FNS.has(tokens[i]!.toLowerCase()) && tokens[i + 1] === '(') throw new Error(`${what} must be a SELECT`);
   }
   if (/^with\b/i.test(body)) {
     // The main statement after the CTE definitions must itself be a SELECT.
@@ -285,8 +306,9 @@ function xmlRecords(xml: string): RecordData[] {
   while (pending.length) {
     const n = pending.pop()!;
     if (n.children.length && n.children.every((c) => !c.children.length)) {
-      const rec: RecordData = { ...n.attrs };
-      for (const c of n.children) rec[c.name] = c.text.trim();
+      const rec: RecordData = {};
+      for (const [k, v] of Object.entries(n.attrs)) setRecordField(rec, k, v);
+      for (const c of n.children) setRecordField(rec, c.name, c.text.trim());
       records.push(rec);
       continue;
     }
@@ -295,17 +317,92 @@ function xmlRecords(xml: string): RecordData[] {
   return records;
 }
 
+const readSourceFileBytes = (path: string): Buffer => {
+  const st = (() => { try { return statSync(path); } catch { return undefined; } })();
+  if (st && st.size > MAX_SOURCE_BYTES) throw new Error(`Data file is too large (${st.size} bytes, at most ${MAX_SOURCE_BYTES})`);
+  return readFileSync(path);
+};
+
+/** Decode an XML source by BOM / encoding declaration instead of assuming UTF-8. */
+const decodeXmlBytes = (buf: Buffer): string => {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf);
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf);
+  const head = buf.subarray(0, 512).toString('latin1');
+  const enc = /encoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1]?.toLowerCase();
+  try {
+    if (enc === 'utf-16le' || enc === 'iso-10646-ucs-2' || enc === 'ucs-2') return new TextDecoder('utf-16le').decode(buf);
+    if (enc === 'utf-16be') return new TextDecoder('utf-16be').decode(buf);
+    if (enc && enc !== 'utf-8' && enc !== 'utf8') return new TextDecoder(enc).decode(buf);
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch (e) {
+    throw new Error(`XML data source is not decodable as ${enc ?? 'UTF-8'} (${e instanceof Error ? e.message : String(e)})`);
+  }
+};
+
 const readSourceFile = (path: string): string => {
   const st = (() => { try { return statSync(path); } catch { return undefined; } })();
   if (st && st.size > MAX_SOURCE_BYTES) throw new Error(`Data file is too large (${st.size} bytes, at most ${MAX_SOURCE_BYTES})`);
   return stripBom(readFileSync(path, 'utf8'));
 };
 
-/** Wrap a SELECT so at most `cap` rows come back; a trailing comment is left unwrapped. */
-export function capSelect(query: string, cap = MAX_SQL_ROWS): string {
-  let q = query.trim();
+const stripTrailingSqlComment = (sql: string, dialect: SqlDialect): string => {
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i]!;
+    if (c === "'") {
+      const eString = dialect === 'postgres' && i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !/[\w$]/.test(sql[i - 2] ?? ' ');
+      i++;
+      while (i < sql.length) {
+        if (eString && sql[i] === '\\') { i += 2; continue; }
+        if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue; } i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (c === '"' || c === '`') { i++; while (i < sql.length && sql[i] !== c) i++; i++; continue; }
+    if (c === '$' && dialect === 'postgres') {
+      const m = /^\$[A-Za-z_][A-Za-z_0-9]*\$|^\$\$/.exec(sql.slice(i));
+      if (m) { const end = sql.indexOf(m[0], i + m[0].length); i = end < 0 ? sql.length : end + m[0].length; continue; }
+    }
+    if (c === '-' && sql[i + 1] === '-') {
+      const eol = sql.indexOf('\n', i);
+      const after = eol < 0 ? '' : sql.slice(eol + 1);
+      if (/^[\s;]*$/.test(after)) return sql.slice(0, i);
+      i = eol < 0 ? sql.length : eol + 1;
+      continue;
+    }
+    if (c === '/' && sql[i + 1] === '*') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < sql.length && depth > 0) {
+        if (dialect === 'postgres' && sql[j] === '/' && sql[j + 1] === '*') { depth++; j += 2; }
+        else if (sql[j] === '*' && sql[j + 1] === '/') { depth--; j += 2; }
+        else j++;
+      }
+      if (/^[\s;]*$/.test(sql.slice(j))) return sql.slice(0, i);
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return sql;
+};
+
+/** Wrap a SELECT so at most `cap` rows come back (trailing comments/semicolons stripped first,
+ *  so a trailing comment cannot silently drop the cap). */
+export function capSelect(query: string, cap = MAX_SQL_ROWS, dialect: SqlDialect = 'postgres'): string {
+  let q = stripTrailingSqlComment(query, dialect).trim();
   while (q.endsWith(';')) q = q.slice(0, -1).trimEnd();
-  if (/(^|\s)--[^\n]*$/.test(q) || q.endsWith('*/')) return query;
+  q = stripTrailingSqlComment(q, dialect).trim();
+  while (q.endsWith(';')) q = q.slice(0, -1).trimEnd();
+  // A locking clause cannot live inside the derived table; move it after the LIMIT
+  // (its grammatical home). If the query already has a LIMIT, keep it (and the clause) as-is.
+  const lock = /\s+(FOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)(?:\s+OF\s+[\w\s,."]+?)?(?:\s+NOWAIT|\s+SKIP\s+LOCKED)?|LOCK\s+IN\s+SHARE\s+MODE)\s*$/i.exec(q);
+  if (lock) {
+    const inner = q.slice(0, lock.index).trimEnd();
+    if (/\blimit\b/i.test(stripSqlNoise(inner, dialect))) return query;
+    return `SELECT * FROM (${inner}) LIMIT ${cap} ${lock[1]!.trim()}`;
+  }
   return `SELECT * FROM (${q}) LIMIT ${cap}`;
 }
 
@@ -318,39 +415,89 @@ parentPort.on('message', ([file, query, params, readOnly]) => {
     db = new DatabaseSync(file, { readOnly: !!readOnly });
     if (Array.isArray(params)) { db.prepare(query).run(...params); parentPort.postMessage({ ok: true, rows: [] }); }
     else parentPort.postMessage({ ok: true, rows: db.prepare(query).all() });
-  } catch (e) { parentPort.postMessage({ ok: false, error: e instanceof Error ? e.message : String(e) }); }
+  } catch (e) { parentPort.postMessage({ ok: false, error: e instanceof Error ? e.message : String(e), code: (e && (e.code ?? e.errcode)) ?? undefined }); }
   finally { try { db?.close(); } catch {} }
 });
 `;
 
 /** Run a read-only SQLite query in a worker so a runaway query cannot freeze the event loop. */
-export function sqliteQueryRows(file: string, query: string, timeoutMs = SQLITE_TIMEOUT_MS): Promise<RecordData[]> {
+function runSqliteWorker<T>(file: string, query: string, params: unknown[] | undefined, readOnly: boolean, timeoutMs: number, pick: (m: { rows?: RecordData[] }) => T, what: string): Promise<T> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(SQLITE_WORKER_CODE, { eval: true });
-    const timer = setTimeout(() => { worker.terminate().catch(() => undefined); reject(new Error(`SQLite query timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs);
-    worker.once('message', (m: { ok: boolean; rows?: RecordData[]; error?: string }) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate().catch(() => undefined);
+      reject(new Error(`SQLite ${what} timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    const fail = (e: unknown) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       void worker.terminate().catch(() => undefined);
-      if (m.ok) resolve(m.rows ?? []); else reject(new Error(m.error ?? 'SQLite query failed'));
+      reject(e);
+    };
+    worker.once('message', (m: { ok: boolean; rows?: RecordData[]; error?: string; code?: string | number }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void worker.terminate().catch(() => undefined);
+      if (m.ok) resolve(pick(m));
+      else {
+        const err = new Error(m.error ?? `SQLite ${what} failed`) as Error & { code?: string | number };
+        if (m.code !== undefined) err.code = m.code;
+        reject(err);
+      }
     });
-    worker.once('error', (e) => { clearTimeout(timer); reject(e); });
-    worker.postMessage([file, query, undefined, true]);
+    worker.once('error', fail);
+    try { worker.postMessage([file, query, params, readOnly]); }
+    catch (e) { fail(e); }
   });
+}
+
+export function sqliteQueryRows(file: string, query: string, timeoutMs = SQLITE_TIMEOUT_MS): Promise<RecordData[]> {
+  return runSqliteWorker(file, query, undefined, true, timeoutMs, (m) => m.rows ?? [], 'query');
 }
 
 /** Run one bound write-back statement in a worker (same event-loop protection as reads). */
 export function sqliteRun(file: string, query: string, params: unknown[], timeoutMs = SQLITE_TIMEOUT_MS): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(SQLITE_WORKER_CODE, { eval: true });
-    const timer = setTimeout(() => { worker.terminate().catch(() => undefined); reject(new Error(`SQLite statement timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs);
-    worker.once('message', (m: { ok: boolean; error?: string }) => {
-      clearTimeout(timer);
-      void worker.terminate().catch(() => undefined);
-      if (m.ok) resolve(); else reject(new Error(m.error ?? 'SQLite statement failed'));
-    });
-    worker.once('error', (e) => { clearTimeout(timer); reject(e); });
-    worker.postMessage([file, query, params, false]);
-  });
+  return runSqliteWorker(file, query, params, false, timeoutMs, () => undefined, 'statement');
+}
+
+/** Match a URL against allow-list entries: bare `host` (default port for the scheme),
+ *  `host:port`, `[ipv6][:port]`, or full `scheme://host[:port]`. Hostname-only matching
+ *  would silently permit any port (and http downgrade) on an allow-listed host. */
+export function hostAllowed(entries: readonly string[] | undefined, urlStr: string): boolean {
+  if (!entries?.length) return false;
+  let u: URL;
+  try { u = new URL(urlStr); } catch { return false; }
+  const portOk = (want?: string): boolean => {
+    if (want) return u.port === want;
+    return u.port === '';
+  };
+  for (const raw of entries) {
+    const entry = raw.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry.includes('://')) {
+      try {
+        const e = new URL(entry);
+        if (e.protocol === u.protocol && e.hostname === u.hostname && portOk(e.port || undefined)) return true;
+      } catch { /* ignore malformed entry */ }
+      continue;
+    }
+    let host = entry, port: string | undefined;
+    const bracket = /^\[([^\]]+)\](?::(\d+))?$/.exec(entry);
+    if (bracket) { host = bracket[1]!; port = bracket[2]; }
+    else {
+      const colon = entry.lastIndexOf(':');
+      if (colon > 0 && /^\d+$/.test(entry.slice(colon + 1)) && entry.indexOf(':') === colon) { host = entry.slice(0, colon); port = entry.slice(colon + 1); }
+    }
+    // Bare hostname (no port): any port — operators list internal API hosts by name and
+    // pin scheme/port explicitly via scheme://host:port entries when they want restriction.
+    if (host === u.hostname && (port === undefined || portOk(port))) return true;
+  }
+  return false;
 }
 
 export async function loadRecordsAsync(source: DataSource | undefined, opts: LoadOptions | string = {}): Promise<RecordData[]> {
@@ -372,7 +519,7 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
     }
     case 'xml': {
       if (!source.path) return [{}];
-      return limited(xmlRecords(readSourceFile(resolvePath(source.path, baseDir))));
+      return limited(xmlRecords(decodeXmlBytes(readSourceFileBytes(resolvePath(source.path, baseDir)))));
     }
     case 'xlsx': {
       if (!source.path) return [{}];
@@ -383,14 +530,37 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
       await wb.xlsx.readFile(xlsxPath);
       const ws = source.sheet ? wb.getWorksheet(source.sheet) : wb.worksheets[0];
       if (!ws) throw new Error(`Worksheet not found: ${source.sheet ?? '(first sheet)'}`);
+      const cellVal = (cell: { type?: unknown; value: unknown }): unknown =>
+        cell.type === ExcelJS.ValueType.Error ? String((cell.value as { error?: unknown } | null)?.error ?? 'error') : cellValue(cell.value);
+      // Covered merged cells repeat the master value in eachCell; skip everything but the master.
+      const colNum = (letters: string): number => letters.split('').reduce((a, ch) => a * 26 + (ch.charCodeAt(0) - 64), 0);
+      const covered = new Set<string>();
+      for (const merge of ws.model.merges ?? []) {
+        const m = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(String(merge));
+        if (!m) continue;
+        for (let r = Number(m[2]); r <= Number(m[4]); r++) for (let c = colNum(m[1]!); c <= colNum(m[3]!); c++) {
+          if (r === Number(m[2]) && c === colNum(m[1]!)) continue;
+          covered.add(`${c},${r}`);
+        }
+      }
       const headerRow = ws.getRow(1);
       const headers: string[] = [];
-      headerRow.eachCell((cell, col) => { const hv = cellValue(cell.value); headers[col] = hv === '' ? `col${col}` : String(hv); });
+      const headerSeen = new Map<string, number>();
+      headerRow.eachCell({ includeEmpty: false }, (cell, col) => {
+        if (covered.has(`${col},1`)) { headers[col] = headers[col] ?? `col${col}`; return; }
+        const hv = cellVal(cell);
+        const base = hv === '' || hv === null || hv === undefined ? `col${col}` : String(hv).trim() || `col${col}`;
+        const n = (headerSeen.get(base) ?? 0) + 1; headerSeen.set(base, n);
+        headers[col] = n === 1 ? base : `${base}_${n}`;
+      });
       const out: RecordData[] = [];
       ws.eachRow((row, rn) => {
         if (rn === 1) return;
         const rec: RecordData = {};
-        row.eachCell((cell, col) => { rec[headers[col] ?? `col${col}`] = cellValue(cell.value); });
+        row.eachCell((cell, col) => {
+          if (covered.has(`${col},${rn}`)) return;
+          setRecordField(rec, headers[col] ?? `col${col}`, cellVal(cell));
+        });
         out.push(rec);
       });
       return limited(out);
@@ -402,7 +572,7 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
       if ((globalThis as { Bun?: unknown }).Bun) {
         const { Database } = await import(/* @vite-ignore */ 'bun:sqlite' as string);
         const db = new Database(file, { readonly: true });
-        try { return asRecords(db.query(source.query).all(), 'SQLite source'); } finally { db.close(); }
+        try { return limited(asRecords(db.query(capSelect(source.query, o.limit !== undefined ? o.limit + 1 : MAX_SQL_ROWS, 'sqlite')).all(), 'SQLite source')); } finally { db.close(); }
       }
       const rows = await sqliteQueryRows(file, capSelect(source.query, o.limit !== undefined ? o.limit + 1 : MAX_SQL_ROWS));
       return limited(asRecords(rows, 'SQLite source'));
@@ -426,7 +596,7 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
         for (let hop = 0; ; hop++) {
           let host: string;
           try { host = new URL(url).hostname; } catch { throw new Error(`Invalid REST URL: ${url}`); }
-          if (o.allowHosts && !o.allowHosts.includes(host)) throw new Error(`REST host not allowed: ${host}`);
+          if (!hostAllowed(o.allowHosts, url)) throw new Error(`REST host not allowed: ${host}`);
           const res = await fetch(url, {
             method: source.method ?? 'GET',
             headers: { 'content-type': 'application/json', ...(source.headers ?? {}) },
@@ -500,12 +670,18 @@ export async function recordsForDocument(doc: LabelDocument, opts: LoadOptions |
   // A pre-load limit is only valid without a filter (limiting before filtering would
   // silently drop matching rows past the cut).
   const effective = doc.data?.filter && typeof opts === 'object' && opts.limit !== undefined ? { ...opts, limit: undefined } : opts;
-  let records = await loadRecordsAsync(doc.data, effective);
+  const loaded = await loadRecordsAsync(doc.data, effective);
   const filter = doc.data?.filter;
-  if (filter) {
-    records = records.filter((r) => evaluateCondition(filter, {
-      record: { ...(doc.defaults ?? {}), ...r }, defaults: doc.defaults, variables: doc.variables,
-    }));
-  }
-  return records.map((r) => ({ ...(doc.defaults ?? {}), ...r }));
+  const records: RecordData[] = [];
+  loaded.forEach((r, i) => {
+    try {
+      if (!filter || evaluateCondition(filter, { record: { ...(doc.defaults ?? {}), ...r }, defaults: doc.defaults, variables: doc.variables })) records.push(r);
+    } catch (e) {
+      throw new Error(`Record ${i} failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  });
+  return records.map((r, i) => {
+    try { return { ...(doc.defaults ?? {}), ...r }; }
+    catch (e) { throw new Error(`Record ${i} failed: ${e instanceof Error ? e.message : String(e)}`); }
+  });
 }

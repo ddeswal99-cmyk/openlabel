@@ -134,7 +134,9 @@ export async function loadLocalFont(file: File): Promise<string> {
   if (!family) throw new Error(`Could not read a family name from ${file.name}`);
   const url = URL.createObjectURL(file);
   const face = new FontFace(family, `url(${url})`);
-  const loadedFace = await face.load();
+  let loadedFace: FontFace;
+  try { loadedFace = await face.load(); }
+  catch { URL.revokeObjectURL(url); throw new Error(`Not a readable font file (the browser could not parse ${file.name})`); }
   document.fonts.add(loadedFace);
   const prior = localFaceUrls.get(family);
   if (prior) URL.revokeObjectURL(prior);

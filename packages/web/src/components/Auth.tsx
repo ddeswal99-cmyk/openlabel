@@ -67,8 +67,17 @@ function PluginAllowPicker({ value, plugins, disabled, onChange }: { value: stri
 interface AuthConfig { authEnabled: boolean; signupMode: 'open' | 'approval' | 'off' }
 interface MeResponse { user: AccountUser; csrfToken: string | null }
 
+const resetPluginsFor = async (id: string | undefined): Promise<void> => {
+  try {
+    const m = await import('../plugins');
+    await m.resetPluginRuntimeForIdentity(id);
+  } catch { /* plugin runtime is optional */ }
+};
+
 export async function fetchMe(): Promise<AccountUser> {
   const r = await api<MeResponse>('/api/auth/me');
+  // A different signed-in user must not inherit the previous user's plugin registry.
+  await resetPluginsFor(r.user?.id);
   setCsrfToken(r.csrfToken);
   useStore.getState().set({ account: r.user, authState: 'authed' });
   return r.user;
@@ -98,6 +107,7 @@ export async function signOut(): Promise<void> {
     catch { /* genuinely signed out server-side */ }
   }
   setCsrfToken(null);
+  await resetPluginsFor(undefined);
   // A stored legacy bearer token would silently re-authenticate this browser on the
   // next load (the server accepts it alongside sessions) — signing out clears it too.
   removeLocal('openlabel:token');
@@ -371,6 +381,9 @@ export function UsersDialog() {
       await load();
     } catch (err) {
       setError((err as Error).message);
+      // The inline error sits at the top of a long dialog and is off-screen when the
+      // form is at the bottom: also toast it so the failure is visible where the user is.
+      useStore.getState().toast((err as Error).message, 'error');
     } finally { setBusy(false); }
   };
   const saveSignupMode = async () => {

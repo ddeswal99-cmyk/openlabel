@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { defaultValues, recordFromForm, validateForm, type FormValues, type LabelDocument, type RenderOptions } from '@openlabel/core';
-import { ApiError, api, readLocal, useStore } from '../store';
+import { ApiError, api, printSubmit, readLocal, useStore } from '../store';
 import { download } from '../io';
 import { availableTransports, ensureTransport, isPluginTransportId, normalizeTransportId, transportRender } from '../transports';
 import { Icon, NumberField } from '../ui';
@@ -96,18 +96,19 @@ export function FormPage({ id }: { id: string }) {
     } catch { return {}; }
   }, []);
 
-  if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in if the server requires it (open the designer home page and use the account button there).</p></main>;
+  if (loadError) return <main class="form-page"><h1>Label not found</h1><p class="warn">{loadError}</p><p class="hint">Save the label to the library from the designer first, and sign in if the server requires it (open the designer home page and use the account button there).</p><p><a class="btn" href="/">Open the designer</a></p></main>;
   if (!doc) return <main class="form-page"><p class="hint">Loading…</p></main>;
-  if (!form?.fields.length) return <main class="form-page"><h1>{doc.name}</h1><p class="hint">This label has no print form yet. Add fields in the designer (Data → Print-time form).</p></main>;
+  if (!form?.fields.length) return <main class="form-page"><h1>{doc.name}</h1><p class="hint">This label has no print form yet. Add fields in the designer (Data → Print-time form).</p><p><a class="btn" href="/">Open the designer</a></p></main>;
 
   const print = async () => {
-    if (busy) return;
+    if (busy || printSubmit.inFlight) return;
     const seq = ++printSeq.current;
     const live = () => printSeq.current === seq;
     const errs = validateForm(form!, values);
     setErrors(Object.fromEntries(errs.map((e) => [e.field, e.message])));
     if (errs.length) { setMessage({ ok: false, text: 'Please fix the highlighted fields.' }); return; }
     setBusy(true); setMessage(null);
+    printSubmit.inFlight = true;
     try {
       const transport = printTransport(cfg);
       if (isPluginTransportId(transport)) {
@@ -121,9 +122,21 @@ export function FormPage({ id }: { id: string }) {
         if (live()) setMessage({ ok: true, text: `Printed ${res.labels} label(s) \u2192 ${def.label}: ${res.printer}` });
         return;
       }
+      const backupText = typeof cfg.backup === 'string' ? cfg.backup : '';
+      const parseBackup = (h: string): { host: string; port: number } => {
+        const bracket = /^\[(.+)\](?::(\d+))?$/.exec(h);
+        if (bracket) return { host: bracket[1]!, port: bracket[2] && Number(bracket[2]) >= 1 && Number(bracket[2]) <= 65535 ? Number(bracket[2]) : 9100 };
+        const parts = h.split(':');
+        if (parts.length > 2) return { host: h, port: 9100 };
+        const port = Number(parts[1]);
+        return { host: (parts[0] ?? '').trim(), port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9100 };
+      };
       const job = await api<{ labels: number; target?: string; pluginDrift?: string[]; files?: { name: string; mime: string; data: string }[] }>('/api/print', {
         documentId: id, formValues: values, copies, format: cfg.format ?? 'zpl', dpi: cfg.dpi ?? 203, printPassword: password || undefined,
-        failover: [{ transport, host: cfg.host || undefined, port: cfg.port || undefined, name: cfg.printer || undefined, path: cfg.path || undefined }],
+        failover: [
+          { transport, host: cfg.host || undefined, port: cfg.port || undefined, name: cfg.printer || undefined, path: cfg.path || undefined },
+          ...(transport === 'tcp' && backupText ? backupText.split(',').map((h) => h.trim()).filter(Boolean).map((h) => ({ transport: 'tcp' as const, ...parseBackup(h) })) : []),
+        ],
       });
       for (const f of job.files ?? []) download(new Blob([Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0))], { type: f.mime }), f.name);
       if (live()) setMessage({ ok: true, text: `${job.files ? 'Downloaded' : 'Printed'} ${job.labels} label(s) → ${job.target ?? transport}${job.pluginDrift?.length ? `. Warning — plugins changed since approval: ${job.pluginDrift.join('; ')}` : ''}` });
@@ -131,7 +144,7 @@ export function FormPage({ id }: { id: string }) {
       if (!live()) return;
       if (e instanceof ApiError && e.code === 'PRINT_PASSWORD') { setNeedPassword(true); setMessage({ ok: false, text: password ? 'Wrong print password.' : 'This label needs its print password.' }); }
       else setMessage({ ok: false, text: (e as Error).message });
-    } finally { if (live()) setBusy(false); }
+    } finally { printSubmit.inFlight = false; if (live()) setBusy(false); }
   };
 
   return (
@@ -139,9 +152,9 @@ export function FormPage({ id }: { id: string }) {
       <header><Icon name="logo" size={22} /><h1>{doc.name}</h1><span class={`badge ${status}`}>{status}</span></header>
       <div class="form-page-body">
         <section>
-          <FormFields form={form!} values={values} errors={errors} onChange={(name, v) => { setValues((prev) => ({ ...prev, [name]: v })); setMessage(null); }} />
+          <FormFields form={form!} values={values} errors={errors} onChange={(name, v) => { setValues((prev) => ({ ...prev, [name]: v })); setMessage(null); setErrors((prev) => { if (!(name in prev)) return prev; const next = { ...prev }; delete next[name]; return next; }); }} />
           <NumberField label="Copies" value={copies} step={1} min={1} max={9999} onChange={(v) => setCopies(Math.round(v))} />
-          {needPassword && <label class="field"><span>Print password</span><input type="password" autoComplete="off" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} /></label>}
+          {needPassword && <label class="field"><span>Print password</span><input type="password" autoComplete="off" autoFocus value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void print(); } }} /></label>}
           <button class="btn primary big" disabled={busy} onClick={() => void print()}><Icon name="print" size={18} /> {busy ? 'Printing…' : 'Print'}</button>
           {message && <p class={message.ok ? 'ok-text' : 'warn'} role="status">{message.text}</p>}
           <p class="hint">Printer: {printerLabel(cfg)} ({String(cfg.format ?? 'zpl').toUpperCase()}). Change it in the designer’s Print dialog.</p>

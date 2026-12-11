@@ -63,10 +63,12 @@ function positiveInt(name: string, value: string, max = Number.MAX_SAFE_INTEGER)
   return n;
 }
 
+const cliRestHosts = (): string[] => (process.env.OPENLABEL_REST_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+
 async function recordsFrom(doc: LabelDocument, opts: { record?: string[]; data?: string; all?: boolean }) {
   if (opts.all) {
     const { recordsForDocument } = await nodeCore();
-    const records = await recordsForDocument(doc);
+    const records = await recordsForDocument(doc, { allowHosts: cliRestHosts() });
     if (!records.length) throw new Error('No records: the data source returned nothing or the filter matched no record');
     return records;
   }
@@ -258,7 +260,7 @@ program.command('data <file>')
     const limit = positiveInt('--limit', opts.limit);
     const { recordsForDocument } = await nodeCore();
     const doc = await readDoc(file, opts.password);
-    const records = await recordsForDocument(doc);
+    const records = await recordsForDocument(doc, { allowHosts: cliRestHosts() });
     console.log(`${records.length} record(s)`);
     for (const rec of records.slice(0, limit)) console.log(JSON.stringify(rec));
   });
@@ -499,8 +501,22 @@ plugin.command('keygen')
         throw new Error(`${opts.out}.${suffix} already exists; pick another --out`);
       }
     }
-    writeFileSync(`${opts.out}.key`, k.privateKey, { mode: 0o600, flag: 'wx' });
-    writeFileSync(`${opts.out}.pub`, k.publicKey, { flag: 'wx' });
+    // Write both via temp files + rename, so a failure cannot strand an orphan .key
+    // (which would make every retry with this --out refuse).
+    const keyTmp = `${opts.out}.key.tmp-${process.pid}`;
+    const pubTmp = `${opts.out}.pub.tmp-${process.pid}`;
+    const { renameSync, rmSync } = await import('node:fs');
+    try {
+      writeFileSync(keyTmp, k.privateKey, { mode: 0o600, flag: 'wx' });
+      writeFileSync(pubTmp, k.publicKey, { flag: 'wx' });
+      renameSync(pubTmp, `${opts.out}.pub`);
+      renameSync(keyTmp, `${opts.out}.key`);
+    } catch (e) {
+      try { rmSync(`${opts.out}.pub`, { force: true }); } catch { /* never published */ }
+      try { rmSync(keyTmp, { force: true }); } catch { /* ignore */ }
+      try { rmSync(pubTmp, { force: true }); } catch { /* ignore */ }
+      throw e;
+    }
     console.log(`Key ${k.keyId}: private key ${opts.out}.key (keep it secret), public key ${opts.out}.pub`);
     console.log(`Trust it on a server: File → Plugins… → Policy → Trust key, or: openlabel plugin policy --trust ${opts.out}.pub --name "<name>"`);
   });
@@ -556,14 +572,19 @@ plugin.command('policy')
     for (const [id, allow] of [[opts.allow, true], [opts.disallow, false]] as const) {
       if (!id) continue;
       if (!manager.installedManifest(id)) throw new Error(`Plugin not installed: ${id}`);
-      overrideTargets.push({ id: id!, allow, hash: manager.installedHash(id!) });
+      const hash = manager.installedHash(id!);
+      if (allow && !hash) throw new Error(`Plugin ${id} could not be hashed`);
+      overrideTargets.push({ id: id!, allow, hash });
     }
-    if (changed) { pol.update(patch); audit('plugin-policy', JSON.stringify({ ...patch, approved: approved.join(',') })); }
+    if (opts.untrust && !cur.trustedKeys.some((k) => k.id === opts.untrust)) throw new Error(`No trusted key with id ${opts.untrust}`);
+    // Trust/untrust apply FIRST: addKey validates the PEM and duplicates before writing
+    // anything, so a bad key cannot leave a half-applied policy-switch behind.
     if (opts.trust) {
       const k = pol.addKey(opts.name!, trustText!);
       audit('plugin-key-trusted', `${k.id} (${k.name})`);
     }
     if (opts.untrust) { pol.removeKey(opts.untrust); audit('plugin-key-removed', opts.untrust); }
+    if (changed) { pol.update(patch); audit('plugin-policy', JSON.stringify({ ...patch, approved: approved.join(',') })); }
     for (const { id, allow, hash } of overrideTargets) {
       pol.setOverride(id, hash, allow, 'cli');
       audit(allow ? 'plugin-override-allowed' : 'plugin-override-removed', id);
@@ -731,7 +752,7 @@ program.command('serve')
     // Validate bind settings BEFORE startServer (which seeds the first admin and creates
     // the data dir): bad values must fail cleanly with no side effects. An empty host/port
     // would otherwise silently bind all interfaces / a random port.
-    const port = positiveInt('--port', String(opts.port), 65535);
+    const port = String(opts.port) === '0' ? 0 : positiveInt('--port', String(opts.port), 65535); // 0 = ephemeral (probes/scripts); desktop uses its own path
     const host = typeof opts.host === 'string' ? opts.host.trim() : '';
     if (!host) throw new Error('--host must not be empty');
     const { startServer, LOG_LEVELS } = await import('@openlabel/server');

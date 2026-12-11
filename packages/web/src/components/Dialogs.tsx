@@ -47,7 +47,7 @@ export function WizardDialog() {
   // Built-in presets plus those contributed by plugins (ids qualified as <plugin>:<id>).
   const pluginStock = useStore((st) => st.plugins.stockPresets);
   const allStock = useMemo<StockPreset[]>(() => [...STOCK_PRESETS, ...pluginStock], [pluginStock]);
-  const stock = useMemo(() => allStock.filter((p) => !q || p.label.toLowerCase().includes(q)), [q, allStock]);
+  const stock = useMemo(() => allStock.filter((p) => !q || p.label.toLowerCase().includes(q) || p.group.toLowerCase().includes(q)), [q, allStock]);
   const groups = ['Thermal roll', 'Sheet', 'Tag'] as const;
   const [userTemplates, setUserTemplates] = useState<{ id: string; name: string; description: string }[]>([]);
   useEffect(() => {
@@ -72,6 +72,7 @@ export function WizardDialog() {
 
   const create = async () => {
     if (creating) return;
+    if (s().dirty && !confirm(`Create a new label and discard unsaved changes to “${s().doc.name}”?`)) return;
     const seq = ++createSeq.current;
     setCreating(true);
     try {
@@ -121,6 +122,7 @@ export function WizardDialog() {
                 </div>
               ) : null;
             })}
+            {!stock.length && q && <p class="hint">No stock preset matches “{query}”.</p>}
             <button type="button" role="option" aria-selected={stockId === 'custom'} class={`stock${stockId === 'custom' ? ' active' : ''}`} onClick={() => setStockId('custom')}>{t('Custom size')}</button>
           </div>
           {stockId === 'custom' && (
@@ -295,7 +297,7 @@ export function PrintDialog() {
   };
 
   const submitPluginTransport = async () => {
-    if (busy) return;
+    if (busy || printSubmit.inFlight) return;
     // Claim the job synchronously, BEFORE any await: ensureTransport can take a network
     // round-trip + chunk import, and a second click (or Cancel) in that window must not
     // start a duplicate print or abandon this one mid-flight.
@@ -333,7 +335,7 @@ export function PrintDialog() {
 
   const printDisabled = busy || (active === 'tcp' && !cfg.host) || (!builtins.length && !isPlugin);
   const submit = async (fileMode: 'download' | 'server' = canDownload && (cfg.fileMode !== 'server' || !canServerFile) ? 'download' : 'server') => {
-    if (busy || (active !== 'file' && printDisabled)) return;
+    if (busy || printSubmit.inFlight || (active !== 'file' && printDisabled)) return;
     if (isPlugin) return submitPluginTransport();
     setBusy(true);
     printSubmit.inFlight = true;
@@ -466,6 +468,7 @@ const NEXT: Record<ListedDoc['status'], [action: string, label: string][]> = {
 
 export function LibraryDialog() {
   const s = useStore.getState;
+  const account = useStore((st) => st.account);
   const t = useT();
   const remote = useStore((st) => st.remote);
   const [docs, setDocs] = useState<ListedDoc[] | null>(null);
@@ -495,6 +498,7 @@ export function LibraryDialog() {
     if (saveBusy) return;
     setSaveBusy(true);
     const st = s();
+    const statusBefore = docs?.find((x) => x.id === st.doc.id)?.status;
     try {
       let baseRev = st.remote?.id === st.doc.id ? st.remote.rev : undefined;
       // No known base revision (reloaded/imported document): learn the server's current
@@ -517,7 +521,8 @@ export function LibraryDialog() {
       // revision baseline alone — the next save re-learns the current server rev and
       // conflicts properly instead of overwriting an intervening save.
       setConflict(null);
-      s().toast(`Saved to library (revision ${r.rev})${r.status !== 'draft' ? ` · ${r.status}` : ''}`, 'success');
+      const resetNote = r.status === 'draft' && statusBefore && statusBefore !== 'draft' ? ' · back to Draft — submit again for approval' : '';
+      s().toast(`Saved to library (revision ${r.rev})${r.status !== 'draft' ? ` · ${r.status}` : ''}${resetNote}`, 'success');
       void load();
     } catch (e) {
       const rev = Number(e instanceof ApiError ? e.data?.currentRev : undefined);
@@ -527,6 +532,8 @@ export function LibraryDialog() {
   };
 
   const openDoc = async (d: ListedDoc) => {
+    const st = s();
+    if (st.dirty && !confirm(`Open “${d.name}” and discard unsaved changes to “${st.doc.name}”?`)) return;
     const seq = ++openSeq.current;
     try {
       const stored = await api<{ document: LabelDocument; rev: number }>(`/api/documents/${encodeURIComponent(d.id)}`);
@@ -570,7 +577,7 @@ export function LibraryDialog() {
         try { const r = await api<{ id: string }>('/api/templates', { document: s().doc }); s().toast(`Saved as template ${r.id}`, 'success'); } catch (e) { s().toast((e as Error).message, 'error'); }
         finally { setTemplateBusy(false); }
       }}>Save as template</button>
-      <button class="btn primary" disabled={saveBusy} onClick={() => void save()}><Icon name="save" size={15} /> {t('Save current label')}</button>
+      <button class="btn primary" disabled={saveBusy || account?.role === 'viewer'} title={account?.role === 'viewer' ? 'Designer role required to save' : undefined} onClick={() => void save()}><Icon name="save" size={15} /> {t('Save current label')}</button>
     </>}>
       {conflict !== null && (
         <div class="callout warn-box" role="alert">
@@ -599,9 +606,23 @@ export function LibraryDialog() {
               {open === d.id && (
                 <div class="lib-detail">
                   <div class="btn-row">
-                    {(NEXT[d.status] ?? []).map(([action, label]) => (
-                      <button key={action} class={`btn small${action === 'approve' ? ' primary' : ''}`} onClick={() => { setSigning({ id: d.id, action }); setReason(''); }}>{label}</button>
-                    ))}
+                    {(NEXT[d.status] ?? []).map(([action, label]) => {
+                      const needsAdmin = action === 'approve' || action === 'reject' || action === 'retire';
+                      const disabled = needsAdmin ? account?.role !== 'admin' : account?.role === 'viewer';
+                      const why = needsAdmin ? 'Admin role required' : 'Designer role required';
+                      return <button key={action} class={`btn small${action === 'approve' ? ' primary' : ''}`} disabled={disabled} title={disabled ? why : undefined} onClick={() => { setSigning({ id: d.id, action }); setReason(''); }}>{label}</button>;
+                    })}
+                    {account?.role === 'admin' && docs && (
+                      <button class="btn small danger" onClick={async () => {
+                        if (!confirm(`Delete “${d.name}” permanently? This cannot be undone from the UI.`)) return;
+                        try {
+                          await api(`/api/documents/${encodeURIComponent(d.id)}`, undefined, false, 'DELETE');
+                          s().toast(`Deleted ${d.name}`, 'success');
+                          if (open === d.id) setOpen(null);
+                          void load();
+                        } catch (e) { s().toast(`Delete failed: ${(e as Error).message}`, 'error'); }
+                      }}>Delete</button>
+                    )}
                   </div>
                   {signing?.id === d.id && (
                     <div class="sign-box">

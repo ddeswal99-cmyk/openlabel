@@ -32,8 +32,9 @@ export class Monitors {
   private seen = new Map<string, Set<string>>();
   /** Configs to restart after a server restart (persisted alongside the seen keys). */
   private configs = new Map<string, MonitorConfig>();
-  /** Polls in flight, by monitor id: generations of one monitor never poll concurrently. */
-  private busy = new Set<string>();
+  /** Poll in flight per monitor, keyed by generation (state identity): a replacement
+   *  generation can poll even if its predecessor's fetch is hung forever. */
+  private busy = new Map<string, MonitorState>();
   private readonly configFile: string;
 
   constructor(private file: string, private fetchRows: Fetch, private handle: Handle) {
@@ -42,7 +43,7 @@ export class Monitors {
       try {
         const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
         for (const [id, keys] of Object.entries(saved)) {
-          if (Array.isArray(keys)) this.seen.set(id, new Set(keys.filter((k): k is string => typeof k === 'string')));
+          if (Array.isArray(keys)) this.seen.set(id, new Set(keys.filter((k): k is string => typeof k === 'string').slice(-1_000_000)));
         }
       } catch { /* start fresh */ }
     }
@@ -80,7 +81,16 @@ export class Monitors {
     }
   }
 
+  private persistedSigs = new Map<string, string>();
   private persist(): void {
+    // Skip the write entirely when no seen set changed: an idle monitor with a huge
+    // source would otherwise rewrite its whole seen file (potentially MBs) every poll.
+    let changed = false;
+    for (const [id, keys] of this.seen) {
+      const sig = JSON.stringify([...keys]);
+      if (this.persistedSigs.get(id) !== sig) { this.persistedSigs.set(id, sig); changed = true; }
+    }
+    if (!changed) return;
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     // Full sets (already trimmed against the latest fetch): slicing here is what caused
@@ -92,11 +102,17 @@ export class Monitors {
   /** One poll. Exposed so tests (and a "check now" button) need no timers. */
   async poll(id: string): Promise<number> {
     const st = this.state.get(id);
-    if (!st || this.busy.has(id)) return 0;
-    this.busy.add(id);
+    if (!st || this.busy.get(id) === st) return 0;
+    this.busy.set(id, st);
     const { config } = st;
     try {
-      const rows = await this.fetchRows(config);
+      // Fetch deadline: a hung data load must not wedge this generation forever
+      // (the abandoned fetch is ignored via the generation check below when it settles).
+      const rows = await new Promise<Record<string, unknown>[]>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`monitor ${config.id} poll timed out after 120s`)), 120_000);
+        timer.unref?.();
+        this.fetchRows(config).then((r) => { clearTimeout(timer); resolve(r); }, (e) => { clearTimeout(timer); reject(e); });
+      });
       // Stopped or reconfigured while fetching: this generation must not print or
       // mutate the (possibly new) monitor's seen set.
       if (this.state.get(id) !== st) return 0;
@@ -143,13 +159,14 @@ export class Monitors {
       st.printed += toPrint.length;
       st.seen = keys.size;
       if (!dropped) st.lastError = undefined;
+      if (keys.size > SEEN_LIMIT) st.lastError = `seen set has ${keys.size} keys (source returns more rows than the ${SEEN_LIMIT}-row seen limit; persistence file is growing)`;
       return toPrint.length;
     } catch (e) {
       st.lastError = e instanceof Error ? e.message : String(e);
       return 0;
     } finally {
       st.lastRun = new Date().toISOString();
-      this.busy.delete(id);
+      if (this.busy.get(id) === st) this.busy.delete(id);
     }
   }
 
@@ -189,7 +206,7 @@ export class Monitors {
     for (const id of [...this.timers.keys()]) this.stop(id, false);
     // Drain polls in flight (a print may be running) so shutdown/restart cannot
     // complete against the old store while they finish. Bounded.
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + (Number(process.env.OPENLABEL_SHUTDOWN_DRAIN_MS) || 60_000);
     while (this.busy.size && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
   }
 }

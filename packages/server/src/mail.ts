@@ -26,6 +26,13 @@ export class Mailer {
 
   async send(msg: MailMessage): Promise<void> {
     if (!this.config) throw new Error('Email is not configured (set OPENLABEL_SMTP_URL)');
+    // The recipient is often record-interpolated (automation actions): require exactly one
+    // bare mailbox. A comma list or display-name form would silently add/redirect
+    // recipients and carry the full record body to them.
+    const to = String(msg.to ?? '').trim();
+    if (/[\u0000-\u001f\u007f]/.test(to) || !/^[^\s@<>",;\\]+@[^\s@<>",;\\]+$/.test(to)) throw new Error(`Invalid email recipient: ${JSON.stringify(msg.to).slice(0, 80)}`);
+    if (/[\r\n\u0000-\u001f\u007f]/.test(msg.subject ?? '')) throw new Error('Invalid email subject');
+    msg = { ...msg, to };
     const config = this.config;
     this.transport ??= import('nodemailer').then((n) => (n.default ?? n).createTransport(config.url));
     try {

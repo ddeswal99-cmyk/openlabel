@@ -160,6 +160,8 @@ export function validateDocument(doc: LabelDocument): string[] {
   if (!isObj(page) || !finite(page.width) || !finite(page.height) || !(page.width > 0) || !(page.height > 0)) errors.push('Invalid page size');
   else {
     if (page.unit !== undefined && !['mm', 'in', 'pt', 'px'].includes(page.unit as string)) errors.push('page.unit must be mm, in, pt or px');
+    if (page.rotation !== undefined && page.rotation !== 0) errors.push('page.rotation is not supported (it was silently ignored); rotate objects instead');
+    if (page.orientation !== undefined && page.orientation !== 'portrait') errors.push('page.orientation landscape is not supported (it was silently ignored); swap page width/height instead');
     if (!gridCount(page.columns) || !gridCount(page.rows)) errors.push(`page.columns and page.rows must be whole numbers from 1 to ${MAX_GRID}`);
     for (const [key, fields] of [['margin', ['top', 'right', 'bottom', 'left']], ['gap', ['horizontal', 'vertical']]] as const) {
       const v = page[key];

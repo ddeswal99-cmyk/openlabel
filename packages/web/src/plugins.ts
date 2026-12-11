@@ -68,6 +68,31 @@ export function retryPluginLoad(id: string): Promise<void> {
 }
 
 /** Called once the contributions are known: registers data-only plugins, installs the loader. */
+let runtimeIdentity: string | undefined;
+
+/**
+ * When the signed-in identity changes (or after sign-out), unload every plugin this
+ * session activated: registries are per-user (allow-lists differ), and the previous
+ * user's transports/renderers must not leak into the next user's designer.
+ */
+export async function resetPluginRuntimeForIdentity(identity: string | undefined): Promise<void> {
+  if (identity === undefined) {
+    if (runtimeIdentity === undefined) return;
+    runtimeIdentity = undefined;
+  } else {
+    if (runtimeIdentity === identity) return;
+    runtimeIdentity = identity;
+  }
+  try { await host.unload(); } catch { /* unload errors must not block sign-in */ }
+  loading.clear();
+  pluginLoadErrors.clear();
+  failedAt.clear();
+  pluginRuntimeInitialized = false;
+  pluginRuntimeUnsubscribe?.();
+  pluginRuntimeUnsubscribe = undefined;
+  registryChanged();
+}
+
 let pluginRuntimeInitialized = false;
 let pluginRuntimeUnsubscribe: (() => void) | undefined;
 

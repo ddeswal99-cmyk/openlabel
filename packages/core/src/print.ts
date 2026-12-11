@@ -161,6 +161,13 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
   }
   if (!target.path) throw refused('File transport requires a path');
   let base = target.path;
+  if (process.platform === 'win32') {
+    // Windows strips trailing dots/spaces per component and honours ':stream' ADS:
+    // refuse such segments instead of letting them canonicalise past the root check.
+    for (const seg of target.path.split(/[\\/]+/)) {
+      if (seg && (/[. ]$/.test(seg) || (seg.includes(':') && !/^[A-Za-z]:$/.test(seg)))) throw refused('File path is not allowed');
+    }
+  }
   if (fileRoot) {
     const root = resolve(fileRoot);
     base = resolve(fileRoot, target.path);
@@ -179,7 +186,25 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
     const realTarget = join(realOrSelf(existing), ...rest);
     if (realTarget !== rootReal && !realTarget.startsWith(rootReal + sep)) throw refused('File path is outside the allowed output directory');
   }
-  for (const [i, bytes] of parts.entries()) await writeFile(numbered(base, i, parts.length), bytes);
+  // Serialize writes to the same output path: concurrent jobs to one path would
+  // otherwise clobber each other while both report success.
+  await withFileLock(base, async () => {
+    for (const [i, bytes] of parts.entries()) await writeFile(numbered(base, i, parts.length), bytes);
+  });
+}
+
+const fileWriteLocks = new Map<string, Promise<void>>();
+async function withFileLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = fileWriteLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const cur = prev.then(() => new Promise<void>((r) => { release = r; }));
+  fileWriteLocks.set(key, cur);
+  await prev;
+  try { return await fn(); }
+  finally {
+    release();
+    if (fileWriteLocks.get(key) === cur) fileWriteLocks.delete(key);
+  }
 }
 
 const newJobId = () => globalThis.crypto?.randomUUID?.() ?? `job-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -196,7 +221,9 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   const records = options.records ?? [options.record ?? {}];
   const copies = normalizeCopies(options.copies);
   const now = options.now ?? new Date();
-  const renderOpts = { ...options, copies, now };
+  // A duplex document printed without an explicit side prints its front (never both
+  // sides superimposed; ask for side:'back' for the reverse).
+  const renderOpts = { ...options, copies, now, side: options.side ?? (doc.page.sides === 2 ? 'front' as const : undefined) };
   // Load the plugins the label needs (where the runtime loads them on demand) before checking it.
   await ensurePluginsFor(doc);
   // Unknown object types draw nothing in every format: refuse rather than print an incomplete label.
@@ -243,7 +270,9 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
         documentName: doc.name,
         format,
         transport: target.transport,
-        target: target.host ? `${target.host}:${target.port ?? 9100}` : target.transport === 'download' ? `download${target.path ? `: ${target.path}` : ''}` : target.name ?? target.path,
+        target: target.transport === 'download' ? `download${target.path ? `: ${target.path}` : ''}`
+          : target.transport === 'file' ? (target.path ?? 'file')
+          : target.host ? `${target.host}:${target.port ?? 9100}` : target.name ?? target.path,
         copies: fileImages ? 1 : copies,
         labels: records.length * (fileImages ? 1 : copies),
         records,

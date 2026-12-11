@@ -94,6 +94,18 @@ export function isKnownSymbology(id: unknown): boolean {
 }
 
 /** Validate data for a symbology. Returns an error string or null. */
+export function isbnToEan13(data: string): string | null {
+  const digits = data.replace(/[\s-]/g, '');
+  if (/^\d{13}$/.test(digits)) return digits;
+  if (/^\d{9}[\dXx]$/.test(digits)) {
+    const base = `978${digits.slice(0, 9)}`;
+    let sum = 0;
+    for (let i = 0; i < 12; i++) sum += Number(base[i]) * (i % 2 === 0 ? 1 : 3);
+    return base + String((10 - (sum % 10)) % 10);
+  }
+  return null;
+}
+
 export function validateBarcodeData(symbology: string, data: string): string | null {
   if (typeof symbology !== 'string' || typeof data !== 'string') return 'Unknown symbology or data';
   const s = resolveSymbology(symbology);

@@ -156,7 +156,8 @@ export function isSafeRelativePath(p: unknown, exts?: string[]): p is string {
   if (!isStr(p, 260)) return false;
   if (p.includes('\\') || p.includes('\0') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(p) || p.startsWith('/')) return false;
   const segs = p.replace(/^\.\//, '').split('/');
-  if (segs.some((s) => s === '..' || s === '' || s === '.')) return false;
+  // Trailing dots/spaces and ':' (ADS) canonicalise differently on Windows: refuse them.
+  if (segs.some((s) => s === '..' || s === '' || s === '.' || /[. ]$/.test(s) || s.includes(':'))) return false;
   return !exts || exts.some((e) => p.toLowerCase().endsWith(e));
 }
 
@@ -327,6 +328,12 @@ export function validateManifest(input: unknown): ManifestResult {
       }
     }
   }
+
+  // Total declarative payload bound: contributions are served to every designer's
+  // browser, so one plugin must not be able to ship tens of MB of phrases/templates.
+  try {
+    if (m.contributes && JSON.stringify(m.contributes).length > 5_000_000) errors.push('contributes payload is larger than 5 MB');
+  } catch { errors.push('contributes is not serializable'); }
 
   // A code entry nobody can trigger is almost always a mistake.
   if (runtimes.size && !(Array.isArray(m.activationEvents) && m.activationEvents.length)) {

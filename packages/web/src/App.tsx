@@ -60,7 +60,7 @@ export default function App() {
     return () => { for (const [k] of applied) root.style.removeProperty(k); };
   }, [theme, pluginTheme, themes, contribLoaded]);
   const [FormPage, setFormPage] = useState<FormPageComponent | null>(null);
-  const form = /^#\/form\/(.+)$/.exec(hash);
+  const form = printSubmit.inFlight ? null : /^#\/form\/(.+)$/.exec(hash); // never mount the form (and its second print path) under an in-flight job
 
   useEffect(() => {
     if (!form || FormPage) return;
@@ -71,7 +71,7 @@ export default function App() {
   }, [form?.[1]]);
 
   if (authState === 'checking') return <main class="form-page"><p class="hint">Loading…</p></main>;
-  if (authState === 'anon' || (authState === 'authed' && account?.mustChangePassword)) return <LoginGate />;
+  if (authState === 'anon' || (authState === 'authed' && account?.mustChangePassword)) return <><LoginGate /><Toasts /></>;
 
   if (form) {
     // A malformed percent-escape must show the not-found page, not crash the app.
@@ -182,6 +182,8 @@ function Designer() {
       else if (key === 'delete' || key === 'backspace') { e.preventDefault(); st.removeSelected(); }
       else if (key === 'escape') {
         if (st.txn) { dispatchEvent(new CustomEvent('openlabel:cancel-gesture')); return; }
+        if (st.editorFor) { st.set({ editorFor: null }); return; }
+        if (st.cellFormatOpen) { st.set({ cellFormatOpen: false }); return; }
         st.select(null); setTool('select');
       }
       else if (key.startsWith('arrow') && st.selected.length) {
@@ -189,8 +191,13 @@ function Designer() {
         const step = e.shiftKey ? 5 : e.altKey ? 0.1 : st.grid;
         const dx = key === 'arrowleft' ? -step : key === 'arrowright' ? step : 0;
         const dy = key === 'arrowup' ? -step : key === 'arrowdown' ? step : 0;
+        const pageWmm = toMm(st.doc.page.width, st.doc.page.unit), pageHmm = toMm(st.doc.page.height, st.doc.page.unit);
         const patches = Object.fromEntries(st.doc.objects.filter((o) => st.selected.includes(o.id) && !o.locked)
-          .map((o) => [o.id, { x: +(o.x + dx / toMm(1, o.unit)).toFixed(3), y: +(o.y + dy / toMm(1, o.unit)).toFixed(3) }]));
+          .map((o) => {
+            const nxMm = Math.min(Math.max(0, toMm(o.x, o.unit) + dx), Math.max(0, pageWmm - toMm(o.width, o.unit)));
+            const nyMm = Math.min(Math.max(0, toMm(o.y, o.unit) + dy), Math.max(0, pageHmm - toMm(o.height, o.unit)));
+            return [o.id, { x: +(nxMm / toMm(1, o.unit)).toFixed(4), y: +(nyMm / toMm(1, o.unit)).toFixed(4) }];
+          }));
         st.updateObjects(patches, 'nudge');
       } else if (!mod && (key === '[' || key === ']' || key === '{' || key === '}') && st.selected.length) {
         // Rotate the selection: [ / ] by 15°, with Alt by 1°, with Shift by 45°.
@@ -249,8 +256,8 @@ function Designer() {
       </div>
       <StatusBar />
       <Toasts />
-      <ObjectWindow />
-      <CellFormatWindow />
+      {!dialog && <ObjectWindow />}
+      {!dialog && <CellFormatWindow />}
       {dialog === 'print' && (dialogs ? <dialogs.PrintDialog /> : <DialogLoading title="Print" />)}
       {dialog === 'library' && (dialogs ? <dialogs.LibraryDialog /> : <DialogLoading title="Label library" />)}
       {dialog === 'wizard' && (dialogs ? <dialogs.WizardDialog /> : <DialogLoading title="New label" />)}
@@ -405,7 +412,7 @@ async function handleImport(file: File, confirmDrop = false) {
 function TopBar() {
   const account = useStore((s) => s.account);
   const pluginsAllowed = !account || account.role === 'admin' || account.features.plugins !== false;
-  const printingAllowed = !account || account.role === 'admin' || account.features.printing !== false;
+  const printingAllowed = !account || ((account.role === 'operator' || account.role === 'designer' || account.role === 'admin') && (account.role === 'admin' || account.features.printing !== false));
   const docName = useStore((s) => s.doc.name);
   const canUndo = useStore((s) => s.history.length > 0);
   const canRedo = useStore((s) => s.future.length > 0);
@@ -420,6 +427,7 @@ function TopBar() {
   const fileRef = useRef<HTMLInputElement>(null);
   const [menu, setMenu] = useState<null | 'file' | 'export'>(null);
   const [nameDraft, setNameDraft] = useState<string | null>(null); // committed on blur/Enter, like CommitTextField
+  const nameEscapeRef = useRef(false);
   const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
@@ -446,7 +454,10 @@ function TopBar() {
     const raf = requestAnimationFrame(() => {
       const el = document.querySelector<HTMLElement>('.topbar .menu.right');
       if (!el || innerWidth > 700) return;
-      const overflow = el.getBoundingClientRect().right - (innerWidth - 8);
+      // The menu's `pop` scale animation shrinks its rect mid-flight: derive the
+      // unscaled right edge from the (scale-invariant) centre plus layout width.
+      const r = el.getBoundingClientRect();
+      const overflow = (r.left + r.width / 2 + el.offsetWidth / 2) - (innerWidth - 8);
       if (overflow > 0) el.style.left = `${-overflow}px`;
     });
     return () => cancelAnimationFrame(raf);
@@ -483,7 +494,7 @@ function TopBar() {
             <hr />
             <span class="menu-label">{t('Templates')}</span>
             {TEMPLATE_LIBRARY.map((tp) => (
-              <button key={tp.id} role="menuitem" title={tp.description} onClick={() => { setMenu(null); s().loadTemplate(tp.id); }}>{tp.name}</button>
+              <button key={tp.id} role="menuitem" title={tp.description} onClick={() => { setMenu(null); if (s().dirty && !confirm(`Open the “${tp.name}” template and discard unsaved changes to “${s().doc.name}”?`)) return; s().loadTemplate(tp.id); }}>{tp.name}</button>
             ))}
           </div>
         )}
@@ -503,10 +514,14 @@ function TopBar() {
           onFocus={() => setNameDraft(docName)}
           onInput={(e) => setNameDraft((e.target as HTMLInputElement).value)}
           onBlur={() => {
-            if (nameDraft !== null && nameDraft.trim() && nameDraft !== docName) s().patchDoc({ name: nameDraft }, 'name');
+            if (!nameEscapeRef.current && nameDraft !== null && nameDraft.trim() && nameDraft !== docName) s().patchDoc({ name: nameDraft }, 'name');
+            nameEscapeRef.current = false;
             setNameDraft(null);
           }}
-          onKeyDown={(e) => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur(); }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+            if (e.key === 'Escape') { e.preventDefault(); nameEscapeRef.current = true; setNameDraft(docName); (e.currentTarget as HTMLInputElement).value = docName; (e.currentTarget as HTMLInputElement).blur(); }
+          }}
         />
         {dirty && <span class="dot" title="Unsaved changes" />}
       </div>

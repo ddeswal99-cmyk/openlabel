@@ -4,6 +4,7 @@ import { barcodeErrors, barcodeFits, renderSVG, sheetSizeMM } from './render.js'
 import { bitmapPadDots, printerLanguageGaps, toZPL, toEPL, toTSPL, toTSPL2 } from './printer-languages.js';
 import { defaultFontFamily, labelFontFiles } from './fonts.js';
 import { encodeBMP, encodePBM, encodeTIFF, printerBytes, rotateBitmap1, toBitmap1, type Raster } from './encoders.js';
+import { rowSpans } from './table.js';
 import { bitmapCacheKey, ditherBitmapFor, needsBitmapFor } from './printer-languages.js';
 import { ensurePluginsFor } from './registry.js';
 import { contextFor, effectiveObjects, isObjectVisible } from './templates.js';
@@ -109,9 +110,17 @@ export async function buildBitmaps(doc: LabelDocument, options: RenderOptions = 
     const padDots = bitmapPadDots(o, dpi);
     const mmPerUnit = o.unit === 'in' ? 25.4 : o.unit === 'pt' ? 25.4 / 72 : o.unit === 'px' ? 25.4 / 96 : 1;
     const padU = (padDots * 25.4) / dpi / mmPerUnit;
+    // A repeating table's rows continue below its box (as the canvas draws them): the
+    // solo page must be tall enough to contain them or the bitmap clips the overflow.
+    let extraH = 0;
+    if (o.type === 'table' && o.repeat === 'records' && options.records?.length) {
+      const lastSpan = rowSpans(o).at(-1);
+      const lastH = lastSpan ? (lastSpan[1] - lastSpan[0]) * o.height : 0;
+      extraH = Math.min(options.records.length, o.maxRows ?? 200) * lastH;
+    }
     const solo: LabelDocument = {
       ...doc,
-      page: { ...doc.page, width: o.width + 2 * padU, height: o.height + 2 * padU, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
+      page: { ...doc.page, width: o.width + 2 * padU, height: o.height + extraH + 2 * padU, unit: o.unit, columns: 1, rows: 1, margin: { top: 0, right: 0, bottom: 0, left: 0 }, invert: false, background: '#ffffff' },
       // Canonical black-on-white bitmap: inversion is applied by the printer generators
       // (ZPL ^FR, EPL/TSPL payload polarity), and cardinal rotation by rotating the pixels.
       objects: [{ ...o, x: padU, y: padU, rotation: 0, invert: false, rules: undefined } as typeof o],

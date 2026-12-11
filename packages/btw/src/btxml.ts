@@ -37,9 +37,20 @@ function parse(xml: string): Document {
   return parsed as unknown as Document;
 }
 
+const setField = (rec: Record<string, string>, key: string, value: string): void => {
+  if (key === '__proto__') Object.defineProperty(rec, key, { value, enumerable: true, writable: true, configurable: true });
+  else rec[key] = value;
+};
+const dedupeField = (rec: Record<string, string>, key: string, value: string): void => {
+  let name = key;
+  for (let n = 2; Object.prototype.hasOwnProperty.call(rec, name); n++) name = `${key}_${n}`;
+  setField(rec, name, value);
+};
+
 export function parseBTXML(xml: string): BtxmlJob {
   const doc = parse(xml);
   const root = doc.documentElement;
+  if (!root || root.tagName.toLowerCase() !== 'xmlscript') throw new Error(`Not a BTXML file: root element is <${root?.tagName ?? '?'}>, expected <XMLScript>`);
   const job: BtxmlJob = {
     version: root.getAttribute('Version') ?? '2.0',
     id: root.getAttribute('ID') ?? undefined,
@@ -47,7 +58,7 @@ export function parseBTXML(xml: string): BtxmlJob {
     copies: 1,
   };
   const command = children(root).find((c) => c.tagName.toLowerCase() === 'command');
-  if (!command) return job;
+  if (!command) throw new Error('Not a BTXML file: missing <Command>');
   job.command = command.getAttribute('Name') ?? undefined;
   const print = children(command).find((c) => c.tagName.toLowerCase() === 'print');
   if (!print) return job;
@@ -56,15 +67,16 @@ export function parseBTXML(xml: string): BtxmlJob {
   const named: Record<string, string> = {};
   for (const el of children(print).filter((c) => c.tagName.toLowerCase() === 'namedsubstring')) {
     const name = el.getAttribute('Name') ?? '';
-    if (name) named[name] = text(el, 'Value') ?? el.textContent?.trim() ?? '';
+    if (name) dedupeField(named, name, text(el, 'Value') ?? el.textContent?.trim() ?? '');
   }
   const recordSet = children(print).find((c) => c.tagName.toLowerCase() === 'recordset');
   if (recordSet) {
     const rows = children(recordSet).filter((c) => c.tagName.toLowerCase() === 'record');
+    if (rows.length > 100_001) throw new Error(`BTXML has too many records (${rows.length}; at most 100001)`);
     job.records = rows.length
       ? rows.map((row) => {
         const rec: Record<string, string> = {};
-        for (const f of children(row)) rec[f.tagName] = f.textContent?.trim() ?? '';
+        for (const f of children(row)) dedupeField(rec, f.tagName, f.textContent?.trim() ?? '');
         return { ...named, ...rec };
       })
       : [{ ...named }];

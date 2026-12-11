@@ -155,3 +155,141 @@ describe('recheck fixes: monitors', () => {
     await monitors2.stopAll();
   });
 });
+
+describe('deep recheck 2: store sharing and sync', () => {
+  it('putSynced refuses to roll back a newer local document', async () => {
+    const { DocumentStore: DS } = await import('../src/store.js');
+    const dir = tmp();
+    const store = new DS(dir);
+    const v1 = store.put({ ...sampleLabel(), id: 'sync-doc', name: 'V1' });
+    const v2 = store.put({ ...sampleLabel(), id: 'sync-doc', name: 'V2' });
+    expect(store.putSynced(v1)).toBe(false);
+    expect(store.get('sync-doc')?.document.name).toBe('V2');
+    expect(store.putSynced(v2)).toBe(false); // equal rev: idempotent no-op
+  });
+  it('two stores sharing a data dir see and delete each other\'s documents; tombstones merge', async () => {
+    const { DocumentStore: DS } = await import('../src/store.js');
+    const { readFileSync } = await import('node:fs');
+    const dir = tmp();
+    const a = new DS(dir);
+    const b = new DS(dir);
+    a.put({ ...sampleLabel(), id: 'shared-1', name: 'One' });
+    a.put({ ...sampleLabel(), id: 'shared-2', name: 'Two' });
+    expect(b.list().map((d) => d.id).sort()).toEqual(['shared-1', 'shared-2']);
+    expect(b.delete('shared-1')).toBe(true);
+    expect(a.delete('shared-2')).toBe(true);
+    const tomb = JSON.parse(readFileSync(join(dir, 'deleted.json'), 'utf8')) as Record<string, string>;
+    expect(Object.keys(tomb).sort()).toEqual(['shared-1', 'shared-2']);
+  });
+  it('an external counter reset is honoured on the next reserve', async () => {
+    const { DocumentStore: DS } = await import('../src/store.js');
+    const { writeFileSync: wf } = await import('node:fs');
+    const dir = tmp();
+    const store = new DS(dir);
+    expect(store.counters.reserve('doc:reset', 0, 1, 15)).toBe(0);
+    expect(store.counters.get('doc:reset')).toBe(15);
+    wf(join(dir, 'counters.json'), JSON.stringify({ 'doc:reset': 0 }));
+    expect(store.counters.reserve('doc:reset', 0, 1, 1)).toBe(0);
+  });
+});
+
+describe('deep recheck 2: monitors', () => {
+  it('a hung poll does not wedge the next generation', async () => {
+    const dir = tmp();
+    let mode: 'empty' | 'hang' | 'rows' = 'empty';
+    let handled = 0;
+    const monitors = new Monitors(join(dir, 'monitors.json'),
+      async () => mode === 'hang' ? new Promise<Record<string, unknown>[]>(() => undefined) : mode === 'rows' ? [{ id: 'r1' }] : [],
+      async () => { handled++; });
+    await monitors.start({ id: 'm', documentId: 'd', keyField: 'id', intervalSec: 30, printExisting: true });
+    mode = 'hang';
+    void monitors.poll('m'); // never settles (until its 120s deadline, unref'd)
+    mode = 'rows';
+    const state = await monitors.start({ id: 'm', documentId: 'd', keyField: 'id', intervalSec: 30, printExisting: true });
+    expect(state.printed).toBe(1);
+    expect(handled).toBe(1);
+    await monitors.stopAll();
+  });
+});
+
+describe('deep recheck 2: HTTP hardening', () => {
+  it('plugin-assets accepts bearer credentials, not only cookies', async () => {
+    const app = buildServer({ dataDir: tmp(), auth: true, adminPassword: ADMIN_PW, tokens: { 'legacy-token-123': 'admin' }, restart: () => undefined });
+    expect((await app.inject({ method: 'GET', url: '/plugin-assets/x/y.js' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'GET', url: '/plugin-assets/x/y.js', headers: { authorization: 'Bearer legacy-token-123' } })).statusCode).toBe(404);
+    const admin = await login(app, 'admin', ADMIN_PW);
+    expect((await app.inject({ method: 'GET', url: '/plugin-assets/x/y.js', headers: { authorization: `Bearer ${admin.cookie}` } })).statusCode).toBe(404);
+    await app.close();
+  });
+  it('loopback Origin check canonicalizes default ports and falls back to Referer', async () => {
+    const app = buildServer({ dataDir: tmp(), auth: false, restart: () => undefined });
+    const same = await app.inject({ method: 'POST', url: '/api/server/restart', payload: {}, headers: { origin: 'https://127.0.0.1', host: '127.0.0.1:443' } });
+    expect(same.statusCode).toBe(200); // passed the canonicalized origin check
+    const crossRef = await app.inject({ method: 'POST', url: '/api/server/restart', payload: {}, headers: { referer: 'https://evil.example/x', host: '127.0.0.1:3000' } });
+    expect(crossRef.statusCode).toBe(403);
+    await app.close();
+  });
+  it('contributions carry an ETag and answer 304', async () => {
+    const app = server();
+    const admin = await login(app, 'admin', ADMIN_PW);
+    const first = await call(app, admin, 'GET', '/api/plugins/contributions');
+    expect(first.statusCode).toBe(200);
+    const etag = first.headers.etag as string;
+    expect(etag).toBeTruthy();
+    const second = await app.inject({ method: 'GET', url: '/api/plugins/contributions', headers: { cookie: `openlabel_session=${admin.cookie}`, 'if-none-match': etag } });
+    expect(second.statusCode).toBe(304);
+    await app.close();
+  });
+  it('mail refuses multi-recipient and control-character recipients', async () => {
+    const { Mailer } = await import('../src/mail.js');
+    const mailer = new Mailer({ url: 'smtp://127.0.0.1:9', from: 'a@b.example' });
+    await expect(mailer.send({ to: 'a@example.com, evil@attacker.example', subject: 'x', text: 'y' })).rejects.toThrow(/Invalid email recipient/);
+    await expect(mailer.send({ to: 'a@example.com\r\nBcc: evil@attacker.example', subject: 'x', text: 'y' })).rejects.toThrow(/Invalid email recipient/);
+    await expect(mailer.send({ to: 'a@example.com', subject: 'x\r\nBcc: evil@attacker.example', text: 'y' })).rejects.toThrow(/Invalid email subject/);
+  });
+});
+
+describe('deep recheck 2: flows', () => {
+  it('signup does not crash the pretty logger (anonymous audit user)', async () => {
+    const { Logger } = await import('../src/log.js');
+    const writes: string[] = [];
+    const orig = process.stdout.write.bind(process.stdout);
+    (process.stdout as { write: unknown }).write = (s: string) => { writes.push(s); return true; };
+    try {
+      const log = new Logger({ level: 'debug', console: 'pretty' });
+      log.scope('users').info('user-signup', { by: undefined, detail: 'x' });
+    } finally { (process.stdout as { write: unknown }).write = orig; }
+    expect(writes.join('')).toContain('user-signup');
+
+    const { Logger: L2 } = await import('../src/log.js');
+    const app = buildServer({ dataDir: tmp(), auth: true, adminPassword: ADMIN_PW, restart: () => undefined, log: new L2({ level: 'debug', console: 'pretty' }) });
+    const res = await app.inject({ method: 'POST', url: '/api/auth/signup', payload: { username: 'newbie1', password: 'password-1234' } });
+    expect(res.statusCode, res.body).toBe(201);
+    await app.close();
+  });
+
+  it('printer test print is exempt from the approval gate', async () => {
+    const app = buildServer({ dataDir: tmp(), auth: true, adminPassword: ADMIN_PW, requireApproval: true, restart: () => undefined });
+    const admin = await login(app, 'admin', ADMIN_PW);
+    const res = await call(app, admin, 'POST', '/api/printers/test', { host: '127.0.0.1', port: 1, transport: 'tcp', format: 'zpl' });
+    expect(res.body).not.toMatch(/not approved/);
+    await app.close();
+  });
+
+  it('a non-admin can print an approved password-protected label with the placeholder hash', async () => {
+    const { hashPassword } = await import('@openlabel/core/node');
+    const app = buildServer({ dataDir: tmp(), auth: true, adminPassword: ADMIN_PW, requireApproval: true, restart: () => undefined });
+    const admin = await login(app, 'admin', ADMIN_PW);
+    const doc = { ...sampleLabel(), id: 'pw-flow-doc', security: { printPassword: hashPassword('open sesame') } };
+    await call(app, admin, 'POST', '/api/documents', { document: doc });
+    await call(app, admin, 'POST', '/api/documents/pw-flow-doc/transition', { action: 'submit', reason: 'go' });
+    await call(app, admin, 'POST', '/api/documents/pw-flow-doc/transition', { action: 'approve', reason: 'ok' });
+    await call(app, admin, 'POST', '/api/users', { username: 'des1', password: 'des1-password', role: 'designer' });
+    const designer = await login(app, 'des1', 'des1-password');
+    const fetched = (await call(app, designer, 'GET', '/api/documents/pw-flow-doc')).json().document;
+    expect(fetched.security.printPassword).toBe('stored:hidden');
+    const printed = await call(app, designer, 'POST', '/api/print', { document: fetched, transport: 'file', path: 'pw-flow.zpl', printPassword: 'open sesame' });
+    expect(printed.statusCode, printed.body).toBe(200);
+    await app.close();
+  });
+});

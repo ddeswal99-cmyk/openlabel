@@ -4,9 +4,9 @@ import type {
   RenderOptions, ShapeObject, SymbolObject, TableObject, TextObject,
 } from './types.js';
 import { SHAPE_PRESETS, getSymbol } from './shapes.js';
-import { interpolate, type InterpolateContext } from './interpolate.js';
+import { interpolate, titleCase, type InterpolateContext } from './interpolate.js';
 import { mmToPx, normalizeDpi, sheetGrid, toMm } from './units.js';
-import { resolveSymbology } from './symbologies.js';
+import { isbnToEan13, resolveSymbology } from './symbologies.js';
 import { applyInvert, parseColor } from './colors.js';
 import { contextFor, effectiveObjects, expandBarcodeCaption, isObjectVisible } from './templates.js';
 import { getObjectType, loadedPluginVersion, pluginIdOf, type ObjectRenderEnv } from './registry.js';
@@ -33,10 +33,13 @@ function box(o: LabelObject, dpi: number): Box {
   return {
     x: mmToPx(toMm(o.x, o.unit), dpi),
     y: mmToPx(toMm(o.y, o.unit), dpi),
-    w: mmToPx(toMm(o.width, o.unit), dpi),
-    h: mmToPx(toMm(o.height, o.unit), dpi),
+    w: Math.max(0, mmToPx(toMm(o.width, o.unit), dpi)),
+    h: Math.max(0, mmToPx(toMm(o.height, o.unit), dpi)),
   };
 }
+
+const graphemeSegmenter = typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : undefined;
+export const graphemeCount = (s: string): number => (graphemeSegmenter ? [...graphemeSegmenter.segment(s)].length : [...s].length);
 
 function rotation(o: LabelObject, b: Box): string {
   const deg = o.rotation ?? 0;
@@ -48,7 +51,7 @@ function transformText(s: string, mode: TextObject['transform']): string {
   switch (mode) {
     case 'upper': return s.toUpperCase();
     case 'lower': return s.toLowerCase();
-    case 'title': return s.replace(/\w\S*/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+    case 'title': return titleCase(s);
     case 'sentence': return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
     default: return s;
   }
@@ -57,15 +60,16 @@ function transformText(s: string, mode: TextObject['transform']): string {
 /** Approximate glyph advance for sans fonts (0.55 em average). */
 const GLYPH = 0.55;
 
-function wrapLines(text: string, maxWidthPx: number, fontSizePx: number): string[] {
+function wrapLines(text: string, maxWidthPx: number, fontSizePx: number, charSpacingPx = 0): string[] {
   const out: string[] = [];
-  const maxChars = Math.max(1, Math.floor(maxWidthPx / (fontSizePx * GLYPH)));
-  for (const paragraph of text.split(/\r?\n/)) {
+  const advance = Math.max(1, fontSizePx * GLYPH + charSpacingPx);
+  const maxChars = Math.max(1, Math.floor(maxWidthPx / advance));
+  for (const paragraph of text.split(/\r\n|\r|\n/)) {
     if (paragraph === '') { out.push(''); continue; }
     let line = '';
     for (const word of paragraph.split(/\s+/)) {
       const candidate = line ? `${line} ${word}` : word;
-      if (candidate.length > maxChars && line) { out.push(line); line = word; }
+      if (graphemeCount(candidate) > maxChars && line) { out.push(line); line = word; }
       else line = candidate;
     }
     out.push(line);
@@ -73,9 +77,9 @@ function wrapLines(text: string, maxWidthPx: number, fontSizePx: number): string
   return out;
 }
 
-function fitsBox(lines: string[], sizePx: number, lineHeight: number, b: Box): boolean {
-  const maxLen = Math.max(1, ...lines.map((l) => l.length));
-  return maxLen * sizePx * GLYPH <= b.w + 0.5 && lines.length * sizePx * lineHeight <= b.h + 0.5;
+function fitsBox(lines: string[], sizePx: number, lineHeight: number, b: Box, charSpacingPx = 0): boolean {
+  const maxLen = Math.max(1, ...lines.map((l) => graphemeCount(l)));
+  return maxLen * (sizePx * GLYPH + charSpacingPx) <= b.w + 0.5 && lines.length * sizePx * lineHeight <= b.h + 0.5;
 }
 
 function textNode(o: TextObject, b: Box, s: Scale, ctx: InterpolateContext, pageInvert: boolean): string {
@@ -85,17 +89,18 @@ function textNode(o: TextObject, b: Box, s: Scale, ctx: InterpolateContext, page
   const x = anchor === 'start' ? b.x : anchor === 'end' ? b.x + b.w : b.x + b.w / 2;
   const fill = applyInvert(o.color, pageInvert !== !!o.invert);
   const lineHeight = o.lineHeight ?? 1.2;
-  const split = (size: number) => (o.wrap ? wrapLines(raw, b.w, size) : raw.split(/\r?\n/));
+  const charPx = s.pt(Math.max(0, Number.isFinite(o.charSpacing) ? (o.charSpacing as number) : 0));
+  const split = (size: number) => (o.wrap ? wrapLines(raw, b.w, size, charPx) : raw.split(/\r\n|\r|\n/));
 
-  let sizePx = s.pt(o.fontSize ?? 10);
+  let sizePx = Math.max(0.01, s.pt(Number.isFinite(o.fontSize) ? (o.fontSize as number) : 10));
   let lines = split(sizePx);
-  if (o.shrinkToFit && !fitsBox(lines, sizePx, lineHeight, b)) {
+  if (o.shrinkToFit && !fitsBox(lines, sizePx, lineHeight, b, charPx)) {
     // Binary search the largest size that fits: ~8 iterations instead of up to 200.
     // (lo is clamped to hi: a minFontSize above fontSize must not grow the text.)
     let lo = Math.min(s.pt(o.minFontSize ?? 4), sizePx), hi = sizePx;
     for (let i = 0; i < 10 && hi - lo > 0.25; i++) {
       const mid = (lo + hi) / 2;
-      if (fitsBox(split(mid), mid, lineHeight, b)) lo = mid; else hi = mid;
+      if (fitsBox(split(mid), mid, lineHeight, b, charPx)) lo = mid; else hi = mid;
     }
     sizePx = lo;
     lines = split(sizePx);
@@ -171,12 +176,22 @@ export function barcodeMatrix(o: BarcodeObject, data: string): { cols: number; r
 
 function barcodeOptions(o: BarcodeObject, data: string): Record<string, unknown> {
   const sym = resolveSymbology(o.symbology);
+  // bwip rejects textsize >= 25 even when the human-readable text is off, which would
+  // break the canvas (and block printing) for a perfectly valid barcode.
+  const fontSize = Number.isFinite(o.fontSize) ? Math.min(24, Math.max(1, o.fontSize as number)) : 8;
+  let bcid = sym.bwip;
+  let text = data;
+  if (sym.bwip === 'isbn') {
+    // bwip's isbn needs dashes; undashed scanner/database values are normal.
+    const ean = isbnToEan13(data);
+    if (ean) { bcid = 'ean13'; text = ean; }
+  }
   const opts: Record<string, unknown> = {
-    bcid: sym.bwip,
-    text: data,
+    bcid,
+    text,
     scale: sym.family === '2d' ? 4 : 2,
     includetext: !!o.humanReadable,
-    textsize: o.fontSize ?? 8,
+    textsize: fontSize,
     textfont: o.fontFamily ?? 'Helvetica',
   };
   if (sym.family === 'linear') opts.height = 10;
@@ -194,7 +209,8 @@ export function barcodeErrors(doc: LabelDocument, options: RenderOptions = {}): 
   for (const o of effectiveObjects(doc, ctx, options.side)) {
     if (o.type !== 'barcode' || !isObjectVisible(o, ctx)) continue;
     const data = interpolate(o.data, ctx);
-    if (!data.trim()) continue;
+    if (!data) continue;
+    if (!data.trim()) { errors.push(`Barcode '${o.name ?? o.id}' data is blank`); continue; }
     try { encodeBarcode(barcodeOptions(o, data)); }
     catch (e) { errors.push(`Barcode '${o.name ?? o.id}' cannot encode "${data}": ${e instanceof Error ? e.message : e}`); }
   }
@@ -335,7 +351,7 @@ function shapeNode(o: ShapeObject, b: Box, s: Scale, pageInvert: boolean): strin
   const paint = `fill="${fill}" stroke="${stroke}" stroke-width="${num(sw)}"${extra}`;
   switch (o.shape) {
     case 'rect':
-      return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" rx="${num(s.mm(o.radius ?? 0))}" ${paint}/>`;
+      return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" rx="${num(Math.max(0, s.mm(o.radius ?? 0)))}" ${paint}/>`;
     case 'ellipse':
       return `<ellipse cx="${num(b.x + b.w / 2)}" cy="${num(b.y + b.h / 2)}" rx="${num(b.w / 2)}" ry="${num(b.h / 2)}" ${paint}/>`;
     case 'triangle':
@@ -450,7 +466,7 @@ function tableNode(o: TableObject, b: Box, s: Scale, ctx: InterpolateContext, pa
         : fill !== 'none' ? contrastText(fill) : applyInvert(o.color, invert);
       const anchor = cell.align === 'center' ? 'middle' : cell.align === 'right' ? 'end' : 'start';
       const tx = anchor === 'middle' ? x + cw / 2 : anchor === 'end' ? x + cw - pad : x + pad;
-      const lines = value.split(/\r?\n/);
+      const lines = value.split(/\r\n|\r|\n/);
       const lh = fs * 1.2;
       const span = (lines.length - 1) * lh;
       const ty = cell.verticalAlign === 'top' ? y + pad + fs * 0.8

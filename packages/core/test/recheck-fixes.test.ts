@@ -197,3 +197,206 @@ describe('file drop watcher', () => {
     } finally { watcher.close(); }
   }, 20000);
 });
+
+describe('deep recheck: expressions', () => {
+  it('word operators are case-insensitive, `in` works, and misspelled operators are refused', async () => {
+    const { evaluateCondition, conditionError } = await import('../src/node.js');
+    const ctx = { record: { s: 'hello', qty: '3', empty: '' } };
+    expect(evaluateCondition("{s} CONTAINS 'ell'", ctx)).toBe(true);
+    expect(evaluateCondition("{s} CONTAINS 'zz'", ctx)).toBe(false);
+    expect(evaluateCondition("{qty} IN '1,2,3'", ctx)).toBe(true);
+    expect(evaluateCondition("{empty} in 'a,b'", ctx)).toBe(false);
+    expect(() => evaluateCondition("{qty} eq 0", ctx)).toThrow(/Unknown operator/);
+    expect(() => evaluateCondition('{s} is hello', ctx)).toThrow(/Unknown operator/);
+    expect(conditionError("{s} notcontains 'zz'", ctx)).toMatch(/Unknown operator/);
+  });
+});
+
+describe('deep recheck: rendering fidelity', () => {
+  it('charSpacing participates in shrink-to-fit measurement', async () => {
+    const { renderSVG } = await import('../src/node.js');
+    const base = { id: 't', type: 'text', x: 5, y: 5, width: 20, height: 10, unit: 'mm', text: 'hello world foo bar', wrap: true, shrinkToFit: true, fontSize: 10 };
+    const sizeOf = (svg: string) => Number(/font-size="([\d.]+)"/.exec(svg)?.[1]);
+    const plain = sizeOf(renderSVG(docWith([{ ...base, charSpacing: 0 } as never]), { record: {} }));
+    const spaced = sizeOf(renderSVG(docWith([{ ...base, charSpacing: 5 } as never]), { record: {} }));
+    expect(spaced).toBeLessThan(plain);
+  });
+  it('barcode fontSize >= 25 no longer breaks encoding (human-readable on or off)', async () => {
+    const { barcodeErrors, renderSVG } = await import('../src/node.js');
+    for (const hr of [true, false]) {
+      const bc = { id: 'b', type: 'barcode', symbology: 'code128', data: 'ABC123', x: 5, y: 5, width: 50, height: 20, unit: 'mm', fontSize: 30, humanReadable: hr } as never;
+      expect(barcodeErrors(docWith([bc]), { record: {} })).toEqual([]);
+      expect(renderSVG(docWith([bc]), { record: {} })).not.toContain('cannot encode');
+    }
+  });
+  it('undashed ISBNs encode (13-digit and ISBN-10 conversion)', async () => {
+    const { barcodeErrors, toZPL } = await import('../src/node.js');
+    for (const data of ['9783161484100', '0306406152']) {
+      const bc = { id: 'b', type: 'barcode', symbology: 'isbn', data, x: 5, y: 5, width: 50, height: 20, unit: 'mm' } as never;
+      expect(barcodeErrors(docWith([bc]), { record: {} })).toEqual([]);
+      expect(toZPL(docWith([bc]), { record: {} })).toContain('^BE');
+    }
+  });
+  it('quietZone gap check uses the horizontal axis for linear barcodes', () => {
+    const bc = { id: 'b', type: 'barcode', symbology: 'code128', data: 'ABC', x: 5, y: 5, width: 50, height: 20, unit: 'mm', quietZone: 10, stretch: true } as never;
+    expect(printerLanguageGaps(docWith([bc]), 'zpl').join(' ')).not.toMatch(/quietZone/);
+  });
+  it('title transform is Unicode-aware', () => {
+    expect(interpolate('{x|title}', { record: { x: 'élan vital ßeta ﬁle' } })).toBe('Élan Vital SSeta FIle');
+  });
+  it('native shapes with opacity < 1 are gap-refused; TSPL radius is clamped', async () => {
+    const { toTSPL } = await import('../src/node.js');
+    const rect = { id: 'r', type: 'shape', shape: 'rect', x: 2, y: 2, width: 40, height: 10, unit: 'mm', fill: '#000', opacity: 0 } as never;
+    expect(printerLanguageGaps(docWith([rect]), 'zpl').join(' ')).toMatch(/opacity/);
+    const rr = { id: 'r', type: 'shape', shape: 'rect', x: 2, y: 2, width: 20, height: 10, unit: 'mm', fill: '#000', radius: 100 } as never;
+    const box = /BOX [\d,]+,(\d+),(\d+),(\d+),(\d+),(\d+)/.exec(toTSPL(docWith([rr]), { record: {} }));
+    const tspl = toTSPL(docWith([rr]), { record: {} });
+    const m2 = /BOX \d+,\d+,\d+,\d+,\d+,(\d+)/.exec(tspl);
+    expect(box).toBeTruthy();
+    expect(Number(m2![1])).toBeLessThanOrEqual(40);
+  });
+  it('rotated multiline native TSPL text is gap-refused', () => {
+    const text = { id: 't', type: 'text', x: 5, y: 5, width: 60, height: 30, unit: 'mm', text: 'aaa\nbbb', rotation: 90, fontFamily: 'EPL Font 1' } as never;
+    expect(printerLanguageGaps(docWith([text]), 'tspl').join(' ')).toMatch(/rotated multiline/);
+  });
+  it('repeating-table overflow rows survive in printer bitmaps', async () => {
+    const { render } = await import('../src/node.js');
+    const table = {
+      id: 'tb', type: 'table', x: 5, y: 5, width: 60, height: 15, unit: 'mm', columns: 2, rows: 2, header: true, repeat: 'records', fontSize: 8,
+      cells: [['H', '2'], ['{v}', '{v}']],
+    } as never;
+    const records = [{ v: 'r1' }, { v: 'r2' }, { v: 'r3' }, { v: 'r4' }];
+    const out = String(await render(docWith([table]), 'zpl', { record: records[0], records }));
+    const m = /\^GFA,(\d+),(\d+),(\d+),/.exec(out);
+    expect(m).toBeTruthy();
+    expect(Number(m![1]) / Number(m![3])).toBeGreaterThan(120); // taller than the 15mm box alone
+  });
+  it('page.rotation is rejected instead of silently ignored', () => {
+    const doc = { ...sampleLabel(), page: { ...sampleLabel().page, rotation: 90 } } as unknown as LabelDocument;
+    expect(validateDocument(doc).some((e) => e.includes('page.rotation'))).toBe(true);
+  });
+  it('template selection is side-aware', async () => {
+    const { renderSVG } = await import('../src/node.js');
+    const obj = (id: string, side: string | undefined, text: string) => ({ id, type: 'text', side, x: 5, y: 5, width: 40, height: 10, unit: 'mm', text }) as never;
+    const doc = {
+      ...sampleLabel(),
+      objects: [],
+      templates: [
+        { id: 'back-tpl', when: '1 == 1', objects: [obj('b', 'back', 'BACKTEXT')] },
+        { id: 'front-tpl', objects: [obj('f', 'front', 'FRONTEXT')] },
+      ],
+    } as unknown as LabelDocument;
+    const svg = renderSVG(doc, { record: {}, side: 'front' });
+    expect(svg).toContain('FRONTEXT');
+    expect(svg).not.toContain('BACKTEXT');
+  });
+});
+
+describe('deep recheck: serials and counters', () => {
+  it('sequenceValue is sign-aware and rejects non-safe integers', async () => {
+    const { sequenceValue, CounterStore } = await import('../src/node.js');
+    expect(sequenceValue(-5, { pad: 6 })).toBe('-00005');
+    expect(() => sequenceValue(1e21)).toThrow(/safe whole number/);
+    const store = new CounterStore({ initial: { k: Number.MAX_VALUE } });
+    expect(() => store.reserve('k', 0, 1, 1)).toThrow(/overflow/);
+    const fresh = new CounterStore();
+    expect(fresh.reserve('n', 10, 5, 0)).toBe(10);
+    expect(fresh.get('n')).toBeUndefined();
+  });
+  it('$serial truncates and falls back for non-numeric counters; negative pads keep the sign', () => {
+    expect(interpolate('{$serial[key=k;start=4]}', { index: 0, counters: { k: 'A12' } })).toBe('4');
+    expect(interpolate('{$serial[start=-5;pad=3]}', { index: 0 })).toBe('-05');
+    expect(interpolate('{x|slice:1,}', { record: { x: 'abcdef' } })).toBe('bcdef');
+  });
+});
+
+describe('deep recheck: data loading', () => {
+  it('capSelect strips trailing comments instead of dropping the cap', async () => {
+    const { capSelect } = await import('../src/node.js');
+    expect(capSelect('SELECT id FROM t -- note', 2, 'sqlite')).toBe('SELECT * FROM (SELECT id FROM t) LIMIT 2');
+    expect(capSelect("SELECT id FROM t WHERE v=' --x' /* done */", 2, 'sqlite')).toBe("SELECT * FROM (SELECT id FROM t WHERE v=' --x') LIMIT 2");
+    expect(capSelect('SELECT id FROM t FOR UPDATE', 2)).toBe('SELECT * FROM (SELECT id FROM t) LIMIT 2 FOR UPDATE');
+  });
+  it('an uncloneable SQLite param rejects promptly instead of leaking the worker', async () => {
+    const { sqliteRun } = await import('../src/node.js');
+    const dir = tmp();
+    const file = join(dir, 'w.db');
+    const db = new DatabaseSync(file);
+    db.exec('CREATE TABLE t (id INTEGER)');
+    db.close();
+    const started = Date.now();
+    await expect(sqliteRun(file, 'INSERT INTO t VALUES (?)', [() => 1])).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+  it('CSV __proto__ header is preserved as an own field', () => {
+    const [rec] = parseDelimited('__proto__,a\nx,1', ',');
+    expect(Object.prototype.hasOwnProperty.call(rec, '__proto__')).toBe(true);
+    expect((rec as Record<string, unknown>)['__proto__']).toBe('x');
+  });
+  it('UTF-16 XML loads instead of silently returning zero records', async () => {
+    const dir = tmp();
+    const xml = '<records><record><sku>A1</sku></record></records>';
+    const buf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, 'utf16le')]);
+    writeFileSync(join(dir, 'd.xml'), buf);
+    await expect(loadRecordsAsync({ kind: 'xml', path: join(dir, 'd.xml') })).resolves.toEqual([{ sku: 'A1' }]);
+  });
+  it('XLSX duplicate headers, formula errors, merged cells, invalid dates', async () => {
+    const { default: ExcelJS } = await import('exceljs');
+    const dir = tmp();
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('S');
+    ws.getCell('A1').value = 'sku';
+    ws.getCell('B1').value = 'sku';
+    ws.getCell('C1').value = 'when';
+    ws.getCell('A2').value = 'first';
+    ws.getCell('B2').value = 'second';
+    ws.getCell('C2').value = new Date('not-a-date');
+    ws.getCell('A3').value = 'merged-val';
+    ws.mergeCells('A3:B3');
+    ws.getCell('C3').value = { formula: '1/0', result: { error: '#DIV/0!' } };
+    const path = join(dir, 't.xlsx');
+    await wb.xlsx.writeFile(path);
+    const rows = await loadRecordsAsync({ kind: 'xlsx', path });
+    expect(rows[0]).toMatchObject({ sku: 'first', sku_2: 'second' });
+    expect(rows[0]!.when).toBe('');
+    expect(rows[1]).toMatchObject({ sku: 'merged-val', when: '#DIV/0!' });
+    expect('sku_2' in rows[1]!).toBe(false);
+  });
+});
+
+describe('deep recheck 2: data-source guardrails', () => {
+  it('REST loads fail closed without an allow-list', async () => {
+    await expect(loadRecordsAsync({ kind: 'rest', url: 'http://127.0.0.1:9/x' })).rejects.toThrow(/not allowed/);
+  });
+  it('hostAllowed supports scheme/port pinning; bare hosts match any port', async () => {
+    const { hostAllowed } = await import('../src/node.js');
+    expect(hostAllowed(['api.internal'], 'http://api.internal:8080/x')).toBe(true);
+    expect(hostAllowed(['https://api.internal:8443'], 'https://api.internal:8443/x')).toBe(true);
+    expect(hostAllowed(['https://api.internal:8443'], 'http://api.internal:8443/x')).toBe(false);
+    expect(hostAllowed(['https://api.internal'], 'https://api.internal:8443/x')).toBe(false);
+    expect(hostAllowed(['https://api.internal'], 'https://api.internal/x')).toBe(true);
+    expect(hostAllowed([], 'http://api.internal/x')).toBe(false);
+    expect(hostAllowed(undefined, 'http://api.internal/x')).toBe(false);
+  });
+  it('the SELECT guard refuses file/system and sequence-mutating functions', () => {
+    expect(() => assertSelectOnly("SELECT load_file('/etc/passwd')", 'q', 'mysql')).toThrow();
+    expect(() => assertSelectOnly("SELECT pg_read_file('/etc/passwd')", 'q', 'postgres')).toThrow();
+    expect(() => assertSelectOnly('SELECT setval(\'s\', 1)', 'q', 'postgres')).toThrow();
+    expect(() => assertSelectOnly("SELECT sku FROM t", 'q', 'mysql')).not.toThrow();
+  });
+  it('concurrent prints to the same file path do not clobber each other', async () => {
+    const dir = tmp();
+    const pathA = join(dir, 'out.zpl');
+    const doc = sampleLabel();
+    const print = (sku: string, path: string) => printLabel(doc, 'zpl', { transport: 'file', path, records: [{ sku }] });
+    await print('B-ONLY', pathA);
+    const expected = (await import('node:fs')).readFileSync(pathA, 'utf8');
+    const j1 = print('A-ONLY', pathA);
+    const j2 = print('B-ONLY', pathA);
+    await Promise.all([j1, j2]);
+    const final = (await import('node:fs')).readFileSync(pathA, 'utf8');
+    expect(final).toBe(expected); // whichever job wrote last wrote COMPLETE output, never a mixture
+    expect(final.startsWith('^XA')).toBe(true);
+    expect(final.trimEnd().endsWith('^XZ')).toBe(true);
+  });
+});

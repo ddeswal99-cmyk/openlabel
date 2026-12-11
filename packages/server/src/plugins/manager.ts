@@ -127,6 +127,9 @@ export class PluginManager {
   readonly root: string;
   private loaded = new Map<string, Loaded>();
   private bootInfo = new Map<string, PluginInfo>();
+  /** Plugins replaced on disk after boot: their live assets would skew against the
+   *  running snapshot, so asset serving pauses until the restart that loads them. */
+  private staleAssets = new Set<string>();
   private contributions: DeclarativeContributions = emptyContributions();
   /** Errors from running plugin code (activation), by plugin id. */
   private codeErrors = new Map<string, string>();
@@ -248,6 +251,7 @@ export class PluginManager {
       for (const t of (s.manifest!.contributes?.templates ?? []) as unknown as PluginTemplate[]) {
         templates.set(`plugin:${id}:${t.id}`, this.readTemplate(s.dir, t));
       }
+      this.staleAssets.delete(id);
       this.loaded.set(id, { manifest: s.manifest!, dir: s.dir, sha256: s.sha256 ?? '', templates });
       collectDeclarative(s.manifest!, this.contributions);
     }
@@ -374,6 +378,7 @@ export class PluginManager {
 
   /** A browser-loadable file of a loaded plugin (code, styles, images), or undefined. */
   asset(id: string, rel: string): { path: string; type: string } | undefined {
+    if (this.staleAssets.has(id)) return undefined;
     const l = this.loaded.get(id);
     const type = ASSET_TYPES[extname(rel).toLowerCase()];
     if (!l || !type) return undefined;
@@ -443,6 +448,7 @@ export class PluginManager {
         renameSync(target, trash);
         renameSync(staging, target);
         rmSync(trash, { recursive: true, force: true });
+        if (this.loaded.has(s.manifest.id)) this.staleAssets.add(s.manifest.id);
       } else {
         renameSync(staging, target);
       }
@@ -457,6 +463,7 @@ export class PluginManager {
     const out = new Map<string, Uint8Array>();
     const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
     if (!isZip) {
+      if (/\.(zip|olplugin)$/i.test(fileName)) throw new PluginError(400, 'Not a readable zip archive (the file does not start with a zip signature)');
       if (!/\.json$/i.test(fileName)) throw new PluginError(400, 'Upload a plugin .zip/.olplugin archive or a plugin.json file');
       out.set('plugin.json', bytes);
       return out;
@@ -484,7 +491,7 @@ export class PluginManager {
     let sum = 0;
     for (const n of names) {
       const rel = n.slice(prefix.length);
-      if (!rel || rel.includes('\\') || rel.includes('\0') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel) || rel.split('/').some((seg) => seg === '..' || seg === '.')) {
+      if (!rel || rel.includes('\\') || rel.includes('\0') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel) || rel.split('/').some((seg) => seg === '..' || seg === '.' || /[. ]$/.test(seg) || seg.includes(':'))) {
         throw new PluginError(400, `Unsafe path in archive: ${n}`);
       }
       sum += entries[n]!.length;

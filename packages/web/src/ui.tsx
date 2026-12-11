@@ -83,12 +83,16 @@ export function NumberField({ label, value, onChange, step = 0.5, min, max, suff
 }) {
   const [text, setText] = useState(String(value ?? ''));
   const [focused, setFocused] = useState(false);
+  const focusText = useRef<string | null>(null);
   // External changes (dragging on the canvas, undo) update the box — but never while the
   // user is typing in it: clobbering in-progress text ("1." → "1") was a real annoyance.
   useEffect(() => { if (!focused) setText(String(value === undefined ? '' : +value.toFixed(3))); }, [value, focused]);
   const commit = () => {
+    // Clicking into the field and away without typing must not rewrite the value merely
+    // because the DISPLAY is rounded to 3 decimals.
+    if (focusText.current !== null && text === focusText.current) { setText(String(value === undefined ? '' : +value.toFixed(3))); return; }
     const n = Number(text);
-    if (text.trim() === '' || Number.isNaN(n)) { setText(String(value ?? '')); return; }
+    if (text.trim() === '' || !Number.isFinite(n)) { setText(String(value ?? '')); return; }
     const clamped = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, n));
     // Always show what was applied: a clamp that lands on the current value would otherwise leave the typed text.
     setText(String(+clamped.toFixed(3)));
@@ -100,8 +104,8 @@ export function NumberField({ label, value, onChange, step = 0.5, min, max, suff
         <input
           type="number" inputMode="decimal" step={step} min={min} max={max} value={text}
           onInput={(e) => setText((e.target as HTMLInputElement).value)}
-          onFocus={() => setFocused(true)}
-          onBlur={() => { setFocused(false); commit(); }}
+          onFocus={() => { setFocused(true); focusText.current = text; }}
+          onBlur={() => { setFocused(false); commit(); focusText.current = null; }}
           onKeyDown={(e) => { if (e.key === 'Enter') { commit(); (e.currentTarget as HTMLInputElement).blur(); } }}
         />
         {suffix && <em>{suffix}</em>}
@@ -143,7 +147,10 @@ export function CommitTextField({ label, value, onChange, wide, placeholder, all
         onInput={(e) => setText((e.target as HTMLInputElement).value)}
         onFocus={() => setFocused(true)}
         onBlur={() => { setFocused(false); commit(); }}
-        onKeyDown={(e) => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur(); }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+          if (e.key === 'Escape') { e.preventDefault(); setText(value); (e.currentTarget as HTMLInputElement).blur(); }
+        }}
       />
     </Field>
   );
@@ -207,7 +214,13 @@ export function Modal({ title, onClose, children, footer, wide }: { title: strin
     };
     addEventListener('keydown', k);
     boxRef.current?.focus();
-    return () => { removeEventListener('keydown', k); prior?.focus?.(); };
+    return () => {
+      removeEventListener('keydown', k);
+      // The opener may have unmounted in the same commit (menu button): fall back to a
+      // stable landmark instead of dropping focus on <body>.
+      if (prior && prior !== (document.body as unknown as HTMLElement) && (prior as HTMLElement).isConnected) prior.focus();
+      else document.querySelector<HTMLElement>('.topbar button, .topbar input, main button')?.focus();
+    };
   }, []);
   return (
     <div class="modal-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -239,7 +252,11 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
       if (!(e.target as HTMLElement | null)?.closest?.('.context-menu')) onClose();
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
-    const onScrollOrResize = () => onClose();
+    const onScrollOrResize = (e?: Event) => {
+      // Scrolling the menu itself (long menus scroll internally) must not close it.
+      if ((e?.target as HTMLElement | null)?.closest?.('.context-menu')) return;
+      onClose();
+    };
     addEventListener('pointerdown', onDown);
     addEventListener('keydown', onKey, true); // capture: consume Escape before the designer's global handler clears the selection
     addEventListener('scroll', onScrollOrResize, true);

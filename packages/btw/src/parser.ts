@@ -46,7 +46,7 @@ export interface BtwInfo {
 function pngInfo(data: Bytes, offset: number, length: number): { width: number; height: number; ppm?: number } {
   // A PNG needs at least the signature and 16 bytes of IHDR chunk inside its declared
   // length; reading dimensions from beyond it would fabricate them (or throw RangeError).
-  if (length < 24 || latin1(data.subarray(offset + 12, offset + 16)) !== 'IHDR' || readU32BE(data, offset + 8) < 13) return { width: 0, height: 0 };
+  if (length < 24 || latin1(data.subarray(offset + 12, offset + 16)) !== 'IHDR' || readU32BE(data, offset + 8) !== 13) return { width: 0, height: 0 };
   const width = readU32BE(data, offset + 16);
   const height = readU32BE(data, offset + 20);
   let ppm: number | undefined;
@@ -134,7 +134,9 @@ class BombError extends Error {}
  */
 function inflateContainer(src: Bytes): Bytes | undefined {
   const zlib = src.length >= 2 && (src[0]! & 0x0f) === 8 && ((src[0]! << 8) | src[1]!) % 31 === 0;
-  for (const make of zlib ? [() => new Unzlib(), () => new Inflate()] : [() => new Inflate()]) {
+  // A valid zlib header means the stream IS zlib: accepting a raw-Inflate fallback after
+  // a zlib error would resurrect corrupt bytes as a "clean" partial container.
+  for (const make of zlib ? [() => new Unzlib()] : [() => new Inflate()]) {
     const chunks: Bytes[] = [];
     let total = 0;
     const stream = make();
@@ -143,18 +145,37 @@ function inflateContainer(src: Bytes): Bytes | undefined {
       if (total > MAX_CONTAINER_BYTES) throw new BombError();
       chunks.push(chunk);
     };
+    let errored = false;
     try {
       // Small steps bound the memory one push can allocate before the size check runs.
       const STEP = 16 * 1024;
       for (let i = 0; i < src.length; i += STEP) stream.push(src.subarray(i, i + STEP), i + STEP >= src.length);
     } catch (e) {
       if (e instanceof BombError) throw new Error(`BTW container expands beyond ${MAX_CONTAINER_BYTES / 1024 / 1024} MB`);
-      // A damaged or trailing tail: keep what was recovered, it is still scanned for strings.
+      errored = true;
     }
-    if (!total) continue;
+    // A stream that errored mid-way (or never terminated) yields a partial container:
+    // accepting it silently imports a label with missing/garbled recovered objects.
+    // Require a clean stream end before accepting inflated bytes.
+    if (errored || !total) continue;
     const out = new Uint8Array(total);
     let at = 0;
     for (const c of chunks) { out.set(c, at); at += c.length; }
+    if (zlib) {
+      // fflate's Unzlib does not verify the zlib Adler-32 trailer, and a mid-stream
+      // corruption can still inflate "cleanly" to wrong bytes. Verify the checksum
+      // ourselves: the trailer is the Adler-32 of the inflated data, stored big-endian
+      // at the end of the stream (search the tail in case of trailing padding).
+      let a = 1, b = 0;
+      for (let i = 0; i < out.length; i++) { a = (a + out[i]!) % 65521; b = (b + a) % 65521; }
+      const expected = [b >> 8, b & 0xff, a >> 8, a & 0xff];
+      let found = false;
+      const from = Math.max(0, src.length - 1024);
+      for (let i = from; i + 4 <= src.length && !found; i++) {
+        if (src[i] === expected[0] && src[i + 1] === expected[1] && src[i + 2] === expected[2] && src[i + 3] === expected[3]) found = true;
+      }
+      if (!found) continue;
+    }
     return out;
   }
   return undefined;

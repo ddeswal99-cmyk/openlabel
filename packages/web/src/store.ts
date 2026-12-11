@@ -152,7 +152,12 @@ function restore(): { doc: LabelDocument; warning?: string; hadAutosave?: boolea
   const raw = readLocal(AUTOSAVE_KEY);
   if (!raw) return { doc: sampleLabel() };
   try {
-    return { doc: assertDocument(JSON.parse(raw)), hadAutosave: true };
+    const parsed = assertDocument(JSON.parse(raw)) as LabelDocument;
+    if (parsed.security?.printPassword === 'stored:hidden') {
+      const { printPassword: _pw, ...security } = parsed.security;
+      parsed.security = Object.keys(security).length ? security : undefined;
+    }
+    return { doc: parsed, hadAutosave: true };
   } catch (e) {
     // Distinct backup slots: a second unreadable autosave must not overwrite the first.
     const key = readLocal(AUTOSAVE_BACKUP_KEY) ? `${AUTOSAVE_BACKUP_KEY}:${Date.now()}` : AUTOSAVE_BACKUP_KEY;
@@ -453,7 +458,7 @@ useStore.subscribe((s, prev) => {
   if (s.doc === prev.doc) return;
   clearTimeout(autosaveTimer);
   autosaveTimer = setTimeout(() => {
-    if (!writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc)) && !autosaveWarned) {
+    if (!writeLocal(AUTOSAVE_KEY, autosaveText(useStore.getState().doc)) && !autosaveWarned) {
       autosaveWarned = true;
       useStore.getState().toast('Autosave failed: browser storage is full or unavailable — save to the library or download a .label.json copy of this label.', 'error');
     }
@@ -478,10 +483,20 @@ export async function loadPluginContributions(): Promise<boolean> {
 let reloading = false;
 /** True while the app reloads itself on purpose (no "unsaved changes" prompt: the label is autosaved). */
 export const isReloading = () => reloading;
+/** Autosave text with the non-admin print-password placeholder stripped: the placeholder is
+ *  per-session server state, and persisting it would poison another account's restored copy. */
+function autosaveText(doc: LabelDocument): string {
+  if (doc.security?.printPassword === 'stored:hidden') {
+    const { printPassword: _pw, ...security } = doc.security;
+    return JSON.stringify({ ...doc, security: Object.keys(security).length ? security : undefined });
+  }
+  return JSON.stringify(doc);
+}
+
 /** Write the current document to the autosave slot synchronously; false when storage is unavailable/full. */
 export function flushAutosave(): boolean {
   clearTimeout(autosaveTimer);
-  return writeLocal(AUTOSAVE_KEY, JSON.stringify(useStore.getState().doc));
+  return writeLocal(AUTOSAVE_KEY, autosaveText(useStore.getState().doc));
 }
 
 /** Reload the page after flushing the autosave, e.g. once the server restarted with new plugins. False when the reload was cancelled. */
@@ -539,7 +554,9 @@ async function apiOnce<T = unknown>(path: string, body?: unknown, raw = false, m
     credentials: 'same-origin',
     headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(csrfToken && verb !== 'GET' ? { 'x-csrf-token': csrfToken } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(120_000) : undefined,
+    // Prints can legitimately render for minutes server-side; aborting at 120s would tell
+    // the user "failed" while the job still completes (and a retry would duplicate it).
+    signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(path.startsWith('/api/print') ? 600_000 : 120_000) : undefined,
    });
   } catch (e) {
     if (!quiet) apiLog.warn(`${verb} ${bare} failed: no response`, { ms: Math.round(performance.now() - started), error: (e as Error).message });
@@ -548,17 +565,19 @@ async function apiOnce<T = unknown>(path: string, body?: unknown, raw = false, m
   const ms = Math.round(performance.now() - started);
   const reqId = res.headers.get('x-request-id') ?? undefined;
   if (!res.ok) {
-    // A 401 outside the auth endpoints means the session was revoked or expired under
-    // this tab: forget it locally so the sign-in gate replaces the stale designer
-    // (and the retained CSRF token stops suppressing a freshly pasted bearer token).
-    if (res.status === 401 && !path.startsWith('/api/auth/') && useStore.getState().authState === 'authed') {
-      setCsrfToken(null);
-      useStore.getState().set({ account: null, authState: 'anon', dialog: null });
-    }
     // Error bodies in the wild are not always JSON objects: null, a bare string, an empty
     // body or a proxy's HTML page must still surface as an ApiError (callers branch on .code).
     const parsed: unknown = await res.json().catch(() => undefined);
     const err = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as { error?: unknown; code?: unknown } : {};
+    // A 401 outside the auth endpoints means the session was revoked or expired under
+    // this tab: forget it locally so the sign-in gate replaces the stale designer
+    // (and the retained CSRF token stops suppressing a freshly pasted bearer token).
+    // PRINT_PASSWORD is exempt: it is a per-label prompt, not a session failure.
+    if (res.status === 401 && err.code !== 'PRINT_PASSWORD' && !path.startsWith('/api/auth/') && useStore.getState().authState === 'authed') {
+      setCsrfToken(null);
+      useStore.getState().set({ account: null, authState: 'anon', dialog: null });
+      useStore.getState().toast('Your session has ended — sign in again. The action you were doing may not have completed.', 'error');
+    }
     const message = typeof err.error === 'string' && err.error ? err.error : res.statusText || `HTTP ${res.status}`;
     if (!quiet) {
       // Expected refusals (bad input, conflicts, sign-in) are info; server faults are errors.

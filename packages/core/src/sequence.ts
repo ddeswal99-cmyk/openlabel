@@ -5,8 +5,9 @@ export interface CounterStoreOptions {
   onChange?: (name: string, value: number) => void;
   initial?: Record<string, number>;
   /** Re-read the persisted counters (another process may have advanced them): called at the
-   *  start of every reserve, inside the lock below, and merged per key in the host. */
-  reload?: () => Record<string, number>;
+   *  start of every reserve, inside the lock below. Return undefined to keep local state
+   *  (file missing/unreadable); a returned snapshot replaces local state wholesale. */
+  reload?: () => Record<string, number> | undefined;
   /** Optional cross-process lock spanning reload+reserve+persist. */
   lock?: { acquire: () => void; release: () => void };
 }
@@ -16,7 +17,7 @@ export class CounterStore {
   // "__proto__") must behave like any other name, never inherited members.
   private values = new Map<string, number>();
   private onChange?: (name: string, value: number) => void;
-  private reloadFn?: () => Record<string, number>;
+  private reloadFn?: () => Record<string, number> | undefined;
   private lock?: { acquire: () => void; release: () => void };
 
   constructor(options: CounterStoreOptions = {}) {
@@ -28,12 +29,15 @@ export class CounterStore {
     this.lock = options.lock;
   }
 
-  /** Merge a freshly read snapshot: counters only ever move forwards across processes. */
+  /**
+   * Replace local state with a freshly read snapshot. Callers invoke this under a
+   * cross-process lock (see `lock`), so the snapshot is authoritative: external resets
+   * and descending counters are honoured instead of being overridden by stale memory.
+   */
   mergeReloaded(fresh: Record<string, number>): void {
+    this.values.clear();
     for (const [k, v] of Object.entries(fresh)) {
-      if (!Number.isFinite(v)) continue;
-      const cur = this.values.get(k);
-      if (cur === undefined || v > cur) this.values.set(k, v);
+      if (Number.isFinite(v)) this.values.set(k, v);
     }
   }
 
@@ -54,10 +58,11 @@ export class CounterStore {
     if (!Number.isInteger(count) || count < 0) throw new Error(`Counter "${key}" count must be a whole number from 0`);
     this.lock?.acquire();
     try {
-      if (this.reloadFn) this.mergeReloaded(this.reloadFn());
+      if (this.reloadFn) { const fresh = this.reloadFn(); if (fresh !== undefined) this.mergeReloaded(fresh); }
       const current = this.values.get(key) ?? start;
+      if (count === 0) return current; // a peek: do not create/advance the counter
       const next = current + step * count;
-      if (!Number.isFinite(next)) throw new Error(`Counter "${key}" would overflow`);
+      if (!Number.isFinite(next) || next === current) throw new Error(`Counter "${key}" would overflow`);
       this.set(key, next);
       return current;
     } finally { this.lock?.release(); }
@@ -72,10 +77,12 @@ export class CounterStore {
 export function sequenceValue(n: number, opts: { base?: number; pad?: number; padchar?: string; prefix?: string; suffix?: string } = {}): string {
   const base = opts.base ?? 10;
   if (!Number.isInteger(base) || base < 2 || base > 36) throw new Error(`Sequence base must be a whole number from 2 to 36 (got ${opts.base})`);
-  if (!Number.isFinite(n)) throw new Error('Sequence value must be a finite number');
-  const raw = base === 10 ? String(n) : n.toString(base).toUpperCase();
-  const padded = opts.pad ? raw.padStart(opts.pad, opts.padchar ?? '0') : raw;
-  return `${opts.prefix ?? ''}${padded}${opts.suffix ?? ''}`;
+  if (!Number.isSafeInteger(n)) throw new Error(`Sequence value must be a safe whole number (got ${n})`);
+  const negative = n < 0;
+  const digits = Math.abs(n).toString(base).toUpperCase();
+  const width = Math.max(0, (opts.pad ?? 0) - (negative ? 1 : 0));
+  const body = negative ? `-${digits.padStart(width, opts.padchar ?? '0')}` : digits.padStart(width, opts.padchar ?? '0');
+  return `${opts.prefix ?? ''}${body}${opts.suffix ?? ''}`;
 }
 
 /** Expand a pattern like `SN-@@@-####` per record index. `@` = base36, `#` = digits. */

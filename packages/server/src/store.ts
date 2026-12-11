@@ -182,10 +182,13 @@ export class DocumentStore extends EventEmitter {
   private readonly history: PersistentPrintHistory;
   /** Deletion tombstones (id → deleted-at ISO): sync must not resurrect these from a peer. */
   private tombstones = new Map<string, string>();
+  private fileSigs = new Map<string, string>();
+  private parsedCache = new Map<string, { id: string; file: string; name: string; updatedAt: string; rev: number; status: DocStatus }>();
   readonly counters: CounterStore;
 
   constructor(readonly dataDir: string) {
     super();
+    this.setMaxListeners(1000); // SSE viewers each add one 'change' listener (capped in index.ts)
     this.dir = join(dataDir, 'documents');
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.history = new PersistentPrintHistory(join(dataDir, 'print-history.jsonl'), 200);
@@ -214,25 +217,57 @@ export class DocumentStore extends EventEmitter {
         else console.warn('OpenLabel: counters.json was corrupt and no backup exists; serial counters restart from zero');
       }
     }
-    // Cross-process lock (same pattern as the audit lock below): reload+reserve+persist is
-    // atomic across processes sharing this data dir, so serials cannot duplicate.
-    const countersLockFile = join(dataDir, 'counters.lock');
-    const counterSleep = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
-    const acquireCounterLock = (): void => {
-      const deadline = Date.now() + 5000;
-      for (;;) {
-        try { const fd = openSync(countersLockFile, 'wx'); writeFileSync(fd, `${process.pid}:${Date.now()}`); closeSync(fd); return; }
-        catch {
-          try { if (Date.now() - statSync(countersLockFile).mtimeMs > 10_000) rmSync(countersLockFile, { force: true }); } catch { /* raced release */ }
-          if (Date.now() > deadline) return;
-          counterSleep(10);
+    // Cross-process file lock factory (counters + audit): token-owned release (a waiter
+    // that times out must never delete the HOLDER's lock), and stale-lock stealing only
+    // when the recorded holder pid is actually dead.
+    const makeFileLock = (file: string, opts: { throwOnTimeout?: boolean } = {}) => {
+      let token: string | undefined;
+      const sleep = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+      const alive = (pid: number): boolean => {
+        try { process.kill(pid, 0); return true; } catch (e) { return (e as { code?: string }).code === 'EPERM'; }
+      };
+      const acquire = (): void => {
+        token = randomBytes(8).toString('hex');
+        const deadline = Date.now() + 5000;
+        for (;;) {
+          try {
+            const fd = openSync(file, 'wx');
+            try { writeFileSync(fd, `${process.pid}:${token}:${Date.now()}`); } finally { closeSync(fd); }
+            return;
+          } catch {
+            try {
+              const pid = Number(readFileSync(file, 'utf8').split(':')[0]);
+              if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !alive(pid)) rmSync(file, { force: true });
+            } catch { /* raced release */ }
+            if (Date.now() > deadline) {
+              token = undefined;
+              if (opts.throwOnTimeout) throw new Error(`Timed out waiting for the serial counter lock (${file})`);
+              return; // audit path proceeds unheld rather than failing the mutation it protects
+            }
+            sleep(10);
+          }
         }
-      }
+      };
+      const release = (): void => {
+        if (!token) return;
+        const mine = token;
+        token = undefined;
+        try {
+          if (readFileSync(file, 'utf8').includes(`:${mine}:`)) rmSync(file, { force: true });
+        } catch { /* already gone */ }
+      };
+      return { acquire, release };
     };
-    const releaseCounterLock = (): void => { try { rmSync(countersLockFile, { force: true }); } catch { /* already gone */ } };
+    // Serials: reload+reserve+persist must be atomic across processes sharing this data
+    // dir, so serials cannot duplicate. On lock timeout the reserve FAILS (a refused
+    // print is recoverable; a duplicated serial is not).
+    const countersLockFile = join(dataDir, 'counters.lock');
+    const counterLock = makeFileLock(countersLockFile, { throwOnTimeout: true });
+    const acquireCounterLock = counterLock.acquire;
+    const releaseCounterLock = counterLock.release;
     this.counters = new CounterStore({
       initial,
-      reload: () => readCounters(countersFile) ?? {},
+      reload: () => readCounters(countersFile),
       lock: { acquire: acquireCounterLock, release: releaseCounterLock },
       onChange: () => {
         const text = JSON.stringify(this.counters.snapshot());
@@ -251,23 +286,9 @@ export class DocumentStore extends EventEmitter {
     // Cross-process lock around reseed+append: the CLI and the server share this data
     // dir, and interleaving inside that window would fork the chain (duplicate seqs).
     const auditLockFile = join(dataDir, 'audit.lock');
-    const sleepMs = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
-    const acquireAuditLock = (): void => {
-      const deadline = Date.now() + 5000;
-      for (;;) {
-        try {
-          const fd = openSync(auditLockFile, 'wx');
-          writeFileSync(fd, `${process.pid}:${Date.now()}`);
-          closeSync(fd);
-          return;
-        } catch {
-          try { if (Date.now() - statSync(auditLockFile).mtimeMs > 10_000) rmSync(auditLockFile, { force: true }); } catch { /* raced release */ }
-          if (Date.now() > deadline) return; // proceed unheld rather than hang: reseed still bounds the damage
-          sleepMs(10);
-        }
-      }
-    };
-    const releaseAuditLock = (): void => { try { rmSync(auditLockFile, { force: true }); } catch { /* already gone */ } };
+    const auditLock = makeFileLock(auditLockFile);
+    const acquireAuditLock = auditLock.acquire;
+    const releaseAuditLock = auditLock.release;
     this.audit = new AuditLog(AUDIT_KEEP, readAuditEntries(auditFile), (e) => {
       // Persistence is best-effort: a failed append (full/read-only disk) must not turn an
       // already-committed mutation into a reported failure. The entry stays in memory for
@@ -330,18 +351,33 @@ export class DocumentStore extends EventEmitter {
     const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     const fd = openSync(tmp, 'w', 0o600);
     try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-    renameSync(tmp, file);
+    try { renameSync(tmp, file); } catch (e) { try { rmSync(tmp, { force: true }); } catch { /* ignore */ } throw e; }
     try { const dfd = openSync(dirname(file), 'r'); try { fsyncSync(dfd); } finally { closeSync(dfd); } } catch { /* Windows: directory fsync unsupported */ }
   }
 
+  /** Merge tombstones written by another process sharing this data dir (later stamp wins),
+   *  so persisting never resurrects a peer's deletions by overwriting its tombstones. */
+  private mergeTombstonesFromDisk(): void {
+    try {
+      const raw = JSON.parse(readFileSync(join(this.dataDir, 'deleted.json'), 'utf8')) as unknown;
+      if (!isObj(raw)) return;
+      for (const [id, at] of Object.entries(raw)) {
+        if (typeof at !== 'string') continue;
+        const cur = this.tombstones.get(id);
+        if (cur === undefined || at > cur) this.tombstones.set(id, at);
+      }
+    } catch { /* none yet */ }
+  }
+
   private persistTombstones(): void {
+    this.mergeTombstonesFromDisk();
     try { this.writeAtomic(join(this.dataDir, 'deleted.json'), JSON.stringify(Object.fromEntries(this.tombstones))); }
     catch (e) { console.warn(`OpenLabel: could not persist deletion tombstones (${e instanceof Error ? e.message : String(e)})`); }
   }
 
   /** When this document was deleted locally (sync uses it to avoid resurrection), if ever. */
-  tombstone(id: string): string | undefined { return this.tombstones.get(id); }
-  listTombstones(): [string, string][] { return [...this.tombstones.entries()]; }
+  tombstone(id: string): string | undefined { this.mergeTombstonesFromDisk(); return this.tombstones.get(id); }
+  listTombstones(): [string, string][] { this.mergeTombstonesFromDisk(); return [...this.tombstones.entries()]; }
 
   private save(stored: StoredDocument): void {
     this.writeAtomic(join(this.dir, documentFileName(stored.id)), JSON.stringify(stored));
@@ -405,8 +441,20 @@ export class DocumentStore extends EventEmitter {
   /** Replace a document wholesale (used by sync); keeps revision, status and signatures as sent. Returns false when a newer local deletion kept the document deleted. */
   putSynced(stored: StoredDocument, by?: string): boolean {
     assertStoredDocument(stored);
+    this.mergeTombstonesFromDisk();
     const tomb = this.tombstones.get(stored.id);
     if (tomb !== undefined && stored.updatedAt <= tomb) return false; // older than our deletion: stay deleted
+    // Never roll back a newer local copy with a stale incoming one (same ordering as sync's cmpListed).
+    const existing = this.get(stored.id);
+    if (existing) {
+      const rank = (s?: string): number => (s === 'approved' ? 3 : s === 'review' ? 2 : s === 'retired' ? 1 : 0);
+      const cmp = (stored.updatedAt ?? '') !== (existing.updatedAt ?? '')
+        ? ((stored.updatedAt ?? '') < (existing.updatedAt ?? '') ? -1 : 1)
+        : (stored.rev ?? 0) !== (existing.rev ?? 0)
+          ? (stored.rev ?? 0) - (existing.rev ?? 0)
+          : rank(stored.status) - rank(existing.status);
+      if (cmp <= 0) return false;
+    }
     const doc = stored.document.metadata && !Array.isArray(stored.document.metadata.revisions)
       ? { ...stored.document, metadata: { ...stored.document.metadata, revisions: [] } }
       : stored.document;
@@ -418,8 +466,40 @@ export class DocumentStore extends EventEmitter {
     return true;
   }
 
+  /** Re-scan the documents directory for copies this instance has not indexed (another
+   *  process sharing the data dir may have saved/deleted documents since our boot). */
+  private refreshIndexFromDisk(): void {
+    try {
+      const seen = new Set<string>();
+      for (const f of readdirSync(this.dir).filter((n) => n.endsWith('.json'))) {
+        let sig: string;
+        try { const st = statSync(join(this.dir, f)); sig = `${st.size}:${st.mtimeMs}`; } catch { continue; }
+        seen.add(f);
+        if (this.fileSigs.get(f) === sig && this.parsedCache.has(f)) continue;
+        this.fileSigs.set(f, sig);
+        try {
+          const s = JSON.parse(readFileSync(join(this.dir, f), 'utf8')) as StoredDocument;
+          if (s && typeof s.id === 'string' && s.id && s.document && typeof s.document === 'object' && !Array.isArray(s.document)) {
+            this.parsedCache.set(f, { id: s.id, file: f, name: s.document.name, updatedAt: s.updatedAt, rev: s.rev ?? s.revisions?.length ?? 0, status: s.status ?? 'draft' });
+          } else this.parsedCache.delete(f);
+        } catch { this.parsedCache.delete(f); }
+      }
+      for (const f of [...this.fileSigs.keys()]) if (!seen.has(f)) { this.fileSigs.delete(f); this.parsedCache.delete(f); }
+      const found = new Map<string, { file: string; name: string; updatedAt: string; rev: number; status: DocStatus }>();
+      for (const cand of this.parsedCache.values()) {
+        const prev = found.get(cand.id);
+        const newer = !prev
+          || cand.updatedAt > prev.updatedAt
+          || (cand.updatedAt === prev.updatedAt && cand.rev > prev.rev)
+          || (cand.updatedAt === prev.updatedAt && cand.rev === prev.rev && cand.file === documentFileName(cand.id) && prev.file !== documentFileName(cand.id));
+        if (newer) found.set(cand.id, cand);
+      }
+      this.index.clear();
+      for (const [id, v] of found) this.index.set(id, { name: v.name, updatedAt: v.updatedAt, rev: v.rev, status: v.status });
+    } catch { /* directory unreadable: keep the in-memory index */ }
+  }
+
   get(id: string): StoredDocument | undefined {
-    if (!this.index.has(id)) return undefined;
     const normalize = (s: StoredDocument): StoredDocument => ({ ...s, rev: s.rev ?? s.revisions?.length ?? 0, status: s.status ?? 'draft', signatures: s.signatures ?? [] });
     const usable = (s: StoredDocument): boolean => !!s && s.id === id && !!s.document && typeof s.document === 'object' && !Array.isArray(s.document);
     try {
@@ -444,12 +524,14 @@ export class DocumentStore extends EventEmitter {
   }
 
   list() {
+    this.refreshIndexFromDisk();
     return [...this.index.entries()]
       .map(([id, v]) => ({ id, ...v, revisions: v.rev }))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   delete(id: string, by?: string): boolean {
+    this.refreshIndexFromDisk();
     if (!this.index.has(id)) return false;
     // Remove the file before forgetting the index entry: if removal fails, the document
     // is still listed and the delete can be retried instead of resurrecting on restart.

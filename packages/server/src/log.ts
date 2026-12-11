@@ -289,7 +289,7 @@ export class Logger {
 
 const RESERVED = ['seq', 't', 'level', 'scope', 'msg'] as const;
 /** Control characters (newlines, terminal escapes) escaped, so a logged value cannot forge console lines. */
-const printable = (s: string): string => s.replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const printable = (s: unknown): string => String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 /** `key=value` pairs for the console; nested values as JSON. */
 function compact(o: Record<string, unknown>): string {
