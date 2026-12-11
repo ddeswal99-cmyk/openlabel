@@ -1,6 +1,6 @@
 # BarTender feature inventory & OpenLabel coverage
 
-> Re-audited 2026-12-07 against the code: every ✅ below is implemented, reachable from the API, CLI or designer, and covered by an automated test (details in each row). 🟡 rows say exactly what is missing; ⬜ rows are deliberately not built.
+> Re-audited 2026-12-11 against the code: every ✅ below is implemented, reachable from the API, CLI or designer, and covered by an automated test (details in each row). 🟡 rows say exactly what is missing; ⬜ rows are deliberately not built. Post-2026-12-07 additions are included: user accounts with sessions and per-user feature switches (§6), the plugin system (§11) and structured logging (§12).
 
 Compiled from Seagull Scientific's public feature-comparison, technical-specifications
 and product pages (2026). Editions: **S**=Starter, **P**=Professional, **A**=Automation,
@@ -71,7 +71,7 @@ every feature BarTender advertises now has a row, including the ones we do not b
 
 | # | Feature | Editions | OpenLabel |
 |---|---|---|---|
-| 3.1 | 12,000+ printer drivers | S–E | 🟡 Native ZPL/EPL/TSPL/TSPL2 (multi-up sheets, margins, white-on-black, control-character safe), raw TCP 9100, CUPS, **Windows spooler (not yet run on Windows)**; no vendor driver library |
+| 3.1 | 12,000+ printer drivers | S–E | 🟡 Native ZPL/EPL/TSPL/TSPL2 (multi-up sheets, margins, white-on-black, control-character safe), raw TCP 9100, CUPS, **Windows spooler (Windows build shipped; not yet verified on Windows hardware)**; no vendor driver library |
 | 3.2 | Optimized printing | S–E | ✅ vector output, 203/300 dpi sizing |
 | 3.3 | Printer configuration & diagnostics | S–E | ✅ Reachability check, Zebra status (`~HS`: out of media, head open, ribbon, temperature…), test label, printer lists (CUPS / Windows) |
 | 3.4 | On-demand and batch printing | S–E | ✅ copies + records → jobs |
@@ -123,7 +123,7 @@ every feature BarTender advertises now has a row, including the ones we do not b
 
 | # | Feature | Editions | OpenLabel |
 |---|---|---|---|
-| 6.1 | Role-based permission management | E | ✅ bearer tokens mapped to viewer/operator/designer/admin |
+| 6.1 | Role-based permission management | E | ✅ user accounts (default on `serve`) or bearer tokens, mapped to viewer/operator/designer/admin, plus per-user feature switches (plugins, printing, exports, data sources, library) enforced server-side — see USERS.md |
 | 6.2 | Centralized document storage | E | ✅ server document library on disk |
 | 6.3 | Revision control for documents | E | ✅ last 25 revisions per document, audit log |
 | 6.4 | Optimized label-design workflows | E | ✅ Layers, wizard, templates, library, approval workflow, rules |
@@ -132,7 +132,7 @@ every feature BarTender advertises now has a row, including the ones we do not b
 | 6.7 | On-prem ⇄ cloud content sync | C/E | ✅ `openlabel sync <url>` / `POST /api/sync`: push, pull or both between servers (newest wins), approvals travel along; on demand, not continuous |
 | 6.8 | File check-in / check-out locking | E | 🟡 Stale-save conflict detection (HTTP 409) with overwrite or reload; no document check-out lock |
 | 6.9 | Cloud Spaces (per-team/site isolation) | C | ⬜ One shared library; run separate servers or scoped tokens per team |
-| 6.10 | Single sign-on (OIDC, Microsoft Entra ID, PingID) | C/E | ⬜ Bearer tokens only |
+| 6.10 | Single sign-on (OIDC, Microsoft Entra ID, PingID) | C/E | 🟡 Local user accounts with sign-up modes (open/approval/off), server-side sessions, CSRF tokens and lockout; no OIDC/SSO federation — legacy bearer tokens also accepted |
 
 ## 7. Security, monitoring & alerts
 
@@ -161,7 +161,7 @@ every feature BarTender advertises now has a row, including the ones we do not b
 | Feature | BarTender | OpenLabel |
 |---|---|---|
 | OS | Windows only | Linux, Windows, macOS, Web (headless) |
-| Runtime | .NET Framework 4.8 + SQL Server | one self-contained binary (Bun), or Node ≥ 22 |
+| Runtime | .NET Framework 4.8 + SQL Server | one self-contained binary (Bun), or Node ≥ 20 |
 | Deployment | installer + license server | single binary (CLI + server + `desktop` mode), Docker |
 | Database | SQL Server for history/reprint | JSON files in the data directory; no database server |
 
@@ -177,6 +177,30 @@ self-hosted open-source tool has no equivalent and needs none.
 | Customer Success, Standard & Premium Maintenance and Support | Community and self-support |
 | Private / semi-private cloud and sandbox environments | Deploy another instance |
 | Workstation and printer-based licensing options | MIT, unlimited printers and users (section 8) |
+
+## 11. Plugins & extensibility
+
+| # | Feature | OpenLabel |
+|---|---|---|
+| 11.1 | Plugin packages | ✅ `.zip`/`.olplugin` archives or a bare `plugin.json`, installed from the designer (File → Plugins…) or the CLI; enable/disable/uninstall and in-process restart |
+| 11.2 | Data contributions | ✅ label stock presets, templates, UI translations and themes |
+| 11.3 | Code contributions | ✅ symbols, GS1 application identifiers and custom object types (`main.core`); server routes, print/document event reactions, settings and secrets (`main.server`) |
+| 11.4 | Governance | ✅ admin policy: server-wide approved list, optional signed-plugins-only mode (Ed25519, admin override pinned to the exact file hash), per-user install rights; non-admin installers need trusted signatures for code plugins and cannot downgrade; labels using disallowed plugins are refused by the server |
+| 11.5 | Safety | ✅ safe mode (`openlabel serve --safe-mode` / `OPENLABEL_PLUGINS=off`, designer `?safe=1`); plugin asset folders are fingerprint-verified on every serve. Plugin code otherwise runs with the server's full rights — install only trusted plugins |
+| 11.6 | Browser UI panels (`main.web`) | 🟡 Designed (ADR-010/011); not run yet |
+
+See [PLUGINS.md](PLUGINS.md) for authoring and policy detail.
+
+## 12. Logging & operations
+
+| # | Feature | OpenLabel |
+|---|---|---|
+| 12.1 | Structured server log | ✅ JSON lines to `<data-dir>/logs/openlabel.log` (0600, 10 MB × 5 rotation), pretty `info`-and-above on the console, last 5000 entries in memory; **on by default at `debug`** |
+| 12.2 | In-app log viewer | ✅ Logs dialog over `/api/logs*`; every response carries `x-request-id` for correlation |
+| 12.3 | Browser log | ✅ designer logger at `debug`; warn/error batched to the server |
+| 12.4 | Secret hygiene | ✅ passwords, tokens, cookies, keys, hashes and URL credentials redacted before logging; unauthenticated log flooding is rate-limited and counted, not written |
+
+See [LOGGING.md](LOGGING.md).
 
 ## What OpenLabel deliberately does not clone
 - License enforcement, activation and the Seagull License Server.

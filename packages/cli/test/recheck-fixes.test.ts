@@ -39,7 +39,9 @@ describe('serve validation happens before side effects', () => {
     expect(existsSync(dataDir)).toBe(false);
     expect((await run(['serve', '--port=', '--data-dir', dataDir], dir)).code).toBe(1);
     expect(existsSync(dataDir)).toBe(false);
-  });
+    // Three CLI process spawns via tsx; under full-suite parallel load this
+    // legitimately exceeds the default 5 s test timeout.
+  }, 60_000);
 });
 
 describe('plugin policy atomicity', () => {
