@@ -230,8 +230,10 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
   for (const target of targets) {
     const started = Date.now();
     try {
-      await sendToTarget(parts, format, copies, target, options.fileRoot, options.onOutput);
-      options.onAttempt?.({ target, ok: true, ms: Date.now() - started, bytes });
+      // Callbacks are isolated: a logging/output callback that throws after delivery must
+      // not be mistaken for a failed send (which would reprint on the next target).
+      await sendToTarget(parts, format, copies, target, options.fileRoot, (ps) => { try { options.onOutput?.(ps); } catch { /* callback fault, not a send fault */ } });
+      try { options.onAttempt?.({ target, ok: true, ms: Date.now() - started, bytes }); } catch { /* see above */ }
       // A PNG file holds one picture: copies only exist once it reaches a printer.
       const fileImages = format === 'png' && (target.transport === 'file' || target.transport === 'download');
       return {
@@ -251,7 +253,7 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
         renderedAt: now.toISOString(),
       };
     } catch (e) {
-      options.onAttempt?.({ target, ok: false, ms: Date.now() - started, bytes, error: e instanceof Error ? e.message : String(e) });
+      try { options.onAttempt?.({ target, ok: false, ms: Date.now() - started, bytes, error: e instanceof Error ? e.message : String(e) }); } catch { /* callback fault */ }
       errors.push(`${target.transport}:${target.host ?? target.name ?? target.path ?? ''} → ${e instanceof Error ? e.message : String(e)}`);
       if (isPrintRefusal(e)) refusals++;
     }

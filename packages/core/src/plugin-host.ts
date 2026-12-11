@@ -139,8 +139,12 @@ export class CorePluginHost {
         await withTimeout(Promise.resolve(module.activate(ctx)), timeoutMs, `Activating ${data.id}`);
         const missing = data.objectTypes.filter((o) => !getObjectType(o.type)?.renderer).map((o) => o.type);
         if (missing.length) this.logger(data.id).warn(`declared object types without a renderer: ${missing.join(', ')}`);
-        const unregistered = data.printTransports.filter((tr) => !getPrintTransport(tr.id)).map((tr) => tr.id);
-        if (unregistered.length) this.logger(data.id).warn(`declared print transports never registered: ${unregistered.join(', ')}`);
+        // Print transports register from the browser entry, so only a browser-runtime load
+        // can judge them; server/cli loads would always false-alarm.
+        if (this.host.runtime === 'browser') {
+          const unregistered = data.printTransports.filter((tr) => !getPrintTransport(tr.id)).map((tr) => tr.id);
+          if (unregistered.length) this.logger(data.id).warn(`declared print transports never registered: ${unregistered.join(', ')}`);
+        }
       }
       store.add(markPluginLoaded(data.id, data.version, data.name));
       if (this.inflight.get(data.id)?.token !== token) { store.dispose(); return; } // unload() ran while this load was in flight

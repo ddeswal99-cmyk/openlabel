@@ -333,5 +333,6 @@ function stripCredentials(h: Record<string, string | string[] | undefined>): Rec
   delete out.authorization;
   delete out.cookie;
   delete out['x-openlabel-csrf'];
+  delete out['x-csrf-token'];
   return out;
 }

@@ -131,7 +131,7 @@ export class Logger {
     this.consoleMode = opts.console ?? 'off';
     if (opts.dir) {
       try {
-        mkdirSync(opts.dir, { recursive: true });
+        mkdirSync(opts.dir, { recursive: true, mode: 0o700 });
         this.file = join(opts.dir, 'openlabel.log');
         this.open();
       } catch (e) {

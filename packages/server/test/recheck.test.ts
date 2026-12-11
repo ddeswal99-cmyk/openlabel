@@ -281,7 +281,9 @@ describe('socket trigger and webhooks', () => {
       setTimeout(() => reject(new Error('timeout waiting for socket reply')), 5000);
     });
     try {
-      expect(await reply(JSON.stringify({ documentId: 'missing-doc', records: [{ sku: '1' }] }))).toMatch(/ERR/);
+      // A client-supplied documentId is ignored: the configured document is authoritative.
+      expect(await reply(JSON.stringify({ documentId: 'missing-doc', records: [{ sku: '1' }] }))).toMatch(/OK/);
+      expect(await reply('{not json')).toMatch(/ERR/);
       expect(await reply(JSON.stringify({ records: [{ sku: '1' }] }))).toMatch(/OK/);
     } finally { socket.destroy(); await s.app.close(); }
   });

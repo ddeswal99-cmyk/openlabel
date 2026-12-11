@@ -1,6 +1,6 @@
 {
   "name": "@openlabel/plugin-api",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "license": "MIT",
   "type": "module",
   "description": "OpenLabel plugin manifest schema, validator and host API types (no runtime dependencies)",

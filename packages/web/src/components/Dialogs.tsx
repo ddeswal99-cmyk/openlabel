@@ -303,20 +303,25 @@ export function PrintDialog() {
     printSubmit.inFlight = true;
     writeLocal('openlabel:print', JSON.stringify(cfg));
     const st = s();
+    // Snapshot the document/records now: an import or edit landing during the awaits below
+    // must not swap the label under the in-flight job.
+    const docSnap = st.doc;
+    const recordsSnap = st.records;
+    const activeSnap = st.activeRecord;
     try {
       const def = transportDef ?? (await ensureTransport(active));
       if (!def) { st.toast('Print transport plugin could not be loaded', 'error'); return; }
       let recs: Record<string, unknown>[];
       if (scope === 'source') {
-        const res = await api<{ records: Record<string, unknown>[] }>('/api/data/query', { document: st.doc });
+        const res = await api<{ records: Record<string, unknown>[] }>('/api/data/query', { document: docSnap });
         recs = Array.isArray(res.records) ? res.records : [];
         if (!recs.length) throw new Error('The data source returned no records');
       } else {
-        recs = scope === 'all' ? st.records : [st.records[st.activeRecord] ?? {}];
+        recs = scope === 'all' ? recordsSnap : [recordsSnap[activeSnap] ?? {}];
       }
-      const merged = recs.map((r) => ({ ...(st.doc.defaults ?? {}), ...r }));
+      const merged = recs.map((r) => ({ ...(docSnap.defaults ?? {}), ...r }));
       printLog.info('printing via plugin transport', { transport: active, format: cfg.format, printer: cfg.printer, copies, records: merged.length });
-      const result = await def.print({ doc: st.doc, format: cfg.format, printer: cfg.printer, copies, dpi: cfg.dpi, records: merged, render: transportRender() });
+      const result = await def.print({ doc: docSnap, format: cfg.format, printer: cfg.printer, copies, dpi: cfg.dpi, records: merged, render: transportRender() });
       printLog.info('printed via plugin transport', { transport: active, labels: result.labels, printer: result.printer });
       st.toast(`Printed ${result.labels} label(s) \u2192 ${def.label}: ${result.printer}`, 'success');
       st.set({ dialog: null });
@@ -336,18 +341,25 @@ export function PrintDialog() {
     writeLocal('openlabel:print', JSON.stringify({ ...cfg, transport: active, ...(active === 'file' ? { fileMode } : {}) }));
     const st = s();
     const downloading = active === 'file' && fileMode === 'download';
-    const failover = [
-      { transport: downloading ? 'download' : active, host: cfg.host || undefined, port: cfg.port, name: cfg.printer || undefined, path: cfg.path || undefined },
-      // Backup printers only apply to network printing (a remembered list must not follow a file/system job).
-      ...(active === 'tcp' && cfg.backup ? cfg.backup.split(',').map((h) => h.trim()).filter(Boolean).map((h) => {
-        const [host, portText] = h.split(':');
-        const port = Number(portText);
-        return { transport: 'tcp' as const, host: host!.trim(), port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9100 };
-      }) : []),
-    ];
     const started = performance.now();
-    printLog.info('print submitted', { document: st.doc.name, transport: downloading ? 'download' : active, format: cfg.format, copies, dpi: cfg.dpi, scope, targets: failover.length });
     try {
+      // Built inside the try: a malformed remembered config (e.g. a non-string `backup` from
+      // an older shape) must surface as a print failure toast, not wedge the dialog busy.
+      const backupText = typeof cfg.backup === 'string' ? cfg.backup : '';
+      const parseBackup = (h: string): { host: string; port: number } => {
+        const bracket = /^\[(.+)\](?::(\d+))?$/.exec(h);
+        if (bracket) return { host: bracket[1]!, port: bracket[2] && Number(bracket[2]) >= 1 && Number(bracket[2]) <= 65535 ? Number(bracket[2]) : 9100 };
+        const parts = h.split(':');
+        if (parts.length > 2) return { host: h, port: 9100 }; // bare IPv6 without brackets/port
+        const port = Number(parts[1]);
+        return { host: (parts[0] ?? '').trim(), port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9100 };
+      };
+      const failover = [
+        { transport: downloading ? 'download' : active, host: cfg.host || undefined, port: cfg.port, name: cfg.printer || undefined, path: cfg.path || undefined },
+        // Backup printers only apply to network printing (a remembered list must not follow a file/system job).
+        ...(active === 'tcp' && backupText ? backupText.split(',').map((h) => h.trim()).filter(Boolean).map((h) => ({ transport: 'tcp' as const, ...parseBackup(h) })) : []),
+      ];
+      printLog.info('print submitted', { document: st.doc.name, transport: downloading ? 'download' : active, format: cfg.format, copies, dpi: cfg.dpi, scope, targets: failover.length });
       const job = await api<{ labels: number; target?: string; automationErrors?: string[]; pluginDrift?: string[]; files?: { name: string; mime: string; data: string }[] }>('/api/print', {
         document: st.doc, format: cfg.format, copies, dpi: cfg.dpi, failover, printPassword: password || undefined,
         ...(scope === 'current' ? { records: [st.records[st.activeRecord] ?? {}] } : scope === 'all' ? { records: st.records } : { allRecords: true }),
@@ -627,7 +639,7 @@ function TokenField() {
     }
   }, []);
   return <>
-    <TextField label="Bearer token (only needed when the server uses OPENLABEL_TOKENS)" value={token} wide mono onChange={(v) => {
+    <TextField password label="Bearer token (only needed when the server uses OPENLABEL_TOKENS)" value={token} wide mono onChange={(v) => {
       setToken(v);
       const trimmed = v.trim();
       if (trimmed) {

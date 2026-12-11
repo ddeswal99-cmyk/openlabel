@@ -43,6 +43,9 @@ interface State {
   tab: Tab;
   records: Record<string, unknown>[];
   activeRecord: number;
+  /** Bumped on every record edit/import of records, so an in-flight file import can tell
+   *  that record edits made while it decoded would be overwritten. */
+  recordsVersion: number;
   history: HistoryEntry[];
   future: HistoryEntry[];
   dirty: boolean;
@@ -228,6 +231,7 @@ export const useStore = create<State>((set, get) => {
     // Restore the records that belong to the autosaved document, not a blank record.
     records: inlineRecords(restored.doc) ?? [{ ...(restored.doc.defaults ?? {}) }],
     activeRecord: 0,
+    recordsVersion: 0,
     history: [],
     future: [],
     dirty: savedSnapshot === null ? restored.hadAutosave === true : restoredKey !== savedSnapshot,
@@ -398,7 +402,7 @@ export const useStore = create<State>((set, get) => {
       // CSV/JSON file by patching the doc and then setting the same records): applying twice
       // would spend two undo steps on one import.
       if (doc.data?.kind === 'inline' && doc.data.records !== (records as never)) apply(withRecords(doc, list), 'records');
-      set({ records: list, activeRecord: 0 });
+      set((s) => ({ records: list, activeRecord: 0, recordsVersion: s.recordsVersion + 1 }));
     },
     setActiveRecord: (i) => set((s) => ({ activeRecord: Math.max(0, Math.min(s.records.length - 1, i)) })),
     patchRecord: (values) => {
@@ -406,7 +410,7 @@ export const useStore = create<State>((set, get) => {
       const records = [...s.records];
       records[s.activeRecord] = { ...(records[s.activeRecord] ?? {}), ...values };
       if (s.doc.data?.kind === 'inline') apply(withRecords(s.doc, records), 'record');
-      set({ records });
+      set((s) => ({ records, recordsVersion: s.recordsVersion + 1 }));
     },
     toast: (text, kind = 'info') => {
       const id = ++toastSeq;
@@ -517,7 +521,7 @@ export class ApiError extends Error {
 }
 
 /** fetch wrapper for the OpenLabel API (adds the optional bearer token, surfaces errors with their code). */
-export async function api<T = unknown>(path: string, body?: unknown, raw = false, method?: string): Promise<T> {
+async function apiOnce<T = unknown>(path: string, body?: unknown, raw = false, method?: string): Promise<T> {
   const token = csrfToken ? null : storedToken();
   const verb = method ?? (body === undefined ? 'GET' : 'POST');
   // The log endpoints are not logged themselves (the viewer polls; reports must not loop).
@@ -569,6 +573,26 @@ export async function api<T = unknown>(path: string, body?: unknown, raw = false
   const text = await res.text();
   if (!text) return text as unknown as Promise<T>;
   try { return JSON.parse(text) as T; } catch { return text as unknown as Promise<T>; }
+}
+
+/**
+ * API call with session recovery: a 403 CSRF (another tab rotated the token — e.g. a password
+ * change in tab A leaves tab B holding the stale one) or MUST_CHANGE_PASSWORD (an admin reset
+ * the password mid-session) is refused by the auth hook BEFORE the handler runs, so refreshing
+ * the session via /api/auth/me and retrying once cannot double-apply anything.
+ */
+export async function api<T = unknown>(path: string, body?: unknown, raw = false, method?: string): Promise<T> {
+  try { return await apiOnce<T>(path, body, raw, method); }
+  catch (e) {
+    if (!(e instanceof ApiError) || (e.code !== 'CSRF' && e.code !== 'MUST_CHANGE_PASSWORD')) throw e;
+    if (path.startsWith('/api/auth/me') || path.startsWith('/api/auth/config')) throw e;
+    try {
+      const me = await apiOnce<{ user?: AccountUser; csrfToken?: string | null }>('/api/auth/me');
+      if (me?.csrfToken !== undefined) setCsrfToken(me.csrfToken ?? null);
+      if (me?.user && useStore.getState().account) useStore.getState().set({ account: me.user });
+    } catch { throw e; }
+    return apiOnce<T>(path, body, raw, method);
+  }
 }
 
 // Browser warnings/errors go to the server log (dropped silently when signed out or offline).

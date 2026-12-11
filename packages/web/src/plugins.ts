@@ -68,8 +68,15 @@ export function retryPluginLoad(id: string): Promise<void> {
 }
 
 /** Called once the contributions are known: registers data-only plugins, installs the loader. */
+let pluginRuntimeInitialized = false;
+let pluginRuntimeUnsubscribe: (() => void) | undefined;
+
 export function initPluginRuntime(c: DeclarativeContributions): void {
   if (browserSafeMode()) return;
+  // Re-initialising (sign-out/in cycles, transports' own first use) must not stack another
+  // store subscription each time: keep the first, refresh the registry data only.
+  const already = pluginRuntimeInitialized;
+  pluginRuntimeInitialized = true;
   const urls = new Map(c.coreModules.map((m) => [m.pluginId, m]));
   const ids = new Set<string>([...c.objectTypes, ...c.symbols, ...c.gs1Ais, ...(c.printTransports ?? [])].map((x) => x.pluginId));
   for (const m of c.coreModules) ids.add(m.pluginId);
@@ -102,5 +109,5 @@ export function initPluginRuntime(c: DeclarativeContributions): void {
     if (missingPlugins(doc).some((m) => byId.has(m.id) && !host.isActive(m.id))) void ensurePluginsFor(doc);
   };
   check(useStore.getState().doc);
-  useStore.subscribe((s) => check(s.doc));
+  if (!already && !pluginRuntimeUnsubscribe) pluginRuntimeUnsubscribe = useStore.subscribe((s) => check(s.doc));
 }

@@ -1,6 +1,7 @@
 import type { DataSource, LabelDocument } from './types.js';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { evaluateCondition } from './expr.js';
 
 export interface LoadOptions {
@@ -13,7 +14,19 @@ export interface LoadOptions {
   allowHosts?: string[];
   /** Runs a SELECT on a named server-side connection (Postgres, MySQL, SQLite). */
   sql?: (connection: string, query: string) => Promise<RecordData[]>;
+  /** Stop loading after this many records (one extra is fetched to detect overflow where the
+   *  source supports it); undefined = no explicit limit beyond the source caps below. */
+  limit?: number;
 }
+
+/** A data file larger than this is refused before it is read into memory. */
+export const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
+/** SQL result cap: one extra row past a round number so callers can tell "more exists". */
+export const MAX_SQL_ROWS = 100_001;
+/** SQLite queries run in a worker (DatabaseSync blocks the event loop) and are bounded. */
+export const SQLITE_TIMEOUT_MS = 30_000;
+
+export const stripBom = (s: string): string => (s.startsWith('\uFEFF') ? s.slice(1) : s);
 
 export type RecordData = Record<string, unknown>;
 
@@ -48,9 +61,16 @@ function delimitedRows(text: string, delimiter: string): string[][] {
 }
 
 export function parseDelimited(text: string, delimiter: string): RecordData[] {
-  const rows = delimitedRows(text.replace(/^\uFEFF/, ''), delimiter);
+  if (delimiter.length !== 1) throw new Error(`CSV delimiter must be a single character, got ${JSON.stringify(delimiter)}`);
+  const rows = delimitedRows(stripBom(text), delimiter);
   if (!rows.length) return [];
-  const headers = rows[0]!.map((h) => h.trim());
+  // Blank headers get a generated name and duplicates are suffixed, so no column is silently lost.
+  const seen = new Map<string, number>();
+  const headers = rows[0]!.map((h, i) => {
+    const base = h.trim() || `col${i + 1}`;
+    const n = (seen.get(base) ?? 0) + 1; seen.set(base, n);
+    return n === 1 ? base : `${base}_${n}`;
+  });
   return rows.slice(1).map((cells) => {
     const rec: RecordData = {};
     headers.forEach((h, i) => { rec[h] = cells[i] ?? ''; });
@@ -129,7 +149,9 @@ function cellValue(v: unknown): unknown {
 }
 
 /** Remove SQL string literals, quoted identifiers and comments (block comments nest in PostgreSQL). */
-export function stripSqlNoise(sql: string): string {
+export type SqlDialect = 'postgres' | 'mysql' | 'sqlite';
+
+export function stripSqlNoise(sql: string, dialect: SqlDialect = 'postgres'): string {
   let out = '';
   let i = 0;
   while (i < sql.length) {
@@ -148,10 +170,12 @@ export function stripSqlNoise(sql: string): string {
       continue;
     }
     if (c === '/' && sql[i + 1] === '*') {
+      // Only PostgreSQL nests block comments; in MySQL/SQLite the first */ ends it, so a
+      // nested-looking comment must not hide the code after it from the guard.
       let depth = 1;
       i += 2;
       while (i < sql.length && depth > 0) {
-        if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; }
+        if (dialect === 'postgres' && sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; }
         else if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; }
         else i++;
       }
@@ -171,7 +195,8 @@ export function stripSqlNoise(sql: string): string {
       continue;
     }
     if (c === '"' || c === '`') { i++; while (i < sql.length && sql[i] !== c) i++; i++; out += ' '; continue; }
-    if (c === '$') {
+    if (c === '$' && dialect === 'postgres') {
+      // Dollar-quoting exists only in PostgreSQL; elsewhere $ starts a parameter, not a string.
       const m = /^\$[A-Za-z_][A-Za-z_0-9]*\$|^\$\$/.exec(sql.slice(i));
       if (m) {
         const end = sql.indexOf(m[0], i + m[0].length);
@@ -194,8 +219,8 @@ const SQL_WRITES = new Set(['insert', 'update', 'delete', 'drop', 'create', 'alt
 /** Keywords after which a verb-named word is an identifier (table/column/alias), not a statement. */
 const SQL_IDENT_PREV = new Set(['as', 'select', 'from', 'join', 'inner', 'left', 'right', 'full', 'cross', 'outer', 'natural', 'where', 'and', 'or', 'on', 'by', 'using', 'when', 'then', 'else', 'case', 'having']);
 
-export function assertSelectOnly(query: string, what = 'SQL source query'): void {
-  const stripped = stripSqlNoise(query).trim();
+export function assertSelectOnly(query: string, what = 'SQL source query', dialect: SqlDialect = 'postgres'): void {
+  const stripped = stripSqlNoise(query, dialect).trim();
   if (!/^(select|with)\b/i.test(stripped)) throw new Error(`${what} must be a SELECT`);
   const body = stripped.endsWith(';') ? stripped.slice(0, -1) : stripped;
   if (body.includes(';')) throw new Error(`${what} must be a single SELECT statement`);
@@ -255,17 +280,77 @@ function xmlRecords(xml: string): RecordData[] {
     }
   }
   const records: RecordData[] = [];
-  const walk = (n: XmlNode) => {
+  // Iterative walk: a deeply nested document must not overflow the call stack.
+  const pending: XmlNode[] = [...root.children].reverse();
+  while (pending.length) {
+    const n = pending.pop()!;
     if (n.children.length && n.children.every((c) => !c.children.length)) {
       const rec: RecordData = { ...n.attrs };
       for (const c of n.children) rec[c.name] = c.text.trim();
       records.push(rec);
-      return;
+      continue;
     }
-    n.children.forEach(walk);
-  };
-  root.children.forEach(walk);
+    for (let i = n.children.length - 1; i >= 0; i--) pending.push(n.children[i]!);
+  }
   return records;
+}
+
+const readSourceFile = (path: string): string => {
+  const st = (() => { try { return statSync(path); } catch { return undefined; } })();
+  if (st && st.size > MAX_SOURCE_BYTES) throw new Error(`Data file is too large (${st.size} bytes, at most ${MAX_SOURCE_BYTES})`);
+  return stripBom(readFileSync(path, 'utf8'));
+};
+
+/** Wrap a SELECT so at most `cap` rows come back; a trailing comment is left unwrapped. */
+export function capSelect(query: string, cap = MAX_SQL_ROWS): string {
+  let q = query.trim();
+  while (q.endsWith(';')) q = q.slice(0, -1).trimEnd();
+  if (/(^|\s)--[^\n]*$/.test(q) || q.endsWith('*/')) return query;
+  return `SELECT * FROM (${q}) LIMIT ${cap}`;
+}
+
+const SQLITE_WORKER_CODE = `
+const { parentPort } = require('worker_threads');
+parentPort.on('message', ([file, query, params, readOnly]) => {
+  let db;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(file, { readOnly: !!readOnly });
+    if (Array.isArray(params)) { db.prepare(query).run(...params); parentPort.postMessage({ ok: true, rows: [] }); }
+    else parentPort.postMessage({ ok: true, rows: db.prepare(query).all() });
+  } catch (e) { parentPort.postMessage({ ok: false, error: e instanceof Error ? e.message : String(e) }); }
+  finally { try { db?.close(); } catch {} }
+});
+`;
+
+/** Run a read-only SQLite query in a worker so a runaway query cannot freeze the event loop. */
+export function sqliteQueryRows(file: string, query: string, timeoutMs = SQLITE_TIMEOUT_MS): Promise<RecordData[]> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(SQLITE_WORKER_CODE, { eval: true });
+    const timer = setTimeout(() => { worker.terminate().catch(() => undefined); reject(new Error(`SQLite query timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs);
+    worker.once('message', (m: { ok: boolean; rows?: RecordData[]; error?: string }) => {
+      clearTimeout(timer);
+      void worker.terminate().catch(() => undefined);
+      if (m.ok) resolve(m.rows ?? []); else reject(new Error(m.error ?? 'SQLite query failed'));
+    });
+    worker.once('error', (e) => { clearTimeout(timer); reject(e); });
+    worker.postMessage([file, query, undefined, true]);
+  });
+}
+
+/** Run one bound write-back statement in a worker (same event-loop protection as reads). */
+export function sqliteRun(file: string, query: string, params: unknown[], timeoutMs = SQLITE_TIMEOUT_MS): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(SQLITE_WORKER_CODE, { eval: true });
+    const timer = setTimeout(() => { worker.terminate().catch(() => undefined); reject(new Error(`SQLite statement timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs);
+    worker.once('message', (m: { ok: boolean; error?: string }) => {
+      clearTimeout(timer);
+      void worker.terminate().catch(() => undefined);
+      if (m.ok) resolve(); else reject(new Error(m.error ?? 'SQLite statement failed'));
+    });
+    worker.once('error', (e) => { clearTimeout(timer); reject(e); });
+    worker.postMessage([file, query, params, false]);
+  });
 }
 
 export async function loadRecordsAsync(source: DataSource | undefined, opts: LoadOptions | string = {}): Promise<RecordData[]> {
@@ -273,26 +358,29 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
   const baseDir = o.baseDir ?? o.sandbox ?? process.cwd();
   const resolvePath = (p: string, b: string) => resolvePathImpl(p, b, o.sandbox, o.sandboxDeny);
   if (!source) return [{}];
+  const limited = (rows: RecordData[]) => (o.limit !== undefined && o.limit >= 0 ? rows.slice(0, o.limit) : rows);
   switch (source.kind) {
-    case 'inline': return source.records === undefined ? [{}] : asRecords(source.records, 'Inline records');
+    case 'inline': return source.records === undefined ? [{}] : limited(asRecords(source.records, 'Inline records'));
     case 'csv': {
       if (!source.path) return [{}];
-      return parseDelimited(readFileSync(resolvePath(source.path, baseDir), 'utf8'), source.delimiter ?? ',');
+      return limited(parseDelimited(readSourceFile(resolvePath(source.path, baseDir)), source.delimiter ?? ','));
     }
     case 'json': {
       if (!source.path) return [{}];
-      const parsed = JSON.parse(readFileSync(resolvePath(source.path, baseDir), 'utf8'));
-      return asRecords(parsed, `JSON data source ${source.path}`);
+      const parsed = JSON.parse(readSourceFile(resolvePath(source.path, baseDir)));
+      return limited(asRecords(parsed, `JSON data source ${source.path}`));
     }
     case 'xml': {
       if (!source.path) return [{}];
-      return xmlRecords(readFileSync(resolvePath(source.path, baseDir), 'utf8'));
+      return limited(xmlRecords(readSourceFile(resolvePath(source.path, baseDir))));
     }
     case 'xlsx': {
       if (!source.path) return [{}];
       const { default: ExcelJS } = await import('exceljs');
+      const xlsxPath = resolvePath(source.path, baseDir);
+      if (statSync(xlsxPath).size > MAX_SOURCE_BYTES) throw new Error(`Data file is too large (at most ${MAX_SOURCE_BYTES} bytes)`);
       const wb = new ExcelJS.Workbook();
-      await wb.xlsx.readFile(resolvePath(source.path, baseDir));
+      await wb.xlsx.readFile(xlsxPath);
       const ws = source.sheet ? wb.getWorksheet(source.sheet) : wb.worksheets[0];
       if (!ws) throw new Error(`Worksheet not found: ${source.sheet ?? '(first sheet)'}`);
       const headerRow = ws.getRow(1);
@@ -305,27 +393,25 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
         row.eachCell((cell, col) => { rec[headers[col] ?? `col${col}`] = cellValue(cell.value); });
         out.push(rec);
       });
-      return out;
+      return limited(out);
     }
     case 'sqlite': {
       if (!source.path || !source.query) return [{}];
-      assertSelectOnly(source.query, 'SQLite query');
+      assertSelectOnly(source.query, 'SQLite query', 'sqlite');
       const file = resolvePath(source.path, baseDir);
       if ((globalThis as { Bun?: unknown }).Bun) {
         const { Database } = await import(/* @vite-ignore */ 'bun:sqlite' as string);
         const db = new Database(file, { readonly: true });
         try { return asRecords(db.query(source.query).all(), 'SQLite source'); } finally { db.close(); }
       }
-      const { DatabaseSync } = await import('node:sqlite');
-      const db = new DatabaseSync(file, { readOnly: true });
-      try { return asRecords(db.prepare(source.query).all(), 'SQLite source'); }
-      finally { db.close(); }
+      const rows = await sqliteQueryRows(file, capSelect(source.query, o.limit !== undefined ? o.limit + 1 : MAX_SQL_ROWS));
+      return limited(asRecords(rows, 'SQLite source'));
     }
     case 'sql': {
       if (!source.connection || !source.query) throw new Error('sql source needs a connection and a query');
       if (!o.sql) throw new Error('SQL connections are not available here (configure OPENLABEL_DB_<NAME> on the server)');
       assertSelectOnly(source.query, 'SQL source query');
-      return asRecords(await o.sql(source.connection, source.query), 'SQL source');
+      return limited(asRecords(await o.sql(source.connection, source.query), 'SQL source'));
     }
     case 'rest': {
       if (!source.url) return source.records === undefined ? [{}] : asRecords(source.records, 'REST records');
@@ -357,11 +443,22 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
             continue;
           }
           if (!res.ok) throw new Error(`REST source ${source.url} failed: ${res.status}`);
-          // Cap the body: an allow-listed host could otherwise stream unbounded JSON
-          // into memory for the full 10s window.
-          const buf = await res.arrayBuffer();
-          if (buf.byteLength > 10 * 1024 * 1024) throw new Error(`REST source ${source.url} returned more than 10 MB`);
-          parsed = JSON.parse(new TextDecoder().decode(buf));
+          // Cap the body while streaming: an allow-listed host must not be able to buffer
+          // unbounded JSON in memory for the full 10s window.
+          const chunks: Uint8Array[] = []; let total = 0;
+          if (res.body) {
+            const reader = res.body.getReader();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              if (total > 10 * 1024 * 1024) { await reader.cancel().catch(() => undefined); throw new Error(`REST source ${source.url} returned more than 10 MB`); }
+              chunks.push(value);
+            }
+          }
+          const buf = new Uint8Array(total); let off = 0;
+          for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+          parsed = JSON.parse(stripBom(new TextDecoder().decode(buf)));
           break;
         }
       } catch (e) {
@@ -371,7 +468,7 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
         clearTimeout(timer);
       }
       const records = Array.isArray(parsed) ? parsed : (isObj(parsed) && Array.isArray(parsed.records) ? parsed.records : [parsed]);
-      return asRecords(records, 'REST source');
+      return limited(asRecords(records, 'REST source'));
     }
     default:
       throw new Error(`Unsupported data source kind: ${String(source.kind)}`);
@@ -383,13 +480,13 @@ export function loadRecords(source: DataSource | undefined, baseDir = process.cw
   const resolvePath = (p: string, b: string) => resolvePathImpl(p, b);
   if (!source) return [{}];
   if (source.kind === 'csv' && source.path) {
-    return parseDelimited(readFileSync(resolvePath(source.path, baseDir), 'utf8'), source.delimiter ?? ',');
+    return parseDelimited(readSourceFile(resolvePath(source.path, baseDir)), source.delimiter ?? ',');
   }
   if (source.kind === 'json' && source.path) {
-    const parsed = JSON.parse(readFileSync(resolvePath(source.path, baseDir), 'utf8'));
+    const parsed = JSON.parse(readSourceFile(resolvePath(source.path, baseDir)));
     return asRecords(parsed, `JSON data source ${source.path}`);
   }
-  if (source.kind === 'xml' && source.path) return xmlRecords(readFileSync(resolvePath(source.path, baseDir), 'utf8'));
+  if (source.kind === 'xml' && source.path) return xmlRecords(readSourceFile(resolvePath(source.path, baseDir)));
   if (source.kind === 'inline') return source.records === undefined ? [{}] : asRecords(source.records, 'Inline records');
   return source.records === undefined ? [{}] : asRecords(source.records, 'Inline records');
 }
@@ -400,7 +497,10 @@ export function loadRecords(source: DataSource | undefined, baseDir = process.cw
  * nothing, gives an EMPTY list, so callers can refuse to print instead of printing defaults.
  */
 export async function recordsForDocument(doc: LabelDocument, opts: LoadOptions | string = {}): Promise<RecordData[]> {
-  let records = await loadRecordsAsync(doc.data, opts);
+  // A pre-load limit is only valid without a filter (limiting before filtering would
+  // silently drop matching rows past the cut).
+  const effective = doc.data?.filter && typeof opts === 'object' && opts.limit !== undefined ? { ...opts, limit: undefined } : opts;
+  let records = await loadRecordsAsync(doc.data, effective);
   const filter = doc.data?.filter;
   if (filter) {
     records = records.filter((r) => evaluateCondition(filter, {

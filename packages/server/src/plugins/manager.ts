@@ -145,7 +145,7 @@ export class PluginManager {
     this.core = new CorePluginHost({ version: host.version, apiVersion: host.apiVersion, runtime: 'server' }, (id) => this.logs.logger(id));
     this.root = join(dataDir, 'plugins');
     this.dataRoot = join(dataDir, 'plugin-data');
-    mkdirSync(this.root, { recursive: true });
+    mkdirSync(this.root, { recursive: true, mode: 0o700 });
     this.config = new PluginConfigStore(join(this.root, 'config.json'));
     this.policy = new PluginPolicyStore(join(this.root, 'policy.json'));
     // Leftovers of an install/uninstall interrupted by a crash.

@@ -368,6 +368,8 @@ function HelpDialog() {
 let importSeq = 0;
 async function handleImport(file: File, confirmDrop = false) {
   const st = useStore.getState();
+  if (printSubmit.inFlight) { st.toast('Wait for the current print to finish before opening another file.', 'error'); return; }
+  if (file.size > 64 * 1024 * 1024) { appLog.warn('import refused: file too large', { file: file.name, bytes: file.size }); st.toast(`Could not import ${file.name}: file is larger than 64 MB.`, 'error'); return; }
   // A file dropped by accident must not silently replace unsaved work (the file picker is
   // an explicit choice and does not ask; a stray drag onto the canvas is not).
   if (confirmDrop && st.dirty && !confirm(`Open “${file.name}” and discard unsaved changes to “${st.doc.name}”?`)) return;
@@ -375,6 +377,7 @@ async function handleImport(file: File, confirmDrop = false) {
   // and an import must never discard edits made while it was decoding.
   const seq = ++importSeq;
   const docAtStart = useStore.getState().doc;
+  const recordsAtStart = useStore.getState().recordsVersion;
   try {
     appLog.debug('import started', { file: file.name, bytes: file.size });
     const res = await importFile(file);
@@ -382,6 +385,12 @@ async function handleImport(file: File, confirmDrop = false) {
     if (seq !== importSeq) return; // a newer import superseded this one
     if (useStore.getState().doc !== docAtStart) {
       st.toast(`Import of ${file.name} discarded: the label changed while it was being read.`, 'error');
+      return;
+    }
+    // Record edits made while decoding (on a non-inline source they don't touch `doc`) must
+    // not be silently overwritten by a records-only import.
+    if (!res.doc && res.records && useStore.getState().recordsVersion !== recordsAtStart) {
+      st.toast(`Import of ${file.name} discarded: the records changed while the file was being read.`, 'error');
       return;
     }
     if (res.doc) st.openDocument(res.doc);
@@ -468,7 +477,7 @@ function TopBar() {
             <button role="menuitem" onClick={() => { setMenu(null); s().newDocument(); }}><Icon name="file" size={15} /> {t('New label')}</button>
             <button role="menuitem" onClick={() => { setMenu(null); fileRef.current?.click(); }}><Icon name="upload" size={15} /> {t('Open / import…')} <kbd>.json .btw .xml</kbd></button>
             <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'library' }); }}><Icon name="save" size={15} /> {t('Library…')} <kbd>Ctrl S</kbd></button>
-            <button role="menuitem" onClick={() => { setMenu(null); saveJson(s().doc); s().markSaved(); }}><Icon name="download" size={15} /> {t('Download .label.json')}</button>
+            <button role="menuitem" onClick={() => { setMenu(null); saveJson(s().doc); }}><Icon name="download" size={15} /> {t('Download .label.json')}</button>
             {pluginsAllowed && <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'plugins' }); }}><Icon name="layers" size={15} /> {t('Plugins…')}</button>}
             <button role="menuitem" onClick={() => { setMenu(null); s().set({ dialog: 'logs' }); }}><Icon name="file" size={15} /> {t('Logs…')}</button>
             <hr />

@@ -9,7 +9,10 @@
  * Drivers load on first use, so an unused connection type costs nothing.
  */
 import { resolve, sep } from 'node:path';
-import { stripSqlNoise } from '@openlabel/core/node';
+import { assertSelectOnly, capSelect, sqliteQueryRows, sqliteRun, stripSqlNoise } from '@openlabel/core/node';
+
+/** Every statement is bounded; a runaway query must not hold a pooled connection forever. */
+const STATEMENT_TIMEOUT_MS = 30_000;
 
 type Row = Record<string, unknown>;
 
@@ -66,20 +69,32 @@ export class Connections {
       const { default: postgres } = await import('postgres');
       const sql = postgres(url, { max: 2, idle_timeout: 20, connect_timeout: 10 });
       pool = {
-        run: async (q, p) => { await sql.unsafe(q, p as never[]); },
-        read: async (q) => (await sql.begin('read only', async (tx) => [...(await tx.unsafe(q))])) as Row[],
+        run: async (q, p) => { await sql.begin(async (tx) => { await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`); await tx.unsafe(q, p as never[]); }); },
+        read: async (q) => (await sql.begin('read only', async (tx) => { await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`); return [...(await tx.unsafe(q))]; })) as Row[],
         close: () => sql.end(),
       };
     } else if (kind === 'mysql') {
       const mysql = await import('mysql2/promise');
       const conn = mysql.createPool({ uri: url, connectionLimit: 2, connectTimeout: 10_000, idleTimeout: 20_000 });
       pool = {
-        run: async (q, p) => { await conn.execute(q, p as never[]); },
+        run: async (q, p) => {
+          const c = await conn.getConnection();
+          try {
+            // max_execution_time bounds SELECTs only; the client timer (destroying the
+            // connection) bounds everything else, including write-back statements.
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              c.execute(q, p as never[]),
+              new Promise((_, reject) => { timer = setTimeout(() => { c.destroy(); reject(new Error(`MySQL statement timed out after ${STATEMENT_TIMEOUT_MS / 1000}s`)); }, STATEMENT_TIMEOUT_MS); }),
+            ]).finally(() => { if (timer) clearTimeout(timer); });
+          } finally { c.release(); }
+        },
         read: async (q) => {
           const c = await conn.getConnection();
           try {
             await c.query('START TRANSACTION READ ONLY');
             try {
+              await c.query(`SET SESSION max_execution_time = ${STATEMENT_TIMEOUT_MS}`);
               const [rows] = await c.query(q);
               return Array.isArray(rows) ? (rows as Row[]) : [];
             } finally { await c.query('ROLLBACK'); }
@@ -100,12 +115,12 @@ export class Connections {
           close: async () => { rw?.close(); ro?.close(); },
         };
       } else {
-        const { DatabaseSync } = await import('node:sqlite');
-        let rw: InstanceType<typeof DatabaseSync> | undefined, ro: InstanceType<typeof DatabaseSync> | undefined;
+        // Worker-based (in core): a runaway statement cannot freeze the server's event loop.
+        let rw: { close: () => void } | undefined;
         pool = {
-          run: async (q, p) => { (rw ??= new DatabaseSync(file)).prepare(q).run(...(p as never[])); },
-          read: async (q) => (ro ??= new DatabaseSync(file, { readOnly: true })).prepare(q).all() as Row[],
-          close: async () => { rw?.close(); ro?.close(); },
+          run: async (q, p) => { await sqliteRun(file, q, p); },
+          read: async (q) => sqliteQueryRows(file, q),
+          close: async () => { rw?.close(); },
         };
       }
     }
@@ -115,10 +130,9 @@ export class Connections {
 
   /** Read-only: one SELECT / WITH statement, no parameters, executed read-only. */
   async select(name: string, query: string): Promise<Row[]> {
-    const stripped = stripSqlNoise(query).trim();
-    if (!/^(select|with)\b/i.test(stripped)) throw new Error('Only SELECT queries can be used to load data');
-    if (stripped.replace(/;$/, '').includes(';')) throw new Error('Multiple statements are not allowed');
-    return (await this.open(name)).read(query);
+    const kind = kindOf(this.urls.get(name.toLowerCase()) ?? '');
+    assertSelectOnly(query, 'SQL source query', kind);
+    return (await this.open(name)).read(capSelect(query));
   }
 
   /** Write-back: one INSERT/UPDATE/DELETE with bound parameters (never string-built). */

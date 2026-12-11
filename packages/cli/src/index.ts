@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import {
@@ -14,8 +15,12 @@ const nodeCore = () => import('@openlabel/core/node');
 const importBTW: typeof import('@openlabel/btw/node').importBTW = (...a) => btwNode!.importBTW(...a);
 let btwNode: typeof import('@openlabel/btw/node') | undefined;
 
+const cliVersion = ((): string => {
+  try { return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version ?? '0.3.0'; } catch { return '0.3.0'; }
+})();
+
 const program = new Command();
-program.name('openlabel').description('OpenLabel — open-source label and barcode software').version('0.3.0');
+program.name('openlabel').description('OpenLabel — open-source label and barcode software').version(cliVersion);
 program.hook('preAction', async (_cmd, action) => {
   if (['import', 'info', 'extract'].includes(action.name())) btwNode = await import('@openlabel/btw/node');
 });
@@ -93,7 +98,10 @@ program.command('new')
   .description('Create a label document: the sample, or an empty one sized to a stock preset')
   .option('-o, --out <path>', 'output file', 'label.json')
   .option('--stock <id>', 'start from a stock preset (see `openlabel stock`)')
-  .action(async (opts) => {
+  .action(async (opts, cmd) => {
+    // The default output name must not silently clobber an existing label.json (an explicit
+    // -o is the operator's deliberate choice).
+    if (cmd.getOptionValueSource('out') === 'default' && existsSync(opts.out)) throw new Error(`${opts.out} already exists; choose another --out or remove it`);
     if (opts.stock) {
       const { getStock, documentFromStock } = await import('@openlabel/core');
       const stock = getStock(opts.stock);
@@ -115,6 +123,7 @@ program.command('templates')
   .option('-o, --out <path>', 'write a template document')
   .option('-i, --id <id>', 'template id')
   .action(async (opts) => {
+    if (opts.id && !opts.out) throw new Error('--id needs --out (without it, templates are only listed)');
     if (opts.out) {
       const { TEMPLATE_LIBRARY } = await import('@openlabel/core');
       const entry = TEMPLATE_LIBRARY.find((t) => t.id === (opts.id ?? 'address'));
@@ -279,8 +288,13 @@ program.command('print <file>')
     const doc = await readDoc(file, opts.password);
     const { printLabel } = await nodeCore();
     const failover = (opts.failover ?? []).map((h: string) => {
-      const [host, p] = h.split(':');
-      return { transport: 'tcp' as const, host, port: p ? positiveInt('--failover port', p, 65535) : 9100 };
+      const bracket = /^\[(.+)\](?::(\d+))?$/.exec(h.trim());
+      if (bracket) return { transport: 'tcp' as const, host: bracket[1]!, port: bracket[2] ? positiveInt('--failover port', bracket[2], 65535) : 9100 };
+      const parts = h.split(':');
+      if (parts.length > 2) return { transport: 'tcp' as const, host: h.trim(), port: 9100 }; // bare IPv6, no port
+      const host = (parts[0] ?? '').trim();
+      if (!host) throw new Error(`--failover '${h}': host is required (use host, host:port, [ipv6] or [ipv6]:port)`);
+      return { transport: 'tcp' as const, host, port: parts[1] ? positiveInt('--failover port', parts[1], 65535) : 9100 };
     });
     const job = await printLabel(doc, opts.format, {
       transport: opts.transport,
@@ -415,7 +429,30 @@ plugin.command('install <file>')
   .action(async (file, opts) => {
     const { manager, audit } = await pluginManager(opts.dataDir);
     let info;
-    try { info = manager.install(basename(file), new Uint8Array(await readFile(file)), !!opts.replace); }
+    try {
+      if (basename(file) === 'plugin.json') {
+        // Installing the manifest alone would miss every sibling the plugin needs: bundle
+        // its folder instead (the same bytes zipping it by hand would produce).
+        const { zipSync } = await import('fflate');
+        const { readdirSync, readFileSync: readSync, statSync } = await import('node:fs');
+        const { join } = await import('node:path');
+        const root = dirname(file);
+        const entries: Record<string, Uint8Array> = {};
+        const walk = (rel: string): void => {
+          for (const name of readdirSync(join(root, rel))) {
+            if (name === 'node_modules' || name === '.git') continue;
+            const r = rel ? `${rel}/${name}` : name;
+            const st = statSync(join(root, r));
+            if (st.isDirectory()) walk(r);
+            else if (st.isFile()) entries[r] = readSync(join(root, r));
+          }
+        };
+        walk('');
+        info = manager.install('plugin.zip', zipSync(entries), !!opts.replace);
+      } else {
+        info = manager.install(basename(file), new Uint8Array(await readFile(file)), !!opts.replace);
+      }
+    }
     catch (e) { if ((e as { code?: string }).code === 'PLUGIN_EXISTS') throw new Error(`${(e as Error).message} (use --replace to update it)`); throw e; }
     audit('plugin-installed', `${info.id} ${info.version}${opts.replace ? ' (replaced)' : ''}`);
     console.log(`Installed ${info.displayName} ${info.version} (${info.id})${info.code.length ? ` — runs ${info.code.join('+')} code with full access` : ''}`);
@@ -452,11 +489,18 @@ plugin.command('keygen')
   .option('--out <name>', 'file name prefix', 'openlabel-plugin-signing')
   .action(async (opts) => {
     const { generateSigningKey } = await import('@openlabel/server');
-    const { writeFileSync, existsSync } = await import('node:fs');
+    const { writeFileSync, lstatSync } = await import('node:fs');
     const k = generateSigningKey();
-    if (existsSync(`${opts.out}.key`)) throw new Error(`${opts.out}.key already exists; pick another --out`);
-    writeFileSync(`${opts.out}.key`, k.privateKey, { mode: 0o600 });
-    writeFileSync(`${opts.out}.pub`, k.publicKey);
+    for (const suffix of ['key', 'pub'] as const) {
+      let st: ReturnType<typeof lstatSync> | undefined;
+      try { st = lstatSync(`${opts.out}.${suffix}`); } catch { /* absent */ }
+      if (st) {
+        if (st.isSymbolicLink()) throw new Error(`${opts.out}.${suffix} is a symlink; refusing to write through it`);
+        throw new Error(`${opts.out}.${suffix} already exists; pick another --out`);
+      }
+    }
+    writeFileSync(`${opts.out}.key`, k.privateKey, { mode: 0o600, flag: 'wx' });
+    writeFileSync(`${opts.out}.pub`, k.publicKey, { flag: 'wx' });
     console.log(`Key ${k.keyId}: private key ${opts.out}.key (keep it secret), public key ${opts.out}.pub`);
     console.log(`Trust it on a server: File → Plugins… → Policy → Trust key, or: openlabel plugin policy --trust ${opts.out}.pub --name "<name>"`);
   });
@@ -504,17 +548,24 @@ plugin.command('policy')
     if (opts.unapprove) approved = approved.filter((x: string) => !opts.unapprove.includes(x));
     const patch = { approved, requireSigned: onOff(opts.requireSigned, '--require-signed'), allowUnapproved: onOff(opts.allowUnapproved, '--allow-unapproved') };
     const changed = opts.approve || opts.unapprove || patch.requireSigned !== undefined || patch.allowUnapproved !== undefined;
-    if (changed) { pol.update(patch); audit('plugin-policy', JSON.stringify({ ...patch, approved: approved.join(',') })); }
-    if (opts.trust) {
-      if (!opts.name) throw new Error('--trust needs --name');
-      const k = pol.addKey(opts.name, readFileSync(opts.trust, 'utf8'));
-      audit('plugin-key-trusted', `${k.id} (${k.name})`);
-    }
-    if (opts.untrust) { pol.removeKey(opts.untrust); audit('plugin-key-removed', opts.untrust); }
+    // Validate everything (trust file readable, override targets installed) BEFORE applying
+    // anything: a failed command must leave the policy untouched, not half-applied.
+    const trustText = opts.trust ? readFileSync(String(opts.trust), 'utf8') : undefined;
+    if (opts.trust && !opts.name) throw new Error('--trust needs --name');
+    const overrideTargets: { id: string; allow: boolean; hash: string | undefined }[] = [];
     for (const [id, allow] of [[opts.allow, true], [opts.disallow, false]] as const) {
       if (!id) continue;
       if (!manager.installedManifest(id)) throw new Error(`Plugin not installed: ${id}`);
-      pol.setOverride(id, manager.installedHash(id), allow, 'cli');
+      overrideTargets.push({ id: id!, allow, hash: manager.installedHash(id!) });
+    }
+    if (changed) { pol.update(patch); audit('plugin-policy', JSON.stringify({ ...patch, approved: approved.join(',') })); }
+    if (opts.trust) {
+      const k = pol.addKey(opts.name!, trustText!);
+      audit('plugin-key-trusted', `${k.id} (${k.name})`);
+    }
+    if (opts.untrust) { pol.removeKey(opts.untrust); audit('plugin-key-removed', opts.untrust); }
+    for (const { id, allow, hash } of overrideTargets) {
+      pol.setOverride(id, hash, allow, 'cli');
       audit(allow ? 'plugin-override-allowed' : 'plugin-override-removed', id);
     }
     const p = pol.get();
@@ -549,11 +600,12 @@ plugin.command('doctor [target]')
 // --- user administration (recovery path when locked out of the web UI) -----------------
 // Operates directly on <data-dir>/users.json; the running server picks changes up on the
 // next request (sessions are re-checked per request), except a brand-new admin seed.
-const loadUserStore = async (dataDir?: string) => {
+const loadUserStore = async (dataDir?: string, seed = true) => {
   const { UserStore } = await import('@openlabel/server');
   const { homedir } = await import('node:os');
   const { join } = await import('node:path');
   return new UserStore(dataDir ?? process.env.OPENLABEL_DATA_DIR ?? join(homedir(), '.openlabel'), {
+    seed,
     adminPassword: process.env.OPENLABEL_ADMIN_PASSWORD,
     onAdminCreated: (username, temporaryPassword) => {
       console.log(`Created administrator "${username}" with temporary password: ${temporaryPassword} (sign in and change it immediately)`);
@@ -566,6 +618,7 @@ const userIdByName = (store: Awaited<ReturnType<typeof loadUserStore>>, username
   return u.id;
 };
 const cliPassword = async (opts: { password?: string; generate?: boolean }): Promise<string> => {
+  if (opts.generate && opts.password) throw new Error('--generate and --password cannot be used together');
   if (opts.generate) {
     const { generateTemporaryPassword } = await import('@openlabel/server');
     const pw = generateTemporaryPassword();
@@ -582,7 +635,7 @@ userCmd.command('list')
   .description('List users with roles, status and features')
   .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
   .action(async (opts) => {
-    const store = await loadUserStore(opts.dataDir);
+    const store = await loadUserStore(opts.dataDir, false);
     for (const u of store.list()) {
       const feats = Object.entries(u.features).filter(([, on]) => on).map(([k]) => k).join(',') || '(none)';
       console.log(`${u.username}\t${u.role}\t${u.status}${u.mustChangePassword ? '\tmust-change-password' : ''}\tfeatures: ${feats}`);
@@ -597,7 +650,11 @@ userCmd.command('create')
   .option('--role <role>', 'viewer | operator | designer | admin', 'viewer')
   .option('--features <list>', 'comma list of features to enable, e.g. plugins,printing (default: all but plugins)')
   .action(async (username, opts) => {
-    const { FEATURE_KEYS } = await import('@openlabel/server');
+    const { FEATURE_KEYS, validateUsername } = await import('@openlabel/server');
+    // Validate everything before generating/printing a password: a rejected create must
+    // not reveal one.
+    validateUsername(username);
+    oneOf('--role', opts.role, ['viewer', 'operator', 'designer', 'admin']);
     const store = await loadUserStore(opts.dataDir);
     const features: Record<string, boolean> = {};
     if (opts.features !== undefined) {
@@ -617,8 +674,9 @@ userCmd.command('reset-password')
   .option('--password <password>', 'password (or set OPENLABEL_USER_PASSWORD)')
   .option('--generate', 'generate and print a temporary password')
   .action(async (username, opts) => {
-    const store = await loadUserStore(opts.dataDir);
-    store.resetPassword(userIdByName(store, username), await cliPassword(opts));
+    const store = await loadUserStore(opts.dataDir, false);
+    const id = userIdByName(store, username);
+    store.resetPassword(id, await cliPassword(opts));
     console.log(`Temporary password set for ${username}`);
   });
 for (const verb of ['enable', 'disable'] as const) {
@@ -627,7 +685,7 @@ for (const verb of ['enable', 'disable'] as const) {
     .argument('<username>')
     .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
     .action(async (username, opts) => {
-      const store = await loadUserStore(opts.dataDir);
+      const store = await loadUserStore(opts.dataDir, false);
       store.updateUser(userIdByName(store, username), { status: verb === 'enable' ? 'active' : 'disabled' });
       console.log(`${username} ${verb === 'enable' ? 'enabled' : 'disabled'}`);
     });
@@ -639,7 +697,7 @@ userCmd.command('features')
   .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
   .action(async (username: string, settings: string[], opts) => {
     const { FEATURE_KEYS } = await import('@openlabel/server');
-    const store = await loadUserStore(opts.dataDir);
+    const store = await loadUserStore(opts.dataDir, false);
     const id = userIdByName(store, username);
     const current = store.list().find((u) => u.id === id)!;
     const features: Record<string, boolean> = { ...current.features };
@@ -656,7 +714,7 @@ userCmd.command('delete')
   .argument('<username>')
   .option('--data-dir <dir>', 'data directory (default ~/.openlabel)')
   .action(async (username, opts) => {
-    const store = await loadUserStore(opts.dataDir);
+    const store = await loadUserStore(opts.dataDir, false);
     store.deleteUser(userIdByName(store, username));
     console.log(`Deleted ${username}`);
   });
@@ -664,16 +722,22 @@ userCmd.command('delete')
 program.command('serve')
   .description('Run the headless REST server and web designer')
   .option('-p, --port <port>', 'port', process.env.PORT ?? '3000')
-  .option('-H, --host <host>', 'bind address (use 0.0.0.0 with OPENLABEL_TOKENS for remote access)', process.env.HOST ?? '127.0.0.1')
+  .option('-H, --host <host>', 'bind address (0.0.0.0 serves remote sign-in with accounts on; with OPENLABEL_AUTH=off remote clients are refused)', process.env.HOST ?? '127.0.0.1')
   .option('--data-dir <dir>', 'documents, counters and print-to-file output (default ~/.openlabel)')
   .option('--safe-mode', 'start without loading any plugins (or set OPENLABEL_PLUGINS=off)')
   .option('--log-level <level>', 'error | warn | info | debug | trace (default debug, or OPENLABEL_LOG_LEVEL); written to <data-dir>/logs/openlabel.log')
   .option('--log-console <mode>', 'pretty | json | off (default pretty, or OPENLABEL_LOG_CONSOLE)')
   .action(async (opts) => {
+    // Validate bind settings BEFORE startServer (which seeds the first admin and creates
+    // the data dir): bad values must fail cleanly with no side effects. An empty host/port
+    // would otherwise silently bind all interfaces / a random port.
+    const port = positiveInt('--port', String(opts.port), 65535);
+    const host = typeof opts.host === 'string' ? opts.host.trim() : '';
+    if (!host) throw new Error('--host must not be empty');
     const { startServer, LOG_LEVELS } = await import('@openlabel/server');
     if (opts.logLevel && !(LOG_LEVELS as readonly string[]).includes(opts.logLevel)) throw new Error(`--log-level must be one of ${LOG_LEVELS.join(', ')}`);
     if (opts.logConsole && !['pretty', 'json', 'off'].includes(opts.logConsole)) throw new Error('--log-console must be pretty, json or off');
-    const { url } = await startServer({ port: Number(opts.port), host: opts.host, dataDir: opts.dataDir, safeMode: !!opts.safeMode, logLevel: opts.logLevel, logConsole: opts.logConsole });
+    const { url } = await startServer({ port, host, dataDir: opts.dataDir, safeMode: !!opts.safeMode, logLevel: opts.logLevel, logConsole: opts.logConsole });
     console.log(`OpenLabel listening on ${url}`);
   });
 

@@ -55,7 +55,7 @@ export function lintDocument(doc: LabelDocument): LintResult {
       const err = validateBarcodeData(o.symbology, o.data);
       if (err) issues.push({ level: 'warning', objectId: id, where, message: err });
     }
-    if (o.type === 'symbol' && !getSymbol(o.symbol)) {
+    if (o.type === 'symbol' && typeof o.symbol === 'string' && !o.symbol.includes('{') && !getSymbol(o.symbol)) {
       const plugin = pluginIdOf(o.symbol);
       issues.push({ level: 'warning', objectId: id, where, message: plugin ? `Needs plugin ${plugin} (symbol '${o.symbol}'); it is not printed without it` : `Unknown symbol '${o.symbol}'` });
     }

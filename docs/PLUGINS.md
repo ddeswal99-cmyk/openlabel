@@ -19,7 +19,7 @@ In the designer: **File → Plugins…**
   address (no process manager needed) and the designer reloads by itself once it is back.
   Your open label is autosaved first.
 
-Managing plugins and restarting require the **admin** role (with `OPENLABEL_TOKENS`); every
+Managing plugins and restarting require the **admin** role; every
 change is written to the audit log. An admin can also let individual designers **install**
 plugins (`pluginInstall` / `pluginInstallUnapproved` in [USERS.md](USERS.md)); enabling,
 disabling, removing, settings and restarts stay admin-only. Plugins live in `<data-dir>/plugins/<plugin id>/`
@@ -262,7 +262,7 @@ with a secret, data folder, audit).
 |---|---|---|---|
 | GET | `/api/plugins` | any | Installed plugins, pending changes, `restartRequired`, `safeMode`, `canRestart` |
 | GET | `/api/plugins/contributions` | any | Everything loaded at the last start: stock, templates, phrases, themes, symbols, GS1 AIs, object types, `coreModules` (code URLs) |
-| GET | `/plugin-assets/<id>/<file>` | public | A loaded plugin's code/assets for the designer |
+| GET | `/plugin-assets/<id>/<file>` | signed-in (accounts mode) | A loaded plugin's code/assets for the designer |
 | POST | `/api/plugins/install` | admin | `{ name, content: base64, replace? }` — 409 `PLUGIN_EXISTS` unless `replace` |
 | POST | `/api/plugins/enable` | admin | `{ id, enabled }` |
 | POST | `/api/plugins/uninstall` | admin | `{ id }` |

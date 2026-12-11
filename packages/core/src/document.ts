@@ -51,7 +51,8 @@ function checkObjects(list: unknown[], errors: string[], where: string): void {
       const mmW = toMm(o.width, (o.unit ?? 'mm') as Unit), mmH = toMm(o.height, (o.unit ?? 'mm') as Unit);
       if (Math.max(mmW, mmH) > MAX_DIMENSION_MM) push(`Object ${id} is larger than the ${MAX_DIMENSION_MM} mm limit`);
     }
-    if ((o.x !== undefined && !finite(o.x)) || (o.y !== undefined && !finite(o.y))) push(`Object ${id} has an invalid position`);
+    if (!finite(o.x) || !finite(o.y)) push(`Object ${id} has an invalid position: x and y must be finite numbers`);
+    else if (Math.abs(o.x as number) > 10_000 || Math.abs(o.y as number) > 10_000) push(`Object ${id} has an invalid position: x and y are out of range`);
     if (o.unit !== undefined && !['mm', 'in', 'pt', 'px'].includes(o.unit as string)) push(`Object ${id}: unit must be mm, in, pt or px`);
     if (o.fontSize !== undefined && !(finite(o.fontSize) && o.fontSize > 0)) push(`Object ${id}: fontSize must be a positive number`);
     if (o.opacity !== undefined && !finite(o.opacity)) push(`Object ${id}: opacity must be a number`);
@@ -230,6 +231,7 @@ export function validateDocument(doc: LabelDocument): string[] {
         // Names may be empty while being edited; only the shapes that would crash rendering are rejected.
         if (typeof f.name !== 'string') errors.push(`form.fields[${i}].name must be a string`);
         if (typeof f.type !== 'string') errors.push(`form.fields[${i}].type must be a string`);
+        if (typeof f.name === 'string' && (doc.form!.fields as unknown[]).slice(0, i).some((x) => isObj(x) && x.name === f.name)) errors.push(`form.fields[${i}].name '${f.name}' is duplicated`);
         if (f.options !== undefined && !(Array.isArray(f.options) && f.options.every((o) => typeof o === 'string'))) errors.push(`form.fields[${i}].options must be a list of strings`);
         for (const key of ['label', 'default', 'pattern', 'help'] as const) {
           if (f[key] !== undefined && typeof f[key] !== 'string') errors.push(`form.fields[${i}].${key} must be a string`);
@@ -273,6 +275,7 @@ export function validateDocument(doc: LabelDocument): string[] {
         if (doc.data[k] !== undefined && typeof doc.data[k] !== 'string') errors.push(`data.${k} must be a string`);
       }
       if (doc.data.records !== undefined && !(Array.isArray(doc.data.records) && doc.data.records.every(isObj))) errors.push('data.records must be a list of objects');
+      if (doc.data.delimiter !== undefined && typeof doc.data.delimiter === 'string' && doc.data.delimiter.length !== 1) errors.push('data.delimiter must be a single character');
       // data.body may be any JSON value (the loader stringifies it) — no shape check here.
     }
   }
@@ -294,12 +297,23 @@ export function resolveDocuments(doc: LabelDocument, records: Record<string, unk
  * at render, and doubling their braces would mangle the resolved document as a result.
  */
 const NON_TEXT_KEYS = new Set(['id', 'type', 'symbology', 'name', 'unit', 'side', 'layer', 'shape', 'align', 'verticalAlign', 'transform', 'lineStyle', 'repeat', 'fontFamily', 'when']);
-function escapeBracesDeep<T>(value: T): T {
+function escapeBracesDeep<T>(value: T, seen: Set<object> = new Set()): T {
   if (typeof value === 'string') return value.replace(/\{/g, '{{').replace(/\}/g, '}}') as T;
-  if (Array.isArray(value)) return value.map(escapeBracesDeep) as T;
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+    const out = value.map((v) => escapeBracesDeep(v, seen));
+    seen.delete(value);
+    return out as T;
+  }
   if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = NON_TEXT_KEYS.has(k) ? v : escapeBracesDeep(v);
+    for (const [k, v] of Object.entries(value)) out[k] = NON_TEXT_KEYS.has(k) ? v : escapeBracesDeep(v, seen);
+    seen.delete(value);
     return out as T;
   }
   return value;

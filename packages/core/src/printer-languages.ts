@@ -288,9 +288,25 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
     // Objects that go out as a bitmap of the canvas rendering have none of the native
     // text/table limitations below.
     const asBitmap = bitmapsSupported && needsBitmapFor(o, format, doc.page);
+    // EPL/TSPL coordinates are unsigned: a shape rotated 90/270 near the origin can rotate
+    // its box to negative coordinates, which firmware may drop or reject.
+    if (!asBitmap && (format === 'epl' || format === 'tspl' || format === 'tspl2') && o.type === 'shape' && (o.shape === 'rect' || o.shape === 'ellipse' || o.shape === 'line')) {
+      const g = geo(o, normalizeDpi(options.dpi, 203));
+      const [rx, ry] = rotBox(o, g.x, g.y, g.w, g.h);
+      if (rx < 0 || ry < 0) gaps.push(`${name} (rotated shape) would need negative ${format.toUpperCase()} coordinates; move it away from the top/left edge or use PDF/PNG`);
+    }
+    // TSPL BLOCK joins wrapped lines with a literal \\[L] token: the same sequence in the
+    // text itself would be read by the printer as a line feed.
+    if (!asBitmap && (format === 'tspl' || format === 'tspl2') && o.type === 'text' && o.wrap && interpolate(o.text ?? '', ctx).includes('\\[')) {
+      gaps.push(`${name} (wrapped TSPL text) contains "\\[", which the printer reads as a line-feed token`);
+    }
     if (o.type === 'text' && !asBitmap) {
       const pf = printerFontFor(o.fontFamily);
       if (pf) {
+        // Printer-resident fonts have no bold/italic/underline/char-spacing: refuse rather
+        // than silently drop the styling (rasterising via textAsBitmap keeps it).
+        const styled = [o.bold ? 'bold' : '', o.italic ? 'italic' : '', o.underline ? 'underline' : '', o.charSpacing ? 'character spacing' : ''].filter(Boolean);
+        if (styled.length) gaps.push(`${name} uses ${pf.family}, which cannot reproduce ${styled.join(', ')}; use a TrueType font or bitmap text`);
         const pfText = applyTextTransform(interpolate(o.text, ctx), o.transform);
         if (pf.tspl2Only && format === 'tspl') gaps.push(`${name} uses ${pf.family}, which needs TSPL2 firmware (TSPL v1 has no such font)`);
         if (pf.uppercaseOnly && format !== 'epl' && /[a-z]/.test(pfText.replace(/\{[^}]*\}/g, ''))) gaps.push(`${name} uses ${pf.family}, an uppercase-only font — lowercase letters cannot be printed in it`);
@@ -298,8 +314,11 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
     }
     if (o.type === 'table' && !asBitmap) {
       outer2: for (let r = 0; r < o.rows; r++) for (let c = 0; c < o.columns; c++) {
-        const pf = printerFontFor(resolveTableCell(o, r, c).fontFamily);
+        const cell = resolveTableCell(o, r, c);
+        const pf = printerFontFor(cell.fontFamily);
         if (!pf) continue;
+        const cellStyled = [cell.bold ? 'bold' : '', cell.italic ? 'italic' : ''].filter(Boolean); // header cells are bold by default, so a printer-font header refuses here too
+        if (cellStyled.length) { gaps.push(`${name} cell R${r + 1}C${c + 1} uses ${pf.family}, which cannot reproduce ${cellStyled.join(', ')}; use a TrueType font or bitmap text`); break outer2; }
         if (pf.tspl2Only && format === 'tspl') { gaps.push(`${name} cell R${r + 1}C${c + 1} uses ${pf.family}, which needs TSPL2 firmware (TSPL v1 has no such font)`); break outer2; }
         const raw = o.cells?.[r]?.[c] ?? '';
         if (pf.uppercaseOnly && format !== 'epl' && /[a-z]/.test(raw.replace(/\{[^}]*\}/g, ''))) { gaps.push(`${name} cell R${r + 1}C${c + 1} uses ${pf.family}, an uppercase-only font — lowercase letters cannot be printed in it`); break outer2; }
@@ -390,7 +409,7 @@ function tableDrawRows(o: import('./types.js').TableObject, h: number, repeatCou
   const dot = (i: number) => Math.round(spans[i]![0] * h);
   const heightOf = (i: number) => Math.max(1, Math.round(spans[i]![1] * h) - dot(i));
   const tpl = o.rows - 1;
-  if (!repeatCount) return spans.map((_, r) => ({ source: r, y: dot(r), h: heightOf(r) }));
+  if (repeatCount === null) return spans.map((_, r) => ({ source: r, y: dot(r), h: heightOf(r) }));
   for (let r = 0; r < tpl; r++) rows.push({ source: r, y: dot(r), h: heightOf(r) });
   const lastH = heightOf(tpl);
   for (let k = 0; k < repeatCount; k++) rows.push({ source: tpl, y: dot(tpl) + k * lastH, h: lastH });

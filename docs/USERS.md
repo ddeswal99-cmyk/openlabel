@@ -67,14 +67,16 @@ plugins (**Users → Permissions → Plugins this user may use**, or `pluginAllo
 user's designer (tools, templates, stock, themes, transports), and their browser code and
 server routes are refused. The server also refuses to render or print a label that uses a
 plugin outside the account's access (`PLUGIN_NOT_ALLOWED`), the same for accounts without
-`plugins`. Browser code under `/plugin-assets/` stays public like the web UI itself; it is
-refused only to a signed-in session that may not use that plugin.
+`plugins`. Browser code under `/plugin-assets/` requires a signed-in session in accounts
+mode (and then the account's allow-list); in legacy token/loopback mode, which has no
+session cookie to send, it stays public like the web UI itself.
 
 **Downloads** (`printDownload`) return the job in the response (up to 64 MB) and count as a
 print: serials advance, the job enters the print history and `afterPrint` automations run (the
 printer name in their record is `download: <file>`). `/api/render` to a printer language
-(ZPL/EPL/TSPL) needs `printing` + `printDownload`, and any non-SVG render of a label with a
-print password needs that password, like printing it.
+(ZPL/EPL/TSPL) needs the operator role plus `printing` + `printDownload` (other non-SVG
+formats need `export`), and any non-SVG render of a label with a print password needs that
+password, like printing it. SVG remains the viewer's preview format.
 
 **Other server-side limits:**
 - Below the designer role, an inline label brings no automations of its own. The stored copy's

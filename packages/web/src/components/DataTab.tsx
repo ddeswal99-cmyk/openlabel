@@ -214,7 +214,7 @@ function FormPanel() {
             <em>{f.type}</em>
           </summary>
           <div class="grid2">
-            <TextField label="Field name" value={f.name} onChange={(v) => setFields(formFields.map((x, j) => (j === i ? { ...x, name: v } : x)))} mono />
+            <TextField label="Field name" value={f.name} onChange={(v) => { if (formFields.some((x, j) => j !== i && x.name === v)) return; setFields(formFields.map((x, j) => (j === i ? { ...x, name: v } : x))); }} mono />
             <TextField label="Label" value={f.label ?? ''} onChange={(v) => setFields(formFields.map((x, j) => (j === i ? { ...x, label: v } : x)))} />
             <Select label="Type" value={f.type} options={[['text', 'Text'], ['number', 'Number'], ['date', 'Date'], ['select', 'Choice list'], ['checkbox', 'Checkbox'], ['barcode', 'Scanned barcode'], ['scale', 'Weighing scale (serial)'], ['image', 'Photo (camera)']]} onChange={(v) => setFields(formFields.map((x, j) => (j === i ? { ...x, type: v as FormField['type'] } : x)))} />
             <TextField label="Pattern (regex)" value={f.pattern ?? ''} onChange={(v) => setFields(formFields.map((x, j) => (j === i ? { ...x, pattern: v || undefined } : x)))} mono />

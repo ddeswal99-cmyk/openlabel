@@ -49,14 +49,18 @@ function parseArgs(raw: string): Record<string, string> {
 
 function pad(value: string, len: number, char = '0', dir = 'left'): string {
   const width = clampInt(len, 0, MAX_PAD, 0);
-  if (value.length >= width) return value;
-  const fill = String(char || '0').slice(0, 1).repeat(width - value.length);
+  const cps = [...value];
+  if (cps.length >= width) return value;
+  const fillChar = [...String(char || '0')][0] ?? '0';
+  const fill = fillChar.repeat(width - cps.length);
   return dir === 'right' ? value + fill : fill + value;
 }
+const cpSlice = (value: string, a: number, b?: number): string => [...value].slice(a, b).join('');
 
 const DATE_TOKENS = ['YYYY', 'yyyy', 'MMMM', 'dddd', 'SSS', 'MMM', 'ddd', 'yy', 'dd', 'YY', 'MM', 'DD', 'HH', 'hh', 'mm', 'ss', 'M', 'D', 'd', 'A'];
 
 export function formatDate(date: Date, format: string): string {
+  if (Number.isNaN(date.getTime())) return '';
   const p2 = (n: number) => String(n).padStart(2, '0');
   const p3 = (n: number) => String(n).padStart(3, '0');
   const map: Record<string, string> = {
@@ -113,9 +117,9 @@ function evalToken(token: string, ctx: InterpolateContext): string {
   if (t.startsWith('$date[') && t.endsWith(']')) {
     const a = parseArgs(t.slice(6, -1));
     const d = new Date((ctx.now ?? new Date()).getTime());
-    const offset = Number(a.offset ?? 0);
+    const offset = clampInt(Number(a.offset ?? 0), -1_000_000, 1_000_000, 0);
     if (offset) d.setDate(d.getDate() + offset);
-    const months = Number(a.months ?? 0);
+    const months = clampInt(Number(a.months ?? 0), -100_000, 100_000, 0);
     if (months) d.setMonth(d.getMonth() + months);
     return formatDate(d, a.format ?? 'YYYY-MM-DD');
   }
@@ -185,14 +189,14 @@ function evalToken(token: string, ctx: InterpolateContext): string {
       }
       case 'slice': {
         const [a, b] = arg.split(',').map(Number);
-        value = value.slice(a, b);
+        value = cpSlice(value, a, b);
         break;
       }
-      case 'left': { const n = Number(arg); value = n > 0 ? value.slice(0, n) : ''; break; }
-      case 'right': { const n = Number(arg); value = n > 0 ? value.slice(-n) : ''; break; }
+      case 'left': { const n = Number(arg); value = n > 0 ? cpSlice(value, 0, n) : ''; break; }
+      case 'right': { const n = Number(arg); value = n > 0 ? cpSlice(value, -n) : ''; break; }
       case 'mid': {
         const [a, l] = arg.split(',').map(Number);
-        value = value.slice(a, a + (l ?? value.length));
+        value = cpSlice(value, a, Number.isFinite(l) ? a + l : undefined);
         break;
       }
       case 'default': if (!value) value = arg; break;
@@ -229,12 +233,24 @@ export function interpolate(template: string, ctx: InterpolateContext = {}): str
   });
 }
 
-export function interpolateDeep<T>(value: T, ctx: InterpolateContext = {}): T {
+export function interpolateDeep<T>(value: T, ctx: InterpolateContext = {}, seen: Set<object> = new Set()): T {
   if (typeof value === 'string') return interpolate(value, ctx) as T;
-  if (Array.isArray(value)) return value.map((v) => interpolateDeep(v, ctx)) as T;
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return value; // cyclic/programmatic values pass through untouched
+    seen.add(value);
+    const out = value.map((v) => interpolateDeep(v, ctx, seen));
+    seen.delete(value);
+    return out as T;
+  }
   if (value && typeof value === 'object') {
+    // Non-plain objects (Date, Uint8Array, class instances) are not record-shaped: pass through.
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = interpolateDeep(v, ctx);
+    for (const [k, v] of Object.entries(value)) out[k] = interpolateDeep(v, ctx, seen);
+    seen.delete(value);
     return out as T;
   }
   return value;

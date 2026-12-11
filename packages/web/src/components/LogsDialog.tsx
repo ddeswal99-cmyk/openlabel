@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, api, useStore } from '../store';
 import { CLIENT_LEVELS, clearClientLog, clientLogEntries, getClientLogLevel, onClientLog, setClientLogLevel, type ClientLevel } from '../log';
 import { Modal, Select, TextField, Toggle } from '../ui';
@@ -84,24 +84,30 @@ function ServerLogs({ onDenied }: { onDenied: () => void }) {
   const [q, setQ] = useState('');
   const [auto, setAuto] = useState(true);
   const [error, setError] = useState('');
+  const loadSeq = useRef(0);
 
   const load = async () => {
+    const seq = ++loadSeq.current;
     const p = new URLSearchParams({ level: min, limit: '500' });
     if (scope.trim()) p.set('scope', scope.trim());
     if (q.trim()) p.set('q', q.trim());
     try {
       const r = await api<{ level: ServerLevel; file: string | null; entries: ServerEntry[] }>(`/api/logs?${p}`);
+      if (loadSeq.current !== seq) return; // a newer load superseded this one
       setEntries(r.entries); setLevel(r.level); setFile(r.file); setError('');
     } catch (e) {
+      if (loadSeq.current !== seq) return;
       if (e instanceof ApiError && e.status === 403) { onDenied(); return; }
       setError((e as Error).message);
     }
   };
   useEffect(() => {
-    void load();
-    if (!auto) return;
+    // Debounced: typing in Scope/Filter used to fire a request (and reset the poll timer)
+    // on every keystroke.
+    const t = setTimeout(() => void load(), 300);
+    if (!auto) return () => clearTimeout(t);
     const id = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 3000);
-    return () => clearInterval(id);
+    return () => { clearTimeout(t); clearInterval(id); };
   }, [min, scope, q, auto]);
 
   const changeLevel = async (next: ServerLevel) => {

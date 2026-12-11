@@ -27,7 +27,16 @@ export function runBeforePrint(doc: LabelDocument, record: Record<string, unknow
   let rec = { ...record };
   for (const rule of rulesFor(doc, 'beforePrint')) {
     const ctx = () => ({ record: { ...(doc.defaults ?? {}), ...rec }, defaults: doc.defaults, variables: doc.variables, index });
-    if (rule.when && !evaluateConditionSafe(rule.when, ctx())) continue;
+    if (rule.when) {
+      // A malformed `when` on a rule carrying a `require` must fail closed, like a broken
+      // require condition — otherwise a typo silently disables the guard.
+      const badWhen = conditionError(rule.when, ctx());
+      if (badWhen) {
+        if (rule.actions.some((a) => a.type === 'require')) throw new AutomationError(`Invalid automation condition ${JSON.stringify(rule.when)}: ${badWhen}`);
+        continue;
+      }
+      if (!evaluateConditionSafe(rule.when, ctx())) continue;
+    }
     for (const action of rule.actions) {
       if (action.type === 'set') {
         if (typeof action.field !== 'string' || !action.field) throw new AutomationError("A 'set' action needs a field name");

@@ -89,7 +89,14 @@ export async function initAuth(): Promise<void> {
 }
 
 export async function signOut(): Promise<void> {
-  try { await api('/api/auth/logout', {}); } catch { /* the cookie is cleared below either way */ }
+  try { await api('/api/auth/logout', {}); }
+  catch {
+    // The logout itself failed (e.g. stale CSRF — api() already retries once after a
+    // refresh): re-check who the server thinks we are instead of assuming signed out,
+    // because the cookie session may still be alive and a reload would silently sign back in.
+    try { await fetchMe(); useStore.getState().toast('Sign-out failed — you are still signed in.', 'error'); return; }
+    catch { /* genuinely signed out server-side */ }
+  }
   setCsrfToken(null);
   // A stored legacy bearer token would silently re-authenticate this browser on the
   // next load (the server accepts it alongside sessions) — signing out clears it too.

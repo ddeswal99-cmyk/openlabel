@@ -37,7 +37,8 @@ export const slug = (s: string): string => {
 };
 
 /** The attribute-escaped form of a URL as the renderer writes it into the SVG. */
-const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+const unescAttr = (s: string) => s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#0?39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
 
 /**
  * Make an SVG self-contained for rasterising: an SVG decoded as an image may not load
@@ -48,14 +49,33 @@ const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
  */
 export async function embedExternalResources(svg: string): Promise<string> {
   let out = svg;
-  const hrefs = new Set([...out.matchAll(/<image\b[^>]*\bhref="([^"]+)"/g)].map((m) => m[1]!.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')));
+  const hrefs = new Set([...out.matchAll(/<image\b[^>]*\bhref="([^"]+)"/g)].map((m) => unescAttr(m[1]!)));
   for (const href of hrefs) {
     if (/^data:/i.test(href)) continue;
     let res: Response;
     try { res = await fetch(href, { signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(20_000) : undefined }); }
     catch (e) { throw new Error(`Could not embed image ${href} in the export (${e instanceof Error ? e.message : String(e)}). Embed the image in the label instead.`); }
     if (!res.ok) throw new Error(`Could not embed image ${href} in the export (HTTP ${res.status}). Embed the image in the label instead.`);
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    // Stream with a byte cap: arrayBuffer() has no limit, so a hostile/slow URL could
+    // allocate gigabytes inside the fetch timeout before any size check ran.
+    const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+    const declared = Number(res.headers.get('content-length') ?? 0);
+    if (declared > MAX_IMAGE_BYTES) throw new Error(`Could not embed image ${href} in the export (larger than 20 MB). Embed the image in the label instead.`);
+    const chunks: Uint8Array[] = []; let total = 0;
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_IMAGE_BYTES) { await reader.cancel().catch(() => undefined); throw new Error(`Could not embed image ${href} in the export (larger than 20 MB). Embed the image in the label instead.`); }
+        chunks.push(value);
+      }
+    }
+    // No readable body (a null-body response, or a mocked fetch): fall back to arrayBuffer,
+    // still capped by the declared-length check above plus this one.
+    const bytes = res.body ? (() => { const b = new Uint8Array(total); let off = 0; for (const c of chunks) { b.set(c, off); off += c.byteLength; } return b; })() : new Uint8Array(await res.arrayBuffer());
+    if (!res.body && bytes.byteLength > MAX_IMAGE_BYTES) throw new Error(`Could not embed image ${href} in the export (larger than 20 MB). Embed the image in the label instead.`);
     let bin = '';
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const type = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
@@ -92,7 +112,11 @@ async function toCanvas(svg: string, dpi: number): Promise<HTMLCanvasElement> {
   try {
     const img = new Image();
     img.src = url;
-    await img.decode();
+    // A stalled decode must not wedge the export forever.
+    await Promise.race([
+      img.decode(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Export image decoding timed out')), 15_000)),
+    ]);
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;

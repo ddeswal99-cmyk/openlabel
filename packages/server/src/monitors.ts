@@ -19,7 +19,7 @@ export interface MonitorConfig {
   format?: 'zpl' | 'epl' | 'tspl' | 'tspl2' | 'pdf' | 'png';
 }
 
-export interface MonitorState { config: MonitorConfig; lastRun?: string; lastError?: string; printed: number; seen: number }
+export interface MonitorState { config: MonitorConfig; lastRun?: string; lastError?: string; printed: number; seen: number; dropped?: number }
 
 type Fetch = (config: MonitorConfig) => Promise<Record<string, unknown>[]>;
 type Handle = (config: MonitorConfig, rows: Record<string, unknown>[]) => Promise<void>;
@@ -70,19 +70,22 @@ export class Monitors {
   /** Configs persisted by earlier runs — the server restarts these on boot. */
   savedConfigs(): MonitorConfig[] { return [...this.configs.values()]; }
 
-  /** Keep the in-memory seen set bounded like the disk copy (oldest keys drop first). */
-  private trimSeen(keys: Set<string>): void {
-    while (keys.size > SEEN_LIMIT) {
-      const oldest = keys.values().next().value;
-      if (oldest === undefined) break;
-      keys.delete(oldest);
+  /** Keep the seen set bounded, but NEVER evict a key still present in the latest fetch:
+   *  evicting live rows makes the next poll "discover" them again and reprint forever. */
+  private trimSeen(keys: Set<string>, protect: ReadonlySet<string> = new Set()): void {
+    if (keys.size <= SEEN_LIMIT) return;
+    for (const k of keys) {
+      if (keys.size <= SEEN_LIMIT) break;
+      if (!protect.has(k)) keys.delete(k);
     }
   }
 
   private persist(): void {
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.seen].map(([k, v]) => [k, [...v].slice(-20_000)]))));
+    // Full sets (already trimmed against the latest fetch): slicing here is what caused
+    // the >20k-row reprint cycle across restarts.
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.seen].map(([k, v]) => [k, [...v]]))), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
 
@@ -100,12 +103,23 @@ export class Monitors {
       const known = this.seen.get(id);
       const fresh: Record<string, unknown>[] = [];
       const freshKeys = new Set<string>();
+      const currentKeys = new Set<string>();
       const keys = new Set(known ?? []);
+      let dropped = 0;
       for (const r of rows) {
         const key = String(r[config.keyField] ?? '');
-        if (!key || keys.has(key) || freshKeys.has(key)) continue;
+        if (!key) { dropped++; continue; }
+        currentKeys.add(key);
+        if (keys.has(key) || freshKeys.has(key)) continue;
         freshKeys.add(key);
         fresh.push(r);
+      }
+      if (dropped) {
+        // A missing/empty key must surface, not silently skip labels forever (a keyField
+        // typo or schema drift would otherwise look exactly like "no new rows").
+        st.dropped = dropped;
+        if (rows.length && dropped === rows.length) throw new Error(`monitor ${config.id}: no row has key field '${config.keyField}' (${dropped} row(s) skipped)`);
+        st.lastError = `${dropped} row(s) without key field '${config.keyField}' skipped`;
       }
       // First run establishes a baseline unless printExisting is set.
       const toPrint = known === undefined && !config.printExisting ? [] : fresh;
@@ -117,18 +131,18 @@ export class Monitors {
         // new generation's state.
         const cur = this.seen.get(id) ?? new Set<string>();
         for (const k of freshKeys) cur.add(k);
-        this.trimSeen(cur);
+        this.trimSeen(cur, currentKeys);
         this.seen.set(id, cur);
         this.persist();
         return toPrint.length;
       }
       for (const k of freshKeys) keys.add(k);
-      this.trimSeen(keys);
+      this.trimSeen(keys, currentKeys);
       this.seen.set(id, keys);
       this.persist();
       st.printed += toPrint.length;
       st.seen = keys.size;
-      st.lastError = undefined;
+      if (!dropped) st.lastError = undefined;
       return toPrint.length;
     } catch (e) {
       st.lastError = e instanceof Error ? e.message : String(e);

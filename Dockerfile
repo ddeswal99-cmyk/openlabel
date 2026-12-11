@@ -17,5 +17,5 @@ USER openlabel
 ENV OPENLABEL_DATA_DIR=/data HOST=0.0.0.0 PORT=3000
 VOLUME /data
 EXPOSE 3000
-# Remote clients need OPENLABEL_TOKENS="token:admin,token2:operator"; without it only loopback is served.
+# Account sign-in is on by default, so remote clients sign in normally; OPENLABEL_TOKENS adds legacy bearer tokens.
 CMD ["/opt/openlabel/openlabel", "serve"]

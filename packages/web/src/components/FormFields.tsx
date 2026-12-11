@@ -67,6 +67,7 @@ export function CaptureField({ value, onChange }: { value?: string; onChange: (d
             if (!f) return;
             setError('');
             try {
+              if (f.size > 20 * 1024 * 1024) throw new Error('Image is larger than 20 MB');
               const bmp = await createImageBitmap(f);
               onChange(toJpegDataUrl(bmp, bmp.width, bmp.height));
               bmp.close();
@@ -92,6 +93,8 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
   // (whose closure sees current sibling values), not the one captured when Read was clicked.
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const cancelled = useRef(false);
+  useEffect(() => () => { cancelled.current = true; }, []);
   const [busy, setBusy] = useState(false);
   const [qzBusy, setQzBusy] = useState(false);
   const [info, setInfo] = useState('');
@@ -117,6 +120,7 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
       }
       await reader.cancel().catch(() => undefined);
       try { reader.releaseLock(); } catch { /* already released */ }
+      if (cancelled.current) return;
       const reading = lastStableReading(text);
       if (!reading) setInfo('No weight received. Check cable, baud rate and that the scale streams data.');
       else {
@@ -124,7 +128,7 @@ export function ScaleField({ value, onChange, unit }: { value: string; onChange:
         setInfo(`${reading.value} ${reading.unit}${reading.stable ? '' : ' (unstable)'}`);
       }
     } catch (e) { setInfo(`Scale: ${(e as Error).message}`); }
-    finally { try { await port?.close(); } catch { /* already closed */ } setBusy(false); }
+    finally { try { await port?.close(); } catch { /* already closed */ } if (!cancelled.current) setBusy(false); }
   };
   /** Same reading via a print plugin's serial bridge (e.g. QZ Tray) — works without Web Serial. */
   const readQz = async () => {

@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { AuditLog, CounterStore, PrintHistory, canonicalJson, sha256, type AuditEntry, type LabelDocument, type PrintJobRecord } from '@openlabel/core/node';
 
 export type DocStatus = 'draft' | 'review' | 'approved' | 'retired';
@@ -187,24 +187,59 @@ export class DocumentStore extends EventEmitter {
   constructor(readonly dataDir: string) {
     super();
     this.dir = join(dataDir, 'documents');
-    mkdirSync(this.dir, { recursive: true });
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.history = new PersistentPrintHistory(join(dataDir, 'print-history.jsonl'), 200);
     try {
       const raw = JSON.parse(readFileSync(join(dataDir, 'deleted.json'), 'utf8')) as unknown;
       if (isObj(raw)) for (const [id, at] of Object.entries(raw)) if (typeof at === 'string') this.tombstones.set(id, at);
     } catch { /* no tombstones yet */ }
     const countersFile = join(dataDir, 'counters.json');
+    const countersBak = `${countersFile}.bak`;
+    const readCounters = (file: string): Record<string, number> | undefined => {
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+        return isObj(parsed) ? (Object.fromEntries(Object.entries(parsed).filter(([, v]) => Number.isFinite(v))) as Record<string, number>) : undefined;
+      } catch { return undefined; }
+    };
     let initial: Record<string, number> = {};
-    try {
-      if (existsSync(countersFile)) {
-        const parsed = JSON.parse(readFileSync(countersFile, 'utf8')) as unknown;
-        if (isObj(parsed)) initial = Object.fromEntries(Object.entries(parsed).filter(([, v]) => Number.isFinite(v))) as Record<string, number>;
+    if (existsSync(countersFile)) {
+      const parsed = readCounters(countersFile);
+      if (parsed) initial = parsed;
+      else {
+        // Torn/corrupt counters: keep the wreck aside, restore the last good backup rather
+        // than silently restarting every serial from zero, and say so on the console.
+        try { renameSync(countersFile, `${countersFile}.corrupt`); } catch { /* ignore */ }
+        const bak = readCounters(countersBak);
+        if (bak) { initial = bak; console.warn('OpenLabel: counters.json was corrupt; restored serial counters from counters.json.bak'); }
+        else console.warn('OpenLabel: counters.json was corrupt and no backup exists; serial counters restart from zero');
       }
-    } catch {
-      // A damaged counters file must not stop the server: keep it aside and start from zero.
-      try { renameSync(countersFile, `${countersFile}.corrupt`); } catch { /* ignore */ }
     }
-    this.counters = new CounterStore({ initial, onChange: () => this.writeAtomic(countersFile, JSON.stringify(this.counters.snapshot())) });
+    // Cross-process lock (same pattern as the audit lock below): reload+reserve+persist is
+    // atomic across processes sharing this data dir, so serials cannot duplicate.
+    const countersLockFile = join(dataDir, 'counters.lock');
+    const counterSleep = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+    const acquireCounterLock = (): void => {
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        try { const fd = openSync(countersLockFile, 'wx'); writeFileSync(fd, `${process.pid}:${Date.now()}`); closeSync(fd); return; }
+        catch {
+          try { if (Date.now() - statSync(countersLockFile).mtimeMs > 10_000) rmSync(countersLockFile, { force: true }); } catch { /* raced release */ }
+          if (Date.now() > deadline) return;
+          counterSleep(10);
+        }
+      }
+    };
+    const releaseCounterLock = (): void => { try { rmSync(countersLockFile, { force: true }); } catch { /* already gone */ } };
+    this.counters = new CounterStore({
+      initial,
+      reload: () => readCounters(countersFile) ?? {},
+      lock: { acquire: acquireCounterLock, release: releaseCounterLock },
+      onChange: () => {
+        const text = JSON.stringify(this.counters.snapshot());
+        this.writeAtomic(countersFile, text);
+        try { this.writeAtomic(countersBak, text); } catch { /* backup is best-effort */ }
+      },
+    });
 
     const auditFile = join(dataDir, 'audit.jsonl');
     // Stat-gated reseed: only re-read the audit file when another process changed it
@@ -290,10 +325,13 @@ export class DocumentStore extends EventEmitter {
 
   private writeAtomic(file: string, text: string): void {
     // Unique temp names: two processes sharing one data directory must not rename
-    // each other's in-flight temp file.
+    // each other's in-flight temp file. fsync file + directory so a crash cannot leave
+    // a torn/empty file behind (0600: stored documents are not world-readable).
     const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(tmp, text);
+    const fd = openSync(tmp, 'w', 0o600);
+    try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(tmp, file);
+    try { const dfd = openSync(dirname(file), 'r'); try { fsyncSync(dfd); } finally { closeSync(dfd); } } catch { /* Windows: directory fsync unsupported */ }
   }
 
   private persistTombstones(): void {

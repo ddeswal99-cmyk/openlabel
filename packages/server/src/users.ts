@@ -1,9 +1,11 @@
 /**
  * User accounts: signup/signin, server-side sessions, roles and per-user feature flags.
  *
- * Passwords are scrypt hashes (core `hashPassword`); only hashes of session and CSRF tokens
- * are stored, so a leaked users.json cannot be replayed as a live session. The file is
- * written atomically with mode 0600. On first run an `admin` account is seeded with a
+ * Passwords are scrypt hashes (core `hashPassword`); session tokens are stored only as
+ * hashes, so a leaked users.json cannot be replayed as a live session. The CSRF token itself
+ * is stored (0600 file) so every tab of a session can be handed the same one by /api/auth/me
+ * — it is useless without the session cookie, whose token is hashed. The file is written
+ * atomically with mode 0600. On first run an `admin` account is seeded with a
  * generated temporary password that the caller prints once (and that must be changed at
  * first signin) — or with OPENLABEL_ADMIN_PASSWORD when the operator provides one.
  */
@@ -201,6 +203,8 @@ export interface UserStoreOptions {
   signupMode?: SignupMode;
   /** Called once when the first-run admin is seeded, with the temporary password to print. */
   onAdminCreated?: (username: string, temporaryPassword: string) => void;
+  /** Set false for read-only inspections (e.g. CLI `user list`) so they never seed an admin. */
+  seed?: boolean;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -224,11 +228,11 @@ export class UserStore {
   private dummyHash: string | undefined;
 
   constructor(private dataDir: string, options: UserStoreOptions = {}) {
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.file = join(dataDir, 'users.json');
     this.signupMode = options.signupMode ?? 'open';
     this.load();
-    if (!this.users.length) this.seedAdmin(options);
+    if (!this.users.length && options.seed !== false) this.seedAdmin(options);
   }
 
   private load(): void {
@@ -320,14 +324,20 @@ export class UserStore {
     const username = validateUsername(input.username);
     if (this.byUsername(username)) throw new UserError(409, `Username '${username}' is already taken`, 'USERNAME_TAKEN');
     const password = validatePassword(input.password, username);
+    // Validate everything BEFORE the scrypt hash: signup is unauthenticated, and hashing
+    // first would let invalid-input floods burn CPU without ever being throttled.
+    const role = validateRole(input.role);
+    const status = validateStatus(input.status);
+    const features = validateFeatures(input.features);
+    const pluginAllow = input.pluginAllow !== undefined ? validatePluginAllow(input.pluginAllow) : undefined;
+    const email = validateEmail(input.email);
     const now = new Date().toISOString();
     const user: UserRecord = {
       id: randomUUID(), username, passwordHash: hashPassword(password),
-      role: validateRole(input.role), status: validateStatus(input.status),
-      features: validateFeatures(input.features),
-      ...(input.pluginAllow !== undefined && validatePluginAllow(input.pluginAllow) ? { pluginAllow: validatePluginAllow(input.pluginAllow) } : {}),
+      role, status, features,
+      ...(input.pluginAllow !== undefined && pluginAllow ? { pluginAllow } : {}),
       ...(typeof input.displayName === 'string' && input.displayName.trim() ? { displayName: input.displayName.trim().slice(0, 120) } : {}),
-      ...(validateEmail(input.email) ? { email: validateEmail(input.email) } : {}),
+      ...(email ? { email } : {}),
       // Admin-provisioned accounts can require a change at first sign-in (the password
       // was chosen by someone else); self-service signup always keeps the chosen one.
       mustChangePassword: input.mustChangePassword === true, failedAttempts: 0, createdAt: now, updatedAt: now,

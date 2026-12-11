@@ -144,7 +144,7 @@ export function buildServer(options: ServerOptions = {}) {
     plugins: logger.scope('plugins'), docs: logger.scope('documents'), triggers: logger.scope('triggers'), web: logger.scope('web'),
   };
   const outputDir = join(dataDir, 'output');
-  mkdirSync(outputDir, { recursive: true });
+  mkdirSync(outputDir, { recursive: true, mode: 0o700 });
   const store = new DocumentStore(dataDir);
   const tokenList = Object.entries(options.tokens ?? {}).map(([t, v]) => [t, typeof v === 'string' ? { role: v, name: `${v}-${t.slice(0, 3)}` } : v] as const);
   // User accounts (optional here so embedded/tests keep the exact legacy behaviour;
@@ -191,11 +191,11 @@ export function buildServer(options: ServerOptions = {}) {
   const alertEmail = options.alertEmail ?? process.env.OPENLABEL_ALERT_EMAIL;
   const userTemplatesDir = join(dataDir, 'templates');
   const fontsDir = join(dataDir, 'fonts');
-  mkdirSync(fontsDir, { recursive: true });
+  mkdirSync(fontsDir, { recursive: true, mode: 0o700 });
   addFontDir(fontsDir);
   // File data sources may read the data directory, but never the server's own state in it
   // (accounts and sessions, plugin code/secrets, stored documents, logs, counters, monitors).
-  const PRIVATE_DATA = /^(users\.json|counters\.json|deleted\.json|monitors[^/]*\.json|[^/]*\.jsonl|[^/]*\.lock|[^/]*\.tmp)$|^(plugins|plugin-data|documents|fonts|templates|logs)(\/|$)|^\./;
+  const PRIVATE_DATA = /^(users\.json|counters\.json(\.bak|\.corrupt)?|deleted\.json|monitors[^/]*\.json|[^/]*\.jsonl|[^/]*\.lock|[^/]*\.tmp|[^/]*\.corrupt)$|^(plugins|plugin-data|documents|fonts|templates|logs)(\/|$)|^\./;
   // Case-insensitive file systems (Windows, macOS): `LOGS/x` is `logs/x`.
   const foldCase = process.platform === 'win32' || process.platform === 'darwin';
   // A log directory set inside the data dir (OPENLABEL_LOG_DIR) is private wherever it is.
@@ -253,6 +253,11 @@ export function buildServer(options: ServerOptions = {}) {
   // --- request log: one line per request, with who, how long and the outcome -------------------
   app.addHook('onRequest', async (req, reply) => {
     reply.header('x-request-id', req.id);
+    reply.header('x-content-type-options', 'nosniff');
+    const barePath = req.url.split('?')[0]!;
+    if (barePath.startsWith('/api/')) reply.header('referrer-policy', 'no-referrer');
+    else reply.header('x-frame-options', 'SAMEORIGIN');
+    if (/^\/api\/(auth\/|logs($|\/)|documents($|\/))/.test(barePath)) reply.header('cache-control', 'no-store');
     if (logger.enabled('trace')) log.http.trace(`→ ${req.method} ${req.url.split('?')[0]}`, { reqId: req.id, ip: req.ip, ua: req.headers['user-agent'] });
   });
   app.addHook('onResponse', async (req, reply) => {
@@ -342,6 +347,14 @@ export function buildServer(options: ServerOptions = {}) {
       // resolves its domain to 127.0.0.1 but arrives with its own Host header.
       const hostName = (req.headers.host ?? '').toLowerCase().replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1');
       if (!['localhost', '127.0.0.1', '::1'].includes(hostName)) { if (anonMayLog(req.ip)) log.auth.warn('loopback request with a foreign Host header refused (DNS rebinding?)', { host: hostName, path: decoded }); return reply.code(403).send({ error: 'Invalid Host header' }); }
+      // Loopback-admin is ambient authority: a cross-origin page's simple (no-preflight)
+      // POST could otherwise hit body-less admin endpoints (restart, trigger stops).
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+        const origin = req.headers.origin;
+        let crossOrigin = req.headers['sec-fetch-site'] === 'cross-site';
+        if (origin) { try { crossOrigin = new URL(origin).host !== (req.headers.host ?? ''); } catch { crossOrigin = true; } }
+        if (crossOrigin) { log.auth.warn('cross-origin loopback request refused', { path: decoded, origin: typeof origin === 'string' ? origin.slice(0, 120) : undefined }); return reply.code(403).send({ error: 'Cross-origin request refused', code: 'CSRF' }); }
+      }
       req.role = 'admin';
       req.user = 'local';
       req.authVia = 'loopback';
@@ -411,6 +424,14 @@ export function buildServer(options: ServerOptions = {}) {
     if (host !== (req.headers.host ?? '')) throw new HttpError(403, 'Cross-origin authentication request refused');
   };
   const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+  /** Bound throttle maps: expired entries are swept (and oldest evicted past the cap), so
+   *  rotating source addresses cannot grow them without limit. */
+  const sweepThrottle = (map: Map<string, { count: number; resetAt: number }>) => {
+    if (map.size <= 10_000) return;
+    const now = Date.now();
+    for (const [k, v] of map) { if (v.resetAt <= now) map.delete(k); if (map.size <= 10_000) return; }
+    for (const k of map.keys()) { if (map.size <= 10_000) break; map.delete(k); }
+  };
   /** Per-IP failed-attempt budget (the per-account lockout lives in the user store). Only
    *  failures count, so a busy NAT with many legitimate sign-ins is not throttled. */
   const loginThrottled = (key: string): boolean => {
@@ -425,12 +446,14 @@ export function buildServer(options: ServerOptions = {}) {
     return !!hit && hit.resetAt > Date.now() && hit.count >= 10;
   };
   const recordSignup = (key: string): void => {
+    sweepThrottle(signupAttempts);
     const now = Date.now();
     const hit = signupAttempts.get(key);
     if (!hit || hit.resetAt <= now) signupAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
     else hit.count += 1;
   };
   const recordLoginFailure = (key: string): void => {
+    sweepThrottle(loginAttempts);
     const now = Date.now();
     const hit = loginAttempts.get(key);
     if (!hit || hit.resetAt <= now) loginAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
@@ -452,7 +475,7 @@ export function buildServer(options: ServerOptions = {}) {
     const body = req.body as { username?: unknown; password?: unknown; displayName?: unknown; email?: unknown };
     if (signupThrottled(req.ip)) { if (anonMayLog(req.ip)) log.auth.warn('sign-up throttled', { ip: req.ip }); throw new HttpError(429, 'Too many sign-ups from this address. Try again later.', 'LOCKED'); }
     let result: ReturnType<UserStore['signup']>;
-    try { result = userStore.signup(body); } catch (e) { if (anonMayLog(req.ip)) log.auth.info('sign-up refused', { ip: req.ip, username: typeof body.username === 'string' ? body.username.slice(0, 40) : undefined, reason: (e as Error).message }); userError(e); }
+    try { result = userStore.signup(body); } catch (e) { recordSignup(req.ip); if (anonMayLog(req.ip)) log.auth.info('sign-up refused', { ip: req.ip, username: typeof body.username === 'string' ? body.username.slice(0, 40) : undefined, reason: (e as Error).message }); userError(e); }
     log.auth.info('account signed up', { username: result!.user.username, pending: result!.pending, ip: req.ip });
     recordSignup(req.ip);
     auditUser(req, 'user-signup', `${result!.user.username}${result!.pending ? ' (pending approval)' : ''}`);
@@ -598,19 +621,19 @@ export function buildServer(options: ServerOptions = {}) {
     const d = doc.data as { kind?: string; path?: string; url?: string; connection?: string } | undefined;
     return { documentId: doc.id, kind: d?.kind ?? 'none', ...(d?.path ? { path: d.path } : {}), ...(d?.url ? { host: (() => { try { return new URL(d.url!).host; } catch { return 'invalid'; } })() } : {}), ...(d?.connection ? { connection: d.connection } : {}) };
   };
-  const loadRecords = (doc: LabelDocument) => {
+  const loadRecords = (doc: LabelDocument, limit?: number) => {
     const started = Date.now();
-    return recordsForDocument(doc, loadOpts).then((rows) => {
+    return recordsForDocument(doc, limit !== undefined ? { ...loadOpts, limit } : loadOpts).then((rows) => {
       log.data.debug('data source loaded', { ...dataSourceInfo(doc), records: rows.length, ms: Date.now() - started });
       return rows;
     }, (e: unknown) => {
       log.data.warn('data source failed', { ...dataSourceInfo(doc), ms: Date.now() - started, err: errorInfo(e) });
-      throw new HttpError(400, `Data source: ${e instanceof Error ? e.message : String(e)}`);
+      throw new HttpError(400, `Data source: ${String(redact(e instanceof Error ? e.message : String(e)))}`);
     });
   };
 
   const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-  const recordsFor = async (doc: LabelDocument, body: { record?: Record<string, unknown>; records?: Record<string, unknown>[]; allRecords?: boolean; formValues?: Record<string, string | number | boolean> }) => {
+  const recordsFor = async (doc: LabelDocument, body: { record?: Record<string, unknown>; records?: Record<string, unknown>[]; allRecords?: boolean; formValues?: Record<string, string | number | boolean> }, limit?: number) => {
     // A malformed record must be refused: silently printing a defaults-only label is worse than an error.
     if (body.records !== undefined && !(Array.isArray(body.records) && body.records.every(isRecord))) throw new HttpError(400, 'records must be a list of objects');
     if (body.record !== undefined && !isRecord(body.record)) throw new HttpError(400, 'record must be an object');
@@ -625,7 +648,7 @@ export function buildServer(options: ServerOptions = {}) {
       return body.records;
     }
     if (body.allRecords) {
-      const all = await loadRecords(doc);
+      const all = await loadRecords(doc, limit);
       if (!all.length) throw new HttpError(422, 'No records to print: the data source returned nothing or the filter matched no record', 'NO_RECORDS');
       return all;
     }
@@ -764,7 +787,7 @@ export function buildServer(options: ServerOptions = {}) {
         .map((tg) => `${tg.transport}${tg.host ? `:${tg.host}:${tg.port ?? 9100}` : ''}${(tg as { name?: string }).name ? `:${(tg as { name?: string }).name}` : ''}${tg.path ? `:${tg.path}` : ''}`),
       records: Array.isArray(body.records) ? body.records.length : body.allRecords ? 'data source' : body.formValues ? 'form' : 1,
     });
-    const first = await recordsFor(doc, body);
+    const first = await recordsFor(doc, body, MAX_PRINT_RECORDS + 1);
     if (first.length > MAX_PRINT_RECORDS) throw new HttpError(413, `Too many records in one job (${first.length}; the limit is ${MAX_PRINT_RECORDS})`, 'TOO_MANY_RECORDS');
     // A reprint's records already went through beforePrint (computed fields are stored).
     const records = reprint ? first : first.map((r, i) => runBeforePrint(doc, r, i));
@@ -871,7 +894,7 @@ export function buildServer(options: ServerOptions = {}) {
   app.get('/api/templates/:id', async (req) => {
     const entry = allTemplates(req).find((t) => t.id === (req.params as { id: string }).id);
     if (!entry) throw new HttpError(404, 'Unknown template');
-    return entry.build();
+    return hidePrintPassword(req, entry.build());
   });
   app.post('/api/templates', async (req) => {
     need(req, 'designer');
@@ -881,7 +904,7 @@ export function buildServer(options: ServerOptions = {}) {
     const doc = asDoc(body.document);
     const id = (body.id || doc.name).toLowerCase().replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
     if (!id) throw new HttpError(400, 'A template id or document name is required');
-    mkdirSync(userTemplatesDir, { recursive: true });
+    mkdirSync(userTemplatesDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(userTemplatesDir, `${id}.json`), JSON.stringify(doc, null, 2));
     store.auditLog().record({ user: req.user, action: 'template-saved', detail: id });
     return { id: `user:${id}` };
@@ -926,8 +949,12 @@ export function buildServer(options: ServerOptions = {}) {
       let token = cookieToken;
       try { token = cookieToken ? decodeURIComponent(cookieToken) : undefined; } catch { token = cookieToken; }
       const session = token ? userStore.verifySession(token) : undefined;
+      // Accounts mode: plugin code is part of the signed-in designer. No/invalid session is
+      // refused (the browser sends the session cookie with module imports); the per-account
+      // allow-list below then applies. Token/loopback mode has no cookie to require.
+      if (!session || session.user.status !== 'active') return reply.code(401).send({ error: 'Unauthorized' });
       const { id: assetPlugin } = req.params as { id: string };
-      if (session && session.user.role !== 'admin'
+      if (session.user.role !== 'admin'
         && (!session.user.features.plugins || (session.user.pluginAllow && !session.user.pluginAllow.includes(assetPlugin)))) {
         return reply.code(403).send({ error: 'This plugin is not enabled for your account' });
       }
@@ -1100,9 +1127,11 @@ export function buildServer(options: ServerOptions = {}) {
     restarting = true;
     log.server.info('restart requested', { by: req.user });
     store.auditLog().record({ user: req.user, action: 'server-restart', detail: 'requested from the API' });
-    // Answer first; the restart closes every connection, including this one.
+    // Answer first; the restart closes every connection, including this one. The flag
+    // clears when the callback settles, so a no-op/failing embedded restart cannot wedge
+    // this endpoint at {restarting:true} forever.
     const restart = options.restart;
-    setTimeout(restart, 150);
+    setTimeout(async () => { try { await restart(); } finally { restarting = false; } }, 150);
     return { restarting: true };
   });
   app.get('/api/actions', async () => AUTOMATION_ACTIONS);
@@ -1203,14 +1232,16 @@ export function buildServer(options: ServerOptions = {}) {
     const doc = docFrom(body);
     const format = body.format ?? 'svg';
     if (!Object.prototype.hasOwnProperty.call(MIME, format)) throw new HttpError(400, `Unsupported format: ${format}`);
-    // SVG renders are the designer's preview path; file exports are the gated feature.
-    if (format !== 'svg') needFeature(req, 'export');
+    // SVG renders are the designer's preview path; finished files are printing, not preview:
+    // a viewer must not be able to download printer-language/PDF output (the /api/print
+    // download path requires operator for the same bytes).
+    if (format !== 'svg') { need(req, 'operator'); needFeature(req, 'export'); }
     needPluginsFor(req, doc);
     // Printer-language output is a print file: the same rights and gates as downloading one.
     if (['zpl', 'epl', 'tspl', 'tspl2'].includes(format)) { needFeature(req, 'printing'); needTransport(req, 'download'); }
     // A protected or unapproved label must not leave the server as a finished file.
     if (format !== 'svg') guardOutput(doc, body.printPassword, req.user);
-    const records = await recordsFor(doc, body);
+    const records = await recordsFor(doc, body, MAX_RENDER_RECORDS + 1);
     if (records.length > MAX_RENDER_RECORDS || records.length * Math.max(1, Number(body.copies) || 1) > MAX_RENDER_LABELS) {
       throw new HttpError(413, `Too many labels for one render (at most ${MAX_RENDER_RECORDS} records and ${MAX_RENDER_LABELS} labels); use printing to a file for large batches`, 'TOO_MANY_RECORDS');
     }
@@ -1349,7 +1380,7 @@ export function buildServer(options: ServerOptions = {}) {
     if (!store.get(id)) return reply.code(404).send({ error: `Document not found: ${id}` });
     reply.hijack();
     const res = reply.raw;
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'access-control-allow-origin': '*' });
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     res.write(': connected\n\n');
     const onChange = (e: { id: string }) => { if (e.id === id) res.write(`event: change\ndata: ${JSON.stringify(e)}\n\n`); };
     store.on('change', onChange);
@@ -1441,7 +1472,7 @@ export function buildServer(options: ServerOptions = {}) {
     try { protocol = new URL(body.url).protocol; } catch { throw new HttpError(400, 'url must be a valid http(s) URL'); }
     if (!['http:', 'https:'].includes(protocol)) throw new HttpError(400, 'url must be http(s)');
     try { return await syncDocuments(store, body.url, body.token, direction, req.user); }
-    catch (e) { throw new HttpError(502, `Sync failed: ${(e as Error).message}`); }
+    catch (e) { log.server.warn('sync failed', { err: errorInfo(e) }); throw new HttpError(502, `Sync failed: ${String(redact((e as Error).message))}`); }
   });
 
   // --- monitors (database polling) -----------------------------------------------------------------
@@ -1485,6 +1516,7 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/monitors/:id/poll', async (req) => {
     need(req, 'operator');
     needFeature(req, 'printing');
+    needFeature(req, 'data'); // polling loads the document's data source
     const mon = monitors.list().find((m) => m.config.id === (req.params as { id: string }).id);
     needTransport(req, mon?.config.target?.transport ?? 'file');
     return { printed: await monitors.poll((req.params as { id: string }).id) };
@@ -1547,7 +1579,7 @@ export function buildServer(options: ServerOptions = {}) {
   app.post('/api/data/query', async (req) => {
     need(req, 'operator');
     needFeature(req, 'data');
-    const records = await loadRecords(docFrom(req.body as PrintBody));
+    const records = await loadRecords(docFrom(req.body as PrintBody), 1001);
     return { count: records.length, records: records.slice(0, 1000) };
   });
 
@@ -1609,6 +1641,8 @@ export function buildServer(options: ServerOptions = {}) {
   };
   /** Trigger prints still running, so shutdown can drain them instead of abandoning them mid-job. */
   const inflightPrints = new Set<Promise<boolean>>();
+  let triggerInflight = 0;
+  const MAX_TRIGGER_INFLIGHT = 4;
   const trackPrint = (p: Promise<boolean>): void => {
     inflightPrints.add(p);
     void p.then(() => inflightPrints.delete(p), () => inflightPrints.delete(p));
@@ -1639,17 +1673,20 @@ export function buildServer(options: ServerOptions = {}) {
       host: o.host,
       onConnection: (s) => { clients.add(s); s.on('close', () => clients.delete(s)); },
       onLine: async (line) => {
+        // The admin-configured document is authoritative: a socket client must not be able
+        // to choose a different stored document to print unattended.
+        if (!o.documentId) return 'ERR no documentId';
+        if (triggerInflight >= MAX_TRIGGER_INFLIGHT) return 'ERR busy';
+        triggerInflight++;
         try {
-          const msg = JSON.parse(line) as Record<string, unknown> | Record<string, unknown>[];
+          const msg = JSON.parse(line.replace(/^\uFEFF/, '')) as Record<string, unknown> | Record<string, unknown>[];
           const records = Array.isArray(msg) ? msg : (msg.records as Record<string, unknown>[] | undefined) ?? [msg];
-          const docId = !Array.isArray(msg) && typeof msg.documentId === 'string' ? msg.documentId : o.documentId;
-          if (!docId) return 'ERR no documentId';
-          const p = triggerPrint({ documentId: docId, format: o.format, target: o.target }, records, 'socket');
+          const p = triggerPrint({ documentId: o.documentId, format: o.format, target: o.target }, records, 'socket');
           trackPrint(p); // tracked so shutdown drains socket prints too, not just file-drop
           return await p ? 'OK' : 'ERR print failed';
         } catch (e) {
           return `ERR ${e instanceof Error ? e.message : String(e)}`;
-        }
+        } finally { triggerInflight--; }
       },
     });
     return { srv, clients };
@@ -1664,12 +1701,13 @@ export function buildServer(options: ServerOptions = {}) {
     if (body.directory !== undefined && typeof body.directory !== 'string') throw new HttpError(400, 'directory must be a string');
     const directory = resolve(dataDir, body.directory ?? 'drop');
     if (directory !== dataDir && !directory.startsWith(dataDir + sep)) throw new HttpError(400, 'directory must be inside the data directory');
-    mkdirSync(directory, { recursive: true });
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
     const id = body.id ?? `watch-${watchers.size + 1}`;
     watchers.get(id)?.close();
     watchers.set(id, watchFileDrop({
       directory,
       extensions: ['.csv', '.json'],
+      onError: (path, e) => log.triggers.warn('file drop skipped', { watch: id, file: path.split(/[\\/]/).pop(), error: e.message }),
       onFile: (path, contents) => {
         log.triggers.info('file dropped', { watch: id, file: path.split(/[\\/]/).pop(), bytes: contents.length });
         const text = contents.toString('utf8');
@@ -1769,7 +1807,7 @@ export function buildServer(options: ServerOptions = {}) {
     else log.http.debug(`${_req.method} ${_req.url.split('?')[0]} answered ${status}`, { reqId: _req.id, error: error.message, ...(error.code ? { code: error.code } : {}) });
     void reply.code(status).send({
       ...(status >= 500 ? { requestId: _req.id } : {}),
-      error: status >= 500 && !(error.statusCode) ? `Internal error: ${error.message}` : error.message,
+      error: status >= 500 && !(error.statusCode) ? 'Internal error' : error.message,
       ...(error instanceof HttpError && error.code ? { code: error.code } : {}),
       ...(error instanceof ConflictError ? { code: 'CONFLICT', currentRev: error.current } : {}),
       ...(error instanceof PluginError ? { ...(error.data ?? {}), ...(error.code ? { code: error.code } : {}) } : {}),
@@ -1830,7 +1868,7 @@ function installProcessLogging(logger: Logger): void {
   });
 }
 
-/** Start with environment configuration; refuses insecure network exposure. */
+/** Start with environment configuration; warns on network bind without auth/tokens (remote API clients are then refused per-request). */
 export async function startServer(opts: { port?: number; host?: string; dataDir?: string; webDir?: string; safeMode?: boolean; auth?: boolean; logLevel?: LogLevel; logConsole?: 'pretty' | 'json' | 'off' } = {}) {
   const host = opts.host ?? process.env.HOST ?? '127.0.0.1';
   // One logger for the process: it survives in-process restarts (same file, same viewer buffer).
@@ -1922,7 +1960,7 @@ export async function startServer(opts: { port?: number; host?: string; dataDir?
 }
 
 export { DocumentStore } from './store.js';
-export { UserStore, UserError, FEATURE_KEYS, FEATURE_LABELS, generateTemporaryPassword, type PublicUser, type UserFeatures, type FeatureKey, type SignupMode } from './users.js';
+export { UserStore, UserError, FEATURE_KEYS, FEATURE_LABELS, generateTemporaryPassword, validateUsername, type PublicUser, type UserFeatures, type FeatureKey, type SignupMode } from './users.js';
 export { PluginManager, PluginError } from './plugins/manager.js';
 export { doctorPlugin, type DoctorReport } from './plugins/doctor.js';
 export { Logger, LOG_LEVELS, redact, type LogLevel, type LogEntry } from './log.js';

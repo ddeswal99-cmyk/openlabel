@@ -353,8 +353,8 @@ describe('SQL connections, monitors, write-back, email', () => {
   it('refuses unsafe SQL', async () => {
     const dataDir = tmp();
     const c = new Connections({}, dataDir, { db: 'sqlite:t.db' });
-    await expect(c.select('db', 'DROP TABLE x')).rejects.toThrow(/Only SELECT/);
-    await expect(c.select('db', 'SELECT 1; DROP TABLE x')).rejects.toThrow(/Multiple statements/);
+    await expect(c.select('db', 'DROP TABLE x')).rejects.toThrow(/must be a SELECT/);
+    await expect(c.select('db', 'SELECT 1; DROP TABLE x')).rejects.toThrow(/single SELECT statement/);
     await expect(c.execute('db', 'DROP TABLE x', [])).rejects.toThrow(/INSERT, UPDATE and DELETE/);
     await expect(c.select('missing', 'SELECT 1')).rejects.toThrow(/Unknown database connection/);
     await expect(new Connections({}, dataDir, { bad: 'sqlite:../escape.db' }).select('bad', 'SELECT 1')).rejects.toThrow(/inside the data directory/);

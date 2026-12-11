@@ -62,12 +62,16 @@ openlabel printer-status 192.168.1.50                  # reachability + Zebra st
 
 ## Security
 
-The server binds to `127.0.0.1` by default. Without `OPENLABEL_TOKENS` the API answers
-**only loopback clients**. For network use:
+The server binds to `127.0.0.1` by default and uses account sign-in (the first run
+prints a temporary admin password). With accounts on, `HOST=0.0.0.0` serves remote
+sign-in directly:
 
 ```bash
-HOST=0.0.0.0 OPENLABEL_TOKENS="s3cret:admin,floor:operator" openlabel serve
+HOST=0.0.0.0 openlabel serve
 ```
+
+Legacy bearer tokens still work (`OPENLABEL_TOKENS="s3cret:admin,floor:operator"`).
+With `OPENLABEL_AUTH=off` and no tokens, the API answers **only loopback clients**.
 
 Roles are `viewer` < `operator` < `designer` < `admin`. File output, data files and File Drop
 folders are confined to the data directory (`~/.openlabel` or `OPENLABEL_DATA_DIR`); REST data

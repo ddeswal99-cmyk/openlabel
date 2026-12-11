@@ -110,15 +110,15 @@ export function NumberField({ label, value, onChange, step = 0.5, min, max, suff
   );
 }
 
-export function TextField({ label, value, onChange, multiline, placeholder, wide, mono }: {
-  label: string; value: string; onChange: (v: string) => void; multiline?: boolean; placeholder?: string; wide?: boolean; mono?: boolean;
+export function TextField({ label, value, onChange, multiline, placeholder, wide, mono, password }: {
+  label: string; value: string; onChange: (v: string) => void; multiline?: boolean; placeholder?: string; wide?: boolean; mono?: boolean; password?: boolean;
 }) {
   // Controlled directly by `value`: no local copy that could lag behind fast typing.
   const props = {
     value, placeholder, class: mono ? 'mono' : undefined,
     onInput: (e: Event) => onChange((e.target as HTMLInputElement).value),
   };
-  return <Field label={label} wide={wide}>{multiline ? <textarea rows={3} {...props} /> : <input {...props} />}</Field>;
+  return <Field label={label} wide={wide}>{multiline ? <textarea rows={3} {...props} /> : password ? <input {...props} type="password" autocomplete="off" /> : <input {...props} />}</Field>;
 }
 
 /**

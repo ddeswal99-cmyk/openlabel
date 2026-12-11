@@ -26,8 +26,16 @@ async function embeddableDataUrl(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
   let bmp: ImageBitmap;
-  try { bmp = await createImageBitmap(file); } catch { return readOriginal(); }
-  if (Math.max(bmp.width, bmp.height) <= 1600) { bmp.close(); return readOriginal(); }
+  let resized = false;
+  try {
+    // Decode at a bounded size when the browser supports it, so a small file claiming
+    // enormous dimensions cannot force a gigapixel allocation before the downscale below.
+    bmp = await createImageBitmap(file, { resizeWidth: 1600, resizeQuality: 'high' } as ImageBitmapOptions);
+    resized = true;
+  } catch {
+    try { bmp = await createImageBitmap(file); } catch { return readOriginal(); }
+  }
+  if (!resized && Math.max(bmp.width, bmp.height) <= 1600) { bmp.close(); return readOriginal(); }
   const k = 1600 / Math.max(bmp.width, bmp.height);
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(bmp.width * k));
@@ -756,7 +764,10 @@ function SymbolProps({ o }: { o: SymbolObject }) {
 }
 
 /** Font name input with suggestions from the server and an upload button for brand fonts. */
+let fontListSeq = 0;
 function FontPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  // Unique datalist id per mounted picker (inspector + floating windows can coexist).
+  const [listId] = useState(() => `ol-fonts-${++fontListSeq}`);
   const [fonts, setFonts] = useState<ServerFont[]>(COMMON_FONTS.map((family) => ({ family, custom: false })));
   useEffect(() => {
     let live = true;
@@ -767,7 +778,7 @@ function FontPicker({ value, onChange }: { value: string; onChange: (v: string) 
   return (
     <Field label="Font">
       <div class="color">
-        <input list="ol-fonts" value={value} onInput={(e) => onChange((e.target as HTMLInputElement).value)} />
+        <input list={listId} value={value} onInput={(e) => onChange((e.target as HTMLInputElement).value)} />
         <label class="icon-btn" title="Upload a .ttf / .otf font to the server (shared with everyone)" style="cursor:pointer">
           <Icon name="upload" size={16} />
           <input type="file" accept=".ttf,.otf,.ttc" hidden onChange={async (e) => {
@@ -789,7 +800,7 @@ function FontPicker({ value, onChange }: { value: string; onChange: (v: string) 
           }} />
         </label>
       </div>
-      <datalist id="ol-fonts">{names.map((n) => <option key={n} value={n} />)}</datalist>
+      <datalist id={listId}>{names.map((n) => <option key={n} value={n} />)}</datalist>
     </Field>
   );
 }
