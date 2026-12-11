@@ -28,6 +28,9 @@ const ownValue = (o: unknown, k: string): unknown => (hasOwn(o, k) ? (o as Recor
 function toStringValue(v: unknown): string {
   if (v === null || v === undefined) return '';
   if (v instanceof Date) return v.toISOString();
+  // SQL BLOBs arrive as Uint8Array: decode as UTF-8 text rather than JSON-stringifying
+  // the byte-index object ('{"0":104,"1":105}') onto the label.
+  if (v instanceof Uint8Array) return new TextDecoder().decode(v);
   if (typeof v === 'object') {
     try { return JSON.stringify(v) ?? ''; } catch { return ''; }
   }

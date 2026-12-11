@@ -4,6 +4,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, 
 const MAGIC = 'OPENLABEL-ENC1:';
 
 export function encryptDocument(plaintext: string, password: string): string {
+  if (typeof password !== 'string' || password.length === 0) throw new Error('A non-empty password is required to encrypt a document');
   const salt = randomBytes(16);
   const iv = randomBytes(12);
   const key = scryptSync(password, salt, 32);
@@ -14,7 +15,8 @@ export function encryptDocument(plaintext: string, password: string): string {
 }
 
 export function decryptDocument(payload: string, password: string): string {
-  if (!payload.startsWith(MAGIC)) throw new Error('Not an encrypted OpenLabel document');
+  if (typeof payload !== 'string' || !payload.startsWith(MAGIC)) throw new Error('Not an encrypted OpenLabel document');
+  if (typeof password !== 'string' || password.length === 0) throw new Error('Could not decrypt the document (wrong password or damaged payload)');
   const raw = Buffer.from(payload.slice(MAGIC.length), 'base64');
   if (raw.length < 44) throw new Error('Invalid encrypted payload: too short (damaged or truncated)');
   const salt = raw.subarray(0, 16);
@@ -141,6 +143,19 @@ export class AuditLog {
     this.entries = this.limit > 0 ? entries.slice(-this.limit) : [];
     this.head = head;
     this.seq = seq;
+  }
+
+  /**
+   * Resume seq/head from a persisted checkpoint that is ahead of the retained entries
+   * (the audit file lost its tail to truncation/rollback). Sequence numbers are then
+   * never reused, and the next entry's `prev` points at the checkpoint hash — a link
+   * verify() reports as broken instead of silently continuing a shortened chain.
+   */
+  resume(seq: number, hash: string): boolean {
+    if (!Number.isFinite(seq) || seq <= this.seq || typeof hash !== 'string' || !hash) return false;
+    this.seq = seq;
+    this.head = hash;
+    return true;
   }
 
   record(entry: Omit<AuditEntry, 'at' | 'seq' | 'prev' | 'hash'>): AuditEntry {

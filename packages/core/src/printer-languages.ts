@@ -281,6 +281,10 @@ export function printerLanguageGaps(doc: LabelDocument, format: 'zpl' | 'epl' | 
       } else if (s.gs1 && interpolate(o.data, ctx).includes('(') && !/^\((\d{2,4})\)[^(]*(\(\d{2,4}\)[^(]*)*$/.test(interpolate(o.data, ctx).trim())) {
         // gs1Parts would silently drop the unparsed remainder ("(10)ABC(DEF" → "10ABC").
         gaps.push(`${name} data is not well-formed GS1 element strings (unbalanced "(AI)") — the remainder would be lost`);
+      } else if (s.gs1 && interpolate(o.data, ctx).trim() !== '' && !interpolate(o.data, ctx).trim().startsWith('(')) {
+        // gs1Parts only understands "(AI)value" form: unbracketed data (e.g. a bare
+        // GTIN) would emit an EMPTY barcode ("^FD^FS") with no complaint.
+        gaps.push(`${name} data is not in "(AI)value" GS1 element-string form — the generators would emit an empty barcode`);
       } else if ((format === 'epl' || format === 'tspl' || format === 'tspl2') && /[\x00-\x1f\x7f]/.test(interpolate(o.data, ctx))) {
         // EPL/TSPL quoting strips control characters, silently changing the payload.
         // (ZPL hex-escapes them via ^FH, so ZPL encodes them faithfully and is exempt.)

@@ -174,6 +174,19 @@ export function parseGS1(data: string): Record<string, string> {
   if (typeof data !== 'string') return out;
   let i = 0;
   while (i < data.length) {
+    if (data[i] === '(') {
+      // Bracket form — the form every GS1 barcode object in the app carries:
+      // "(01)09506000134352(10)LOT123". The value runs to the next "(AI)" or FNC1.
+      const close = data.indexOf(')', i);
+      if (close < 0) throw new Error(`GS1 data has an unbalanced "(AI)" at position ${i}: "${data.slice(i, i + 12)}"`);
+      const ai = data.slice(i + 1, close);
+      if (!/^\d{2,4}$/.test(ai)) throw new Error(`Invalid GS1 application identifier '${ai}' at position ${i}`);
+      let end = close + 1;
+      while (end < data.length && data[end] !== '(' && data[end] !== FNC1) end++;
+      out[ai] = data.slice(close + 1, end);
+      i = data[end] === FNC1 ? end + 1 : end;
+      continue;
+    }
     const candidates = listToAi(data.slice(i));
     if (!candidates.length) throw new Error(`GS1 data does not start a known application identifier at position ${i}: "${data.slice(i, i + 12)}"`);
     const def = candidates[0]!;

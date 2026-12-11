@@ -26,10 +26,12 @@ async function call<T>(base: string, token: string | undefined, path: string, bo
 
 const statusRank = (s?: string): number => (s === 'approved' ? 3 : s === 'review' ? 2 : s === 'retired' ? 1 : 0);
 
-/** Compare two listings: updatedAt first, then revision, then workflow status. */
+/** Compare two listings: revision first (a skewed clock must not let a stale rev
+ *  outrank a newer approved one), then updatedAt, then workflow status. Matches
+ *  DocumentStore.putSynced's ordering on the receiving side. */
 function cmpListed(a: Listed, b: Listed): number {
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? -1 : 1;
   if (a.rev !== b.rev) return a.rev - b.rev;
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? -1 : 1;
   return statusRank(a.status) - statusRank(b.status);
 }
 
@@ -41,6 +43,17 @@ export async function syncDocuments(
   const remoteById = new Map(remoteList.map((d) => [d.id, d]));
   const localById = new Map(store.list().map((d) => [d.id, d]));
   const tombstones = new Map(store.listTombstones?.() ?? []);
+  // The peer's deletions: fetched up front so (a) the push phase cannot resurrect a
+  // document the peer deleted by pushing our stale copy, and (b) the pull phase
+  // applies remote deletions locally. Older peers without the endpoint: continue
+  // without it (deletions then only propagate peer→us via our own tombstones).
+  const remoteTombstones = new Map<string, string>();
+  if (direction !== 'push') {
+    try {
+      const t = await call<[string, string][]>(remote, token, '/api/sync/tombstones');
+      if (Array.isArray(t)) for (const [id, at] of t) if (typeof id === 'string' && typeof at === 'string') remoteTombstones.set(id, at);
+    } catch (e) { result.errors.push(`tombstones: ${(e as Error).message}`); }
+  }
 
   if (direction !== 'pull') {
     // Propagate local deletions newer than the remote copy.
@@ -53,16 +66,32 @@ export async function syncDocuments(
       } catch (e) { result.errors.push(`delete ${id}: ${(e as Error).message}`); }
     }
     for (const [id, local] of localById) {
+      // Deleted on the peer at/after our copy's timestamp: never push it back.
+      const rTomb = remoteTombstones.get(id);
+      if (rTomb !== undefined && rTomb >= local.updatedAt) { result.skipped++; continue; }
       const r = remoteById.get(id);
       if (r && cmpListed(r, local) >= 0) { if (cmpListed(r, local) === 0) result.skipped++; continue; }
       try {
-        const res = await call<{ ok?: boolean }>(remote, token, '/api/sync/receive', { stored: store.get(id) });
+        // Revisions stay home: they are this peer's embedded history (25 full copies)
+        // and the receiver keeps its own — sending them only blows the body limit.
+        const stored = store.get(id);
+        const res = await call<{ ok?: boolean }>(remote, token, '/api/sync/receive', { stored: stored ? { ...stored, revisions: [] } : stored });
         if (res?.ok === false) result.skipped++; // receiver kept it deleted (tombstone)
         else result.pushed.push(id);
       } catch (e) { result.errors.push(`push ${id}: ${(e as Error).message}`); }
     }
   }
   if (direction !== 'push') {
+    // Apply the peer's deletions first: a local copy at/older than the peer's
+    // tombstone is deleted here, so it cannot be treated as current by the pull
+    // loop below (or pushed back on the next sync).
+    for (const [id, at] of remoteTombstones) {
+      const local = localById.get(id);
+      if (!local || at < local.updatedAt) continue;
+      try {
+        if (store.delete(id, by)) { result.pulled.push(id); localById.delete(id); }
+      } catch (e) { result.errors.push(`delete ${id}: ${(e as Error).message}`); }
+    }
     for (const [id, r] of remoteById) {
       const tomb = tombstones.get(id);
       if (tomb !== undefined && tomb >= r.updatedAt) { result.skipped++; continue; }

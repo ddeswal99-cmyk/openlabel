@@ -67,9 +67,18 @@ export function watchFileDrop(options: FileDropOptions): FSWatcher {
   };
   let dirKey = '';
   let watcher: FSWatcher | undefined;
+  // Raw (unpatched) close per watcher: the public close on the RETURNED watcher is
+  // replaced below with our cleanup, so attach() must never call watcher.close() —
+  // after the first attach `watcher` IS that object, and its patched close would set
+  // closed=true and kill re-attached watchers forever (rewatch-after-replace was dead).
+  const rawCloses = new WeakMap<FSWatcher, () => void>();
+  const closeRaw = (w: FSWatcher | undefined): void => {
+    if (!w) return;
+    try { (rawCloses.get(w) ?? w.close.bind(w))(); } catch { /* already gone */ }
+  };
   const attach = (key: string): void => {
     dirKey = key;
-    try { watcher?.close(); } catch { /* already gone */ }
+    closeRaw(watcher);
     watcher = undefined;
     if (!key) return;
     const w = watch(options.directory, { persistent: true }, (event, filename) => {
@@ -92,6 +101,7 @@ export function watchFileDrop(options: FileDropOptions): FSWatcher {
     // A deleted/replaced directory can kill the underlying watcher silently; the
     // identity poll below re-attaches when the directory (re)appears.
     w.on('error', () => undefined);
+    rawCloses.set(w, w.close.bind(w));
     watcher = w;
   };
   const keyOf = (): string => {
@@ -110,15 +120,15 @@ export function watchFileDrop(options: FileDropOptions): FSWatcher {
   }, 500);
   rewatchTimer.unref?.();
   const result = watcher;
-  const originalClose = result.close.bind(result);
+  const rawResultClose = rawCloses.get(result);
   result.close = () => {
     closed = true;
     clearInterval(rewatchTimer);
     for (const t of timers.values()) clearTimeout(t);
     timers.clear();
     delivered.clear();
-    try { watcher?.close(); } catch { /* already gone */ }
-    try { originalClose(); } catch { /* replaced watcher already closed */ }
+    closeRaw(watcher); // current watcher (may be a re-attached replacement)
+    try { rawResultClose?.(); } catch { /* replaced watcher already closed */ }
   };
   return result;
 }

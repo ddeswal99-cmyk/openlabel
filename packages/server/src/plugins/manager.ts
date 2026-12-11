@@ -382,6 +382,13 @@ export class PluginManager {
     const l = this.loaded.get(id);
     const type = ASSET_TYPES[extname(rel).toLowerCase()];
     if (!l || !type) return undefined;
+    // On-disk edits after boot (not via the install API, which flags staleAssets at
+    // replace time) must not change what the browser executes while the loaded
+    // snapshot still runs the old code: verify the folder fingerprint and pause
+    // asset serving on any drift until restart.
+    try {
+      if (hashDir(l.dir) !== l.sha256) { this.staleAssets.add(id); return undefined; }
+    } catch { this.staleAssets.add(id); return undefined; }
     try {
       const full = insidePlugin(l.dir, rel);
       // Server code is never for the browser: the main.server entry is not a browser asset.

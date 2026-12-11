@@ -745,14 +745,18 @@ export function buildServer(options: ServerOptions = {}) {
     if (!hash || (doc.security?.printPassword && doc.security.printPassword !== PASSWORD_PLACEHOLDER)) return doc;
     return { ...doc, security: { ...doc.security, printPassword: hash } };
   };
-  const guardOutput = (doc: LabelDocument, printPassword: string | undefined, user: string | undefined, opts: { testPrint?: boolean } = {}) => {
+  const guardOutput = (doc: LabelDocument, printPassword: string | undefined, user: string | undefined, opts: { testPrint?: boolean; gatePasswordHash?: string } = {}) => {
     const stored = store.get(doc.id);
     const guard = stored?.document ?? doc;
     if (options.requireApproval && !opts.testPrint) {
       if (!stored || stored.status !== 'approved') throw new HttpError(403, `Document '${doc.name}' is not approved for printing`, 'NOT_APPROVED');
       if (hashDocument(stored.document) !== hashDocument(withStoredPrintPassword(doc, stored))) throw new HttpError(403, 'The document differs from the approved version', 'NOT_APPROVED');
     }
-    if (guard.security?.printPassword && !(printPassword && verifyPassword(printPassword, guard.security.printPassword))) {
+    // A reprint is gated on the JOB SNAPSHOT's password hash, not the current stored
+    // document's: removing the password from the stored label must not silently
+    // unprotect reprints of jobs printed while it was protected.
+    const gateHash = opts.gatePasswordHash !== undefined ? opts.gatePasswordHash : guard.security?.printPassword;
+    if (gateHash && !(printPassword && verifyPassword(printPassword, gateHash))) {
       store.auditLog().record({ user, action: 'print-denied', documentId: doc.id, detail: 'wrong or missing print password' });
       throw new HttpError(403, 'This label is protected: a print password is required', 'PRINT_PASSWORD');
     }
@@ -771,10 +775,10 @@ export function buildServer(options: ServerOptions = {}) {
   /** Largest download answered inline (base64 in JSON); bigger jobs belong on a printer or the server. */
   const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 
-  const doPrint = async (body: PrintBody, user?: string, reprint?: { index: number; now: Date; plugins?: PrintJobRecord['plugins']; fromDataSource?: boolean }, opts: { req?: FastifyRequest; download?: boolean; testPrint?: boolean } = {}) => {
+  const doPrint = async (body: PrintBody, user?: string, reprint?: { index: number; now: Date; plugins?: PrintJobRecord['plugins']; fromDataSource?: boolean; passwordHash?: string }, opts: { req?: FastifyRequest; download?: boolean; testPrint?: boolean } = {}) => {
     const doc = docFrom(body);
     needPluginsFor(opts.req, doc);
-    const stored = guardOutput(doc, body.printPassword, user, { testPrint: opts.testPrint });
+    const stored = guardOutput(doc, body.printPassword, user, { testPrint: opts.testPrint, gatePasswordHash: reprint?.passwordHash });
     const format = body.format ?? 'zpl';
     if (!PRINT_FORMATS.has(format)) throw new HttpError(400, `Unsupported print format: ${format}`);
     // `download` only exists for an interactive request that can receive the bytes.
@@ -1422,26 +1426,38 @@ export function buildServer(options: ServerOptions = {}) {
     sseCounts.set(sseKey, (sseCounts.get(sseKey) ?? 0) + 1);
     reply.hijack();
     const res = reply.raw;
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
-    res.write(': connected\n\n');
-    const onChange = (e: { id: string }) => { if (e.id === id) res.write(`event: change\ndata: ${JSON.stringify(e)}\n\n`); };
-    store.on('change', onChange);
-    const ping = setInterval(() => {
-      // A session revoked (disabled/reset/expired) while streaming must stop receiving
-      // events, not ride the connection until the tab gives up.
-      if (userStore && req.sessionToken) {
-        const fresh = userStore.verifySession(req.sessionToken);
-        if (!fresh || fresh.user.status !== 'active') { res.end(); return; }
-      }
-      res.write(': ping\n\n');
-    }, 25_000);
+    // Cleanup is registered BEFORE any write that can throw: a failure between the
+    // increment and the close-handler registration would otherwise leak the count
+    // against the 100/10 caps forever.
+    let closed = false;
+    let ping: ReturnType<typeof setInterval> | undefined;
+    const onChange = (e: { id: string }) => { if (e.id === id) { try { res.write(`event: change\ndata: ${JSON.stringify(e)}\n\n`); } catch { /* socket going away */ } } };
     const close = () => {
-      clearInterval(ping);
+      if (closed) return;
+      closed = true;
+      if (ping) clearInterval(ping);
       store.off('change', onChange);
       const n = (sseCounts.get(sseKey) ?? 1) - 1;
       if (n <= 0) sseCounts.delete(sseKey); else sseCounts.set(sseKey, n);
     };
     req.raw.on('close', close);
+    try {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      res.write(': connected\n\n');
+      store.on('change', onChange);
+      ping = setInterval(() => {
+        // A session revoked (disabled/reset/expired) while streaming must stop receiving
+        // events, not ride the connection until the tab gives up.
+        if (userStore && req.sessionToken) {
+          const fresh = userStore.verifySession(req.sessionToken);
+          if (!fresh || fresh.user.status !== 'active') { res.end(); return; }
+        }
+        try { res.write(': ping\n\n'); } catch { close(); }
+      }, 25_000);
+    } catch {
+      close();
+      try { res.end(); } catch { /* already gone */ }
+    }
   });
 
   app.get('/api/audit', async (req) => {
@@ -1480,10 +1496,12 @@ export function buildServer(options: ServerOptions = {}) {
     if (!family) throw new HttpError(400, 'Not a valid TrueType/OpenType font');
     // Replacing a family under a new filename must remove the old file, or both stay
     // listed and the browser registers two faces for one family (old glyphs can win).
+    // Write the replacement FIRST: removing the old files before the write lands
+    // would leave the family missing entirely if the write then fails.
+    writeFileSync(join(fontsDir, name), bytes);
     for (const f of listFonts(fontsDir)) {
       if (f.custom && f.family === family && f.file && f.file !== join(fontsDir, name)) rmSync(f.file, { force: true });
     }
-    writeFileSync(join(fontsDir, name), bytes);
     addFontDir(fontsDir);
     store.auditLog().record({ user: req.user, action: 'font-added', detail: `${family} (${name})` });
     return { family, file: name };
@@ -1492,12 +1510,36 @@ export function buildServer(options: ServerOptions = {}) {
     need(req, 'admin');
     const name = (req.params as { name: string }).name;
     if (!/^[\w. -]+\.(ttf|otf|ttc)$/i.test(name)) throw new HttpError(400, 'Invalid font file name');
+    // Refuse while any stored document still references this font's family: deleting
+    // it would silently change those labels' rendering to a fallback font.
+    const target = listFonts(fontsDir).find((f) => f.file && f.file.split(/[\\/]/).pop() === name);
+    if (target) {
+      const familiesUsed = new Set<string>();
+      const collect = (v: unknown): void => {
+        if (!v || typeof v !== 'object') return;
+        if (Array.isArray(v)) { for (const x of v) collect(x); return; }
+        const o = v as Record<string, unknown>;
+        if (typeof o.fontFamily === 'string') familiesUsed.add(o.fontFamily);
+        for (const x of Object.values(o)) collect(x);
+      };
+      for (const { id } of store.list()) {
+        const s = store.get(id);
+        if (s) collect(s.document);
+      }
+      if (familiesUsed.has(target.family)) throw new HttpError(409, `Font family '${target.family}' is still used by stored documents; retarget or remove those labels first`);
+    }
     rmSync(join(fontsDir, name), { force: true });
     addFontDir(fontsDir);
     return { deleted: name };
   });
 
   // --- sync between servers --------------------------------------------------------------------
+  /** Deletion tombstones, so a syncing peer can apply OUR deletions locally (and not
+   *  push its stale copies back). Same admin gate as /api/sync/receive. */
+  app.get('/api/sync/tombstones', async (req) => {
+    need(req, 'admin');
+    return store.listTombstones();
+  });
   app.post('/api/sync/receive', async (req) => {
     need(req, 'admin');
     const stored = (req.body as { stored?: import('./store.js').StoredDocument }).stored;
@@ -1650,7 +1692,10 @@ export function buildServer(options: ServerOptions = {}) {
   /** Admins (and service/loopback callers with the admin role) see every job; others only their own. */
   const ownsJob = (req: FastifyRequest, job: { user?: string; userId?: string }): boolean => {
     if (hasPermission(req.role, 'admin')) return true;
-    if (req.account) return job.userId === req.account.id;
+    // Legacy jobs recorded before userId existed carry only the username: let the
+    // account holder with that name own them too (token callers keep the stricter
+    // !userId rule below so a token cannot claim an account's job).
+    if (req.account) return job.userId === req.account.id || (!job.userId && job.user === req.account.username);
     return !!job.user && job.user === req.user && !job.userId;
   };
   app.get('/api/reprints', async (req) => {
@@ -1669,7 +1714,7 @@ export function buildServer(options: ServerOptions = {}) {
     return trackedDoPrint(
       { document: job.document, format: job.format, records: job.records, copies: job.copies, failover: [job.targetSpec], printPassword: (req.body as { printPassword?: string } | undefined)?.printPassword },
       req.user,
-      { index: job.index ?? 0, now: job.renderedAt ? new Date(job.renderedAt) : new Date(job.at), plugins: job.plugins, fromDataSource: job.fromDataSource },
+      { index: job.index ?? 0, now: job.renderedAt ? new Date(job.renderedAt) : new Date(job.at), plugins: job.plugins, fromDataSource: job.fromDataSource, passwordHash: job.document.security?.printPassword },
       { req, download: true },
     );
   });

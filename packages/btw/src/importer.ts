@@ -33,7 +33,10 @@ function dataUrl(png: Bytes): string {
 /** Best-effort conversion. The original preview is kept as a locked background. */
 export function importBTW(info: BtwInfo, name = 'Imported BarTender label', options: ImportOptions = {}): LabelDocument {
   const labelName = name?.trim() || 'Imported BarTender label';
-  const previewDpi = options.previewDpi ?? DEFAULT_PREVIEW_DPI;
+  // The preview PNG's pHYs chunk records its true resolution (3780 ppm = 96 dpi in
+  // practice); assuming 150 dpi shrinks the recovered page to 64% of its real size.
+  const ppmDpi = info.preview.ppm && info.preview.ppm > 0 ? Math.round(info.preview.ppm * 0.0254 * 10) / 10 : undefined;
+  const previewDpi = options.previewDpi ?? ppmDpi ?? DEFAULT_PREVIEW_DPI;
   // Bounds come from the mask image, whose dimensions need not match the preview's:
   // clamp them to the preview so cropping can never read outside it.
   const rawBounds = options.bounds ?? { x: 0, y: 0, width: info.preview.width, height: info.preview.height };
@@ -94,7 +97,7 @@ export function importBTW(info: BtwInfo, name = 'Imported BarTender label', opti
     if (value) used.add(value);
     const isBarcode = /bar ?code/i.test(hint.name);
     if (/^(box|line|circle|ellipse|rectangle)/i.test(hint.name)) continue;
-    if (/^picture$/i.test(hint.name.trim())) continue;
+    if (/^picture(?:\s*\d+)?$/i.test(hint.name.trim())) continue;
     const margin = Math.min(5, size.width / 10);
     const rowHeight = Math.min(8, size.height / 8);
     const y = margin + slot * rowHeight;

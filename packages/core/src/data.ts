@@ -172,7 +172,8 @@ export function stripSqlNoise(sql: string, dialect: SqlDialect = 'postgres'): st
     const c = sql[i]!;
     // Line comments only (--) here: '#' is a comment solely in MySQL and an operator
     // in PostgreSQL (#>>, #>), so treating it as a comment could hide a second statement.
-    if (c === '-' && sql[i + 1] === '-') { while (i < sql.length && sql[i] !== '\n') i++; continue; }
+    if (c === '-' && sql[i + 1] === '-' && (dialect !== 'mysql' || i + 2 >= sql.length || /[\s\x00-\x1f]/.test(sql[i + 2]!))) { while (i < sql.length && sql[i] !== '\n') i++; continue; }
+    if (dialect === 'mysql' && c === '#') { while (i < sql.length && sql[i] !== '\n') i++; continue; }
     if (c === '/' && sql[i + 1] === '*' && sql[i + 2] === '!') {
       // MySQL conditional comment: the contents EXECUTE on MySQL. Keep them as code
       // (minus the optional version digits) so the keyword guard sees them; a plain
@@ -196,19 +197,31 @@ export function stripSqlNoise(sql: string, dialect: SqlDialect = 'postgres'): st
       continue;
     }
     if (c === "'") {
-      // Backslash escapes a quote only in PostgreSQL E'…' strings; in standard strings
-      // 'a\'; …' the quote still ends the literal (treating it as escaped would hide code).
-      const eString = i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !/[\w$]/.test(sql[i - 2] ?? ' ');
+      // Backslash escapes a quote only in PostgreSQL E'…' strings and (default-mode) MySQL
+      // strings; in standard strings 'a\'; …' the quote still ends the literal (treating
+      // it as escaped would hide code). Hence the dialect gating here.
+      const eString = dialect === 'postgres' && i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !/[\w$]/.test(sql[i - 2] ?? ' ');
+      const backslashEscapes = eString || dialect === 'mysql';
       i++;
       while (i < sql.length) {
-        if (eString && sql[i] === '\\') { i += 2; continue; }
+        if (backslashEscapes && sql[i] === '\\') { i += 2; continue; }
         if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue; } i++; break; }
         i++;
       }
       out += ' ';
       continue;
     }
-    if (c === '"' || c === '`') { i++; while (i < sql.length && sql[i] !== c) i++; i++; out += ' '; continue; }
+    if (c === '"' || c === '`') {
+      // Quoted IDENTIFIERS keep their contents as tokens: blanking them hid denied
+      // functions called as "pg_read_file"(…) / `load_file`(…). (A MySQL double-quoted
+      // string literal with that text false-blocks — fail-closed, acceptable.)
+      const start = i + 1;
+      i++;
+      while (i < sql.length && sql[i] !== c) i++;
+      out += ` ${sql.slice(start, i)} `;
+      if (i < sql.length) i++;
+      continue;
+    }
     if (c === '$' && dialect === 'postgres') {
       // Dollar-quoting exists only in PostgreSQL; elsewhere $ starts a parameter, not a string.
       const m = /^\$[A-Za-z_][A-Za-z_0-9]*\$|^\$\$/.exec(sql.slice(i));
@@ -256,7 +269,7 @@ export function assertSelectOnly(query: string, what = 'SQL source query', diale
   // File/system functions read outside the query's data scope even in a SELECT
   // (MySQL LOAD_FILE returns DB-server files under READ ONLY; PG pg_read_file family;
   // setval/nextval mutate sequences). Deny by name when called.
-  const DENIED_FNS = new Set(['load_file', 'load_extension', 'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_stat_file', 'setval', 'nextval', 'pg_terminate_backend', 'pg_cancel_backend']);
+  const DENIED_FNS = new Set(['load_file', 'load_extension', 'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_stat_file', 'setval', 'nextval', 'pg_terminate_backend', 'pg_cancel_backend', 'pg_notify', 'pg_advisory_lock', 'pg_advisory_unlock', 'pg_try_advisory_lock', 'pg_try_advisory_unlock', 'pg_advisory_xact_lock', 'pg_try_advisory_xact_lock', 'pg_sleep', 'pg_reload_conf', 'dblink', 'dblink_exec', 'dblink_connect', 'dblink_disconnect', 'lo_import', 'lo_export', 'get_lock', 'release_lock']);
   for (let i = 0; i < tokens.length; i++) {
     if (DENIED_FNS.has(tokens[i]!.toLowerCase()) && tokens[i + 1] === '(') throw new Error(`${what} must be a SELECT`);
   }
@@ -351,12 +364,20 @@ const stripTrailingSqlComment = (sql: string, dialect: SqlDialect): string => {
     const c = sql[i]!;
     if (c === "'") {
       const eString = dialect === 'postgres' && i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !/[\w$]/.test(sql[i - 2] ?? ' ');
+      const backslashEscapes = eString || dialect === 'mysql';
       i++;
       while (i < sql.length) {
-        if (eString && sql[i] === '\\') { i += 2; continue; }
+        if (backslashEscapes && sql[i] === '\\') { i += 2; continue; }
         if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue; } i++; break; }
         i++;
       }
+      continue;
+    }
+    if (dialect === 'mysql' && c === '#') {
+      const eol = sql.indexOf('\n', i);
+      const after = eol < 0 ? '' : sql.slice(eol + 1);
+      if (/^[\s;]*$/.test(after)) return sql.slice(0, i);
+      i = eol < 0 ? sql.length : eol + 1;
       continue;
     }
     if (c === '"' || c === '`') { i++; while (i < sql.length && sql[i] !== c) i++; i++; continue; }
@@ -364,7 +385,7 @@ const stripTrailingSqlComment = (sql: string, dialect: SqlDialect): string => {
       const m = /^\$[A-Za-z_][A-Za-z_0-9]*\$|^\$\$/.exec(sql.slice(i));
       if (m) { const end = sql.indexOf(m[0], i + m[0].length); i = end < 0 ? sql.length : end + m[0].length; continue; }
     }
-    if (c === '-' && sql[i + 1] === '-') {
+    if (c === '-' && sql[i + 1] === '-' && (dialect !== 'mysql' || i + 2 >= sql.length || /[\s\x00-\x1f]/.test(sql[i + 2]!))) {
       const eol = sql.indexOf('\n', i);
       const after = eol < 0 ? '' : sql.slice(eol + 1);
       if (/^[\s;]*$/.test(after)) return sql.slice(0, i);
@@ -388,22 +409,94 @@ const stripTrailingSqlComment = (sql: string, dialect: SqlDialect): string => {
   return sql;
 };
 
+/** Clamp a depth-0 `LIMIT n|ALL` (or MySQL `LIMIT off, n`) to `cap`, in place. Returns the
+ *  (possibly unchanged) query, or null when there is no top-level numeric LIMIT to clamp —
+ *  a column named `limit`, a LIMIT inside a subquery/CTE, or `LIMIT ?` must not count. */
+function clampTopLevelLimit(sql: string, cap: number, dialect: SqlDialect): string | null {
+  let i = 0;
+  let depth = 0;
+  while (i < sql.length) {
+    const c = sql[i]!;
+    if (c === "'") {
+      const eString = dialect === 'postgres' && i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !/[\w$]/.test(sql[i - 2] ?? ' ');
+      const backslashEscapes = eString || dialect === 'mysql';
+      i++;
+      while (i < sql.length) {
+        if (backslashEscapes && sql[i] === '\\') { i += 2; continue; }
+        if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue; } i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (c === '"' || c === '`') { i++; while (i < sql.length && sql[i] !== c) i++; if (i < sql.length) i++; continue; }
+    if (c === '$' && dialect === 'postgres') {
+      const m = /^\$[A-Za-z_][A-Za-z_0-9]*\$|^\$\$/.exec(sql.slice(i));
+      if (m) { const end = sql.indexOf(m[0], i + m[0].length); i = end < 0 ? sql.length : end + m[0].length; continue; }
+    }
+    if (c === '-' && sql[i + 1] === '-' && (dialect !== 'mysql' || i + 2 >= sql.length || /[\s\x00-\x1f]/.test(sql[i + 2]!))) { while (i < sql.length && sql[i] !== '\n') i++; continue; }
+    if (dialect === 'mysql' && c === '#') { while (i < sql.length && sql[i] !== '\n') i++; continue; }
+    if (c === '/' && sql[i + 1] === '*') {
+      let d = 1; i += 2;
+      while (i < sql.length && d > 0) {
+        if (dialect === 'postgres' && sql[i] === '/' && sql[i + 1] === '*') { d++; i += 2; }
+        else if (sql[i] === '*' && sql[i + 1] === '/') { d--; i += 2; }
+        else i++;
+      }
+      continue;
+    }
+    if (c === '(') { depth++; i++; continue; }
+    if (c === ')') { depth = Math.max(0, depth - 1); i++; continue; }
+    if (/[A-Za-z_]/.test(c)) {
+      let j = i + 1;
+      while (j < sql.length && /[\w$]/.test(sql[j]!)) j++;
+      if (depth === 0 && sql.slice(i, j).toLowerCase() === 'limit') {
+        const rest = sql.slice(j);
+        const head = /^\s+/.exec(rest);
+        if (!head) return null;
+        const at = j + head[0].length;
+        if (/^ALL\b/i.test(sql.slice(at))) return `${sql.slice(0, at)}${cap}${sql.slice(at + 3)}`;
+        const num = /^\d+/.exec(sql.slice(at));
+        if (!num) return null; // LIMIT ? / expression: caller wraps in a derived table instead
+        const afterFirst = at + num[0].length;
+        const comma = /^\s*,\s*(\d+)/.exec(sql.slice(afterFirst)); // MySQL LIMIT offset, count
+        const countSpan = comma ? { start: afterFirst + comma[0].length - comma[1]!.length, text: comma[1]! } : { start: at, text: num[0] };
+        const n = Number(countSpan.text);
+        if (n <= cap) return sql;
+        return `${sql.slice(0, countSpan.start)}${cap}${sql.slice(countSpan.start + countSpan.text.length)}`;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+
 /** Wrap a SELECT so at most `cap` rows come back (trailing comments/semicolons stripped first,
  *  so a trailing comment cannot silently drop the cap). */
 export function capSelect(query: string, cap = MAX_SQL_ROWS, dialect: SqlDialect = 'postgres'): string {
-  let q = stripTrailingSqlComment(query, dialect).trim();
-  while (q.endsWith(';')) q = q.slice(0, -1).trimEnd();
-  q = stripTrailingSqlComment(q, dialect).trim();
-  while (q.endsWith(';')) q = q.slice(0, -1).trimEnd();
-  // A locking clause cannot live inside the derived table; move it after the LIMIT
-  // (its grammatical home). If the query already has a LIMIT, keep it (and the clause) as-is.
-  const lock = /\s+(FOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)(?:\s+OF\s+[\w\s,."]+?)?(?:\s+NOWAIT|\s+SKIP\s+LOCKED)?|LOCK\s+IN\s+SHARE\s+MODE)\s*$/i.exec(q);
-  if (lock) {
-    const inner = q.slice(0, lock.index).trimEnd();
-    if (/\blimit\b/i.test(stripSqlNoise(inner, dialect))) return query;
-    return `SELECT * FROM (${inner}) LIMIT ${cap} ${lock[1]!.trim()}`;
+  // Strip to a fixpoint: alternating comment/semicolon tails ("…; /*b*/ --a") need
+  // several rounds, and an un-stripped tail would land inside the derived table.
+  let q = query;
+  for (let round = 0; round < 20; round++) {
+    const before = q;
+    q = stripTrailingSqlComment(q, dialect).trim();
+    while (q.endsWith(';')) q = q.slice(0, -1).trimEnd();
+    if (q === before) break;
   }
-  return `SELECT * FROM (${q}) LIMIT ${cap}`;
+  // A locking clause cannot live inside the derived table; move it after the LIMIT
+  // (its grammatical home). A top-level LIMIT is CLAMPED rather than trusted — the
+  // old "any LIMIT word anywhere" shortcut returned LIMIT 999999999 uncapped.
+  const lock = /\s+(FOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)(?:\s+OF\s+[\w\s,."`-]+?)?(?:\s+NOWAIT|\s+SKIP\s+LOCKED)?|LOCK\s+IN\s+SHARE\s+MODE)\s*$/i.exec(q);
+  let lockText = '';
+  let inner = q;
+  if (lock) {
+    inner = q.slice(0, lock.index).trimEnd();
+    lockText = ` ${lock[1]!.trim()}`;
+  }
+  const clamped = clampTopLevelLimit(inner, cap, dialect);
+  if (clamped !== null) return `${clamped}${lockText}`;
+  return `SELECT * FROM (${inner}) LIMIT ${cap}${lockText}`;
 }
 
 const SQLITE_WORKER_CODE = `
@@ -472,8 +565,21 @@ export function hostAllowed(entries: readonly string[] | undefined, urlStr: stri
   if (!entries?.length) return false;
   let u: URL;
   try { u = new URL(urlStr); } catch { return false; }
+  // URL.hostname keeps IPv6 brackets ("[::1]") on Node but entry hosts are written
+  // bare ("::1") — normalize both sides, plus trailing dots, before comparing.
+  // Entries may also be written in Unicode: route them through URL parsing so they
+  // become the same punycode form u.hostname carries.
+  const normHost = (h: string): string => {
+    const bare = h.replace(/^\[([^\]]+)\]$/, '$1').replace(/\.$/, '');
+    try { return new URL(`http://${bare}`).hostname.replace(/^\[([^\]]+)\]$/, '$1').replace(/\.$/, ''); }
+    catch { return bare; }
+  };
+  const urlHost = normHost(u.hostname);
+  // Effective port: explicit, else the scheme default (URL normalizes
+  // https://h:443 to port "" — a pinned :443 entry must still match it).
+  const effectivePort = u.port || (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '');
   const portOk = (want?: string): boolean => {
-    if (want) return u.port === want;
+    if (want) return effectivePort === want;
     return u.port === '';
   };
   for (const raw of entries) {
@@ -482,7 +588,7 @@ export function hostAllowed(entries: readonly string[] | undefined, urlStr: stri
     if (entry.includes('://')) {
       try {
         const e = new URL(entry);
-        if (e.protocol === u.protocol && e.hostname === u.hostname && portOk(e.port || undefined)) return true;
+        if (e.protocol === u.protocol && normHost(e.hostname) === urlHost && portOk(e.port || undefined)) return true;
       } catch { /* ignore malformed entry */ }
       continue;
     }
@@ -495,7 +601,7 @@ export function hostAllowed(entries: readonly string[] | undefined, urlStr: stri
     }
     // Bare hostname (no port): any port — operators list internal API hosts by name and
     // pin scheme/port explicitly via scheme://host:port entries when they want restriction.
-    if (host === u.hostname && (port === undefined || portOk(port))) return true;
+    if (normHost(host) === urlHost && (port === undefined || portOk(port))) return true;
   }
   return false;
 }
@@ -574,7 +680,7 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
         const db = new Database(file, { readonly: true });
         try { return limited(asRecords(db.query(capSelect(source.query, o.limit !== undefined ? o.limit + 1 : MAX_SQL_ROWS, 'sqlite')).all(), 'SQLite source')); } finally { db.close(); }
       }
-      const rows = await sqliteQueryRows(file, capSelect(source.query, o.limit !== undefined ? o.limit + 1 : MAX_SQL_ROWS));
+      const rows = await sqliteQueryRows(file, capSelect(source.query, o.limit !== undefined ? o.limit + 1 : MAX_SQL_ROWS, 'sqlite'));
       return limited(asRecords(rows, 'SQLite source'));
     }
     case 'sql': {
@@ -593,14 +699,18 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
         // Follow redirects manually, re-validating the allow-list at every hop: an
         // allowed host redirecting to an internal address must not bypass it.
         let url = source.url;
+        let method: string = source.method ?? 'GET';
+        let body: string | undefined = source.body ? JSON.stringify(source.body) : undefined;
+        const headers: Record<string, string> = { 'content-type': 'application/json', ...(source.headers ?? {}) };
+        const dropHeader = (name: string) => { for (const k of Object.keys(headers)) if (k.toLowerCase() === name) delete headers[k]; };
         for (let hop = 0; ; hop++) {
           let host: string;
           try { host = new URL(url).hostname; } catch { throw new Error(`Invalid REST URL: ${url}`); }
           if (!hostAllowed(o.allowHosts, url)) throw new Error(`REST host not allowed: ${host}`);
           const res = await fetch(url, {
-            method: source.method ?? 'GET',
-            headers: { 'content-type': 'application/json', ...(source.headers ?? {}) },
-            body: source.body ? JSON.stringify(source.body) : undefined,
+            method,
+            headers: { ...headers },
+            body: method === 'GET' || method === 'HEAD' ? undefined : body,
             signal: controller.signal,
             redirect: 'manual',
           });
@@ -609,7 +719,18 @@ export async function loadRecordsAsync(source: DataSource | undefined, opts: Loa
             await res.body?.cancel().catch(() => undefined);
             if (!location) throw new Error(`REST source ${source.url} answered HTTP ${res.status} without a Location`);
             if (hop >= 5) throw new Error(`REST source ${source.url} redirected too many times`);
-            url = new URL(location, url).toString();
+            const next = new URL(location, url).toString();
+            // Credential hygiene across hops: 301/302/303 turn POST into GET (body
+            // dropped), and Authorization/Cookie never cross origins. Resending a
+            // POST with the bearer token to a redirect target is exactly what
+            // fetch() itself refuses to do — we must not reinvent it.
+            if (res.status === 303 || ((res.status === 301 || res.status === 302) && method !== 'GET' && method !== 'HEAD')) {
+              method = 'GET'; body = undefined; dropHeader('content-type'); dropHeader('content-length');
+            }
+            try {
+              if (new URL(next).origin !== new URL(url).origin) { dropHeader('authorization'); dropHeader('cookie'); }
+            } catch { /* next was constructed above; unreachable */ }
+            url = next;
             continue;
           }
           if (!res.ok) throw new Error(`REST source ${source.url} failed: ${res.status}`);

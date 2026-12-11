@@ -1,9 +1,9 @@
 import { unlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync, realpathSync, readdirSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, parse as parsePath, relative, resolve, sep } from 'node:path';
 import type { LabelDocument, RenderOptions } from './types.js';
 import { renderBatch, renderEachPNG } from './output.js';
 import { barcodeErrors, barcodeFits } from './render.js';
@@ -106,10 +106,20 @@ function run(cmd: string, args: string[], timeoutMs = 60_000): Promise<void> {
 export function printRawTCP(bytes: Buffer, host: string, port = 9100, timeoutMs = 15_000): Promise<void> {
   return new Promise((resolve, reject) => {
     const socket = connect({ host, port });
+    let settled = false;
+    let flushed = false; // end() callback: payload handed to the kernel
     socket.setTimeout(timeoutMs, () => socket.destroy(new Error(`Printer ${host}:${port} timed out`)));
-    socket.once('error', reject);
-    socket.once('connect', () => socket.end(bytes));
-    socket.once('close', (hadError) => { if (!hadError) resolve(); });
+    socket.once('error', (e) => { if (!settled) { settled = true; reject(e); } });
+    socket.once('connect', () => socket.end(bytes, () => { flushed = true; }));
+    // A peer that closes without reading (graceful FIN racing our write) must not
+    // read as success: only a close AFTER the payload flushed counts as sent.
+    // (Raw 9100 has no acknowledgement — flushed is the strongest signal available.)
+    socket.once('close', (hadError) => {
+      if (settled) return;
+      settled = true;
+      if (!hadError && flushed) resolve();
+      else if (!hadError) reject(new Error(`Printer ${host}:${port} closed the connection before the data was sent`));
+    });
   });
 }
 
@@ -173,22 +183,53 @@ async function sendToTarget(parts: Buffer[], format: PrintFormat, copies: number
     base = resolve(fileRoot, target.path);
     if (base !== root && !base.startsWith(root + sep)) throw refused('File path is outside the allowed output directory');
     // A symlink inside the output directory must not redirect the write outside it.
-    const realOrSelf = (x: string): string => { try { return realpathSync(x); } catch { return x; } };
-    const rootReal = realOrSelf(root);
-    let existing = base;
-    const rest: string[] = [];
-    while (!existsSync(existing)) {
-      const parent = dirname(existing);
-      if (parent === existing) break;
-      rest.unshift(basename(existing));
-      existing = parent;
-    }
-    const realTarget = join(realOrSelf(existing), ...rest);
+    // Resolve links LEXICALLY, component by component: the previous existing-prefix
+    // climb used existsSync, which is FALSE for a dangling final symlink — it climbed
+    // past the link, lost its target, and the write followed it outside the root.
+    const resolveLinks = (p: string): string => {
+      let current = resolve(p);
+      for (let hops = 0; hops < 40; hops++) {
+        const anchor = parsePath(current).root;
+        const segs = relative(anchor, current).split(sep).filter(Boolean);
+        let cur = anchor;
+        let redirected = false;
+        for (let s = 0; s < segs.length; s++) {
+          cur = join(cur, segs[s]!);
+          let st;
+          try { st = lstatSync(cur); } catch { return current; } // nonexistent tail: no links beyond
+          if (st.isSymbolicLink()) {
+            const linkTarget = readlinkSync(cur);
+            current = resolve(dirname(cur), linkTarget, ...segs.slice(s + 1));
+            redirected = true;
+            break;
+          }
+        }
+        if (!redirected) return current;
+      }
+      throw refused('File path has a symlink loop');
+    };
+    const rootReal = resolveLinks(root);
+    const realTarget = resolveLinks(base);
     if (realTarget !== rootReal && !realTarget.startsWith(rootReal + sep)) throw refused('File path is outside the allowed output directory');
   }
   // Serialize writes to the same output path: concurrent jobs to one path would
   // otherwise clobber each other while both report success.
   await withFileLock(base, async () => {
+    // Drop stale siblings from earlier batches to this path (a 3-part batch followed
+    // by a 2-part one must not leave labels-3.png behind to be collected as output).
+    try {
+      const dir = dirname(base);
+      const stemMatch = /^(.*?)(\.[^./\\]*)?$/.exec(basename(base));
+      if (stemMatch) {
+        const stem = stemMatch[1]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const ext = (stemMatch[2] ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const currentNames = new Set(parts.map((_, i) => basename(numbered(base, i, parts.length))));
+        const stalePattern = new RegExp(`^${stem}(?:-\\d+)?${ext}$`);
+        for (const name of readdirSync(dir)) {
+          if (stalePattern.test(name) && !currentNames.has(name)) await unlink(join(dir, name)).catch(() => undefined);
+        }
+      }
+    } catch { /* cleanup is best-effort; writes below still proceed */ }
     for (const [i, bytes] of parts.entries()) await writeFile(numbered(base, i, parts.length), bytes);
   });
 }
@@ -259,7 +300,16 @@ export async function printLabel(doc: LabelDocument, format: PrintFormat, option
     try {
       // Callbacks are isolated: a logging/output callback that throws after delivery must
       // not be mistaken for a failed send (which would reprint on the next target).
-      await sendToTarget(parts, format, copies, target, options.fileRoot, (ps) => { try { options.onOutput?.(ps); } catch { /* callback fault, not a send fault */ } });
+      await sendToTarget(parts, format, copies, target, options.fileRoot, (ps) => {
+        try { options.onOutput?.(ps); }
+        catch (e) {
+          // A PRINT_REFUSED from the output callback (e.g. the server's download size
+          // cap) is a delivery refusal, not a logging-callback fault: swallowing it
+          // reported a successful download job with nothing delivered.
+          if (isPrintRefusal(e)) throw e;
+          /* callback fault, not a send fault */
+        }
+      });
       try { options.onAttempt?.({ target, ok: true, ms: Date.now() - started, bytes }); } catch { /* see above */ }
       // A PNG file holds one picture: copies only exist once it reaches a printer.
       const fileImages = format === 'png' && (target.transport === 'file' || target.transport === 'download');

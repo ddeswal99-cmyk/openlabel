@@ -140,7 +140,7 @@ function ChangePasswordForm({ onDone }: { onDone?: () => void }) {
       <Field label="Current password"><input type="password" value={current} autocomplete="current-password" required onInput={(e) => setCurrent((e.target as HTMLInputElement).value)} /></Field>
       <Field label="New password (at least 10 characters)"><input type="password" value={next} autocomplete="new-password" required onInput={(e) => setNext((e.target as HTMLInputElement).value)} /></Field>
       <Field label="Confirm new password"><input type="password" value={confirm} autocomplete="new-password" required onInput={(e) => setConfirm((e.target as HTMLInputElement).value)} /></Field>
-      {error && <p class="warn">{error}</p>}
+      {error && <p class="warn" role="alert">{error}</p>}
       <div class="btn-row"><button class="btn primary" type="submit" disabled={busy}>{busy ? 'Changing…' : 'Change password'}</button></div>
     </form>
   );
@@ -226,7 +226,7 @@ export function LoginGate() {
           <Field label="Display name (optional)"><input value={displayName} autocomplete="name" onInput={(e) => setDisplayName((e.target as HTMLInputElement).value)} /></Field>
           <Field label="Email (optional)"><input type="email" value={email} autocomplete="email" onInput={(e) => setEmail((e.target as HTMLInputElement).value)} /></Field>
         </>)}
-        {error && <p class="warn">{error}</p>}
+        {error && <p class="warn" role="alert">{error}</p>}
         {notice && <p class="callout">{notice}</p>}
         <div class="btn-row">
           <button class="btn primary" type="submit" disabled={busy}>{busy ? 'Please wait…' : effectiveMode === 'signin' ? 'Sign in' : 'Create account'}</button>
@@ -395,7 +395,7 @@ export function UsersDialog() {
 
   return (
     <Modal title="User management" onClose={close} wide>
-      {error && <p class="warn">{error}</p>}
+      {error && <p class="warn" role="alert">{error}</p>}
       <h3>Registration</h3>
       <div class="btn-row end">
         <Select label="Who can sign up" value={signupMode} options={[['open', 'Anyone (viewer account)'], ['approval', 'New accounts need approval'], ['off', 'Sign-up disabled']]} onChange={(v) => setSignupMode(v as typeof signupMode)} />

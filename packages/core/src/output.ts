@@ -50,6 +50,10 @@ export function renderText(doc: LabelDocument, format: RenderFormat, options: Re
 export const MAX_RASTER_PIXELS = 50_000_000;
 
 async function rasterize(doc: LabelDocument, options: RenderOptions) {
+  // Unencodable barcodes draw a red error box in the SVG (designer feedback); a raster
+  // export must refuse instead of shipping that box as the printed/PDF label.
+  const badBarcodes = barcodeErrors(doc, options);
+  if (badBarcodes.length) throw new Error(`Cannot render: ${badBarcodes.join('; ')}`);
   const dpi = normalizeDpi(options.dpi, 300);
   const grid = sheetGrid(doc.page, options.single);
   const w = Math.ceil((grid.width * dpi) / 25.4), h = Math.ceil((grid.height * dpi) / 25.4);

@@ -22,6 +22,24 @@ export function toTMX(phrases: Phrases, options: TmxOptions = {}): string {
   return lines.join('\n');
 }
 
+/** Single-pass entity decoding (named + numeric): "&amp;lt;" decodes to the literal
+ * text "&lt;", never to "<", and "&#38;" to "&" — chained replaces get both wrong. */
+const decodeEntities = (s: string): string => s.replace(/&(#x[0-9a-fA-F]+|#\d+|lt|gt|quot|apos|amp);/g, (m, body: string) => {
+  if (body.startsWith('#')) {
+    try { return String.fromCodePoint(body[1] === 'x' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10)); }
+    catch { return m; }
+  }
+  return { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }[body] ?? m;
+});
+
+/** Generated key for a <tu> without tuid, chosen so it cannot collide with a real
+ * "phrase-N" tuid that appears earlier in the file. */
+const freshKey = (out: Phrases): string => {
+  let n = Object.keys(out).length;
+  while (Object.prototype.hasOwnProperty.call(out, `phrase-${n}`)) n++;
+  return `phrase-${n}`;
+};
+
 /** Parse a TMX file. Uses the native DOMParser when available. */
 export function parseTMX(xml: string): Phrases {
   const out: Phrases = {};
@@ -29,7 +47,7 @@ export function parseTMX(xml: string): Phrases {
   if (native) {
     const doc = new native().parseFromString(xml, 'application/xml');
     for (const tu of Array.from(doc.getElementsByTagName('tu'))) {
-      const key = tu.getAttribute('tuid') ?? `phrase-${Object.keys(out).length}`;
+      const key = tu.getAttribute('tuid') ?? freshKey(out);
       const langs: Record<string, string> = {};
       for (const tuv of Array.from(tu.getElementsByTagName('tuv'))) {
         const lang = tuv.getAttribute('xml:lang') ?? tuv.getAttribute('lang') ?? 'en';
@@ -46,11 +64,12 @@ export function parseTMX(xml: string): Phrases {
     return m?.[1] ?? m?.[2];
   };
   for (const tu of xml.matchAll(/<tu\b([^>]*)>([\s\S]*?)<\/tu>/g)) {
-    const key = attr(tu[1]!, 'tuid') ?? `phrase-${Object.keys(out).length}`;
+    const rawKey = attr(tu[1]!, 'tuid');
+    const key = rawKey === undefined ? freshKey(out) : decodeEntities(rawKey);
     const langs: Record<string, string> = {};
     for (const tuv of tu[2]!.matchAll(/<tuv\b([^>]*)>\s*<seg>([\s\S]*?)<\/seg>\s*<\/tuv>/g)) {
       const lang = attr(tuv[1]!, 'xml:lang') ?? 'en';
-      langs[lang] = tuv[2]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+      langs[lang] = decodeEntities(tuv[2]!);
     }
     out[key] = langs;
   }

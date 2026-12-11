@@ -358,18 +358,18 @@ function TextProps({ o }: { o: TextObject }) {
         <NumberField label="Line height" value={o.lineHeight ?? 1.2} step={0.1} min={0.5} max={10} onChange={(v) => up({ lineHeight: v })} />
       </div>
       <div class="seg" role="group" aria-label="Style">
-        <button class={o.bold ? 'active' : ''} onClick={() => up({ bold: !o.bold })}><b>B</b></button>
-        <button class={o.italic ? 'active' : ''} onClick={() => up({ italic: !o.italic })}><i>I</i></button>
-        <button class={o.underline ? 'active' : ''} onClick={() => up({ underline: !o.underline })}><u>U</u></button>
+        <button class={o.bold ? 'active' : ''} aria-label="Bold" aria-pressed={!!o.bold} onClick={() => up({ bold: !o.bold })}><b>B</b></button>
+        <button class={o.italic ? 'active' : ''} aria-label="Italic" aria-pressed={!!o.italic} onClick={() => up({ italic: !o.italic })}><i>I</i></button>
+        <button class={o.underline ? 'active' : ''} aria-label="Underline" aria-pressed={!!o.underline} onClick={() => up({ underline: !o.underline })}><u>U</u></button>
         <span class="sep" />
         {(['left', 'center', 'right'] as const).map((a) => (
-          <button key={a} class={(o.align ?? 'left') === a ? 'active' : ''} title={`Align ${a}`} onClick={() => up({ align: a })}>
+          <button key={a} class={(o.align ?? 'left') === a ? 'active' : ''} title={`Align ${a}`} aria-label={`Align ${a}`} aria-pressed={(o.align ?? 'left') === a} onClick={() => up({ align: a })}>
             <Icon name={a === 'left' ? 'alignL' : a === 'center' ? 'alignC' : 'alignR'} size={15} />
           </button>
         ))}
         <span class="sep" />
         {(['top', 'middle', 'bottom'] as const).map((a) => (
-          <button key={a} class={(o.verticalAlign ?? 'middle') === a ? 'active' : ''} title={`Vertical ${a}`} onClick={() => up({ verticalAlign: a })}>
+          <button key={a} class={(o.verticalAlign ?? 'middle') === a ? 'active' : ''} title={`Vertical ${a}`} aria-label={`Vertical align ${a}`} aria-pressed={(o.verticalAlign ?? 'middle') === a} onClick={() => up({ verticalAlign: a })}>
             <Icon name={a === 'top' ? 'alignT' : a === 'middle' ? 'alignM' : 'alignB'} size={15} />
           </button>
         ))}
@@ -768,7 +768,7 @@ function SymbolProps({ o }: { o: SymbolObject }) {
       {missing && <p class="warn">Symbol {o.symbol} needs plugin {missing}, which is not installed or enabled. It is not printed without it.</p>}
       <div class="symbols" role="listbox" aria-label="Symbols">
         {symbols.map((sym) => (
-          <button key={sym.id} type="button" role="option" aria-selected={o.symbol === sym.id} class={o.symbol === sym.id ? 'active' : ''} title={sym.pluginId ? `${sym.label} (${sym.pluginId})` : sym.label} onClick={() => up({ symbol: sym.id })}>
+          <button key={sym.id} type="button" role="option" aria-selected={o.symbol === sym.id} aria-label={sym.pluginId ? `${sym.label} (${sym.pluginId})` : sym.label} class={o.symbol === sym.id ? 'active' : ''} title={sym.pluginId ? `${sym.label} (${sym.pluginId})` : sym.label} onClick={() => up({ symbol: sym.id })}>
             <svg viewBox="0 0 24 24" width="22" height="22" fill={sym.solid ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d={sym.d} /></svg>
           </button>
         ))}

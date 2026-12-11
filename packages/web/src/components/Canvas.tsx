@@ -1033,6 +1033,8 @@ export function Canvas({ tool, setTool }: { tool: ToolId; setTool: (t: ToolId) =
                       transform: o.rotation ? `rotate(${o.rotation}deg)` : undefined,
                     }}
                     tabIndex={sel || (!selectedSet.size && o.id === drawn[0]?.id) ? 0 : -1}
+                    role="button"
+                    aria-label={`${o.name ?? o.type}${sel ? ', selected' : ''}${o.locked ? ', locked' : ''}`}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); st().select(o.id); }
                       else if (e.key === 'F10' && e.shiftKey) {

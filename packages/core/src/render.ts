@@ -13,9 +13,18 @@ import { getObjectType, loadedPluginVersion, pluginIdOf, type ObjectRenderEnv } 
 import { columnSpans, resolveTableCell, rowSpans } from './table.js';
 import { canvasFontFamily } from './printer-fonts.js';
 
+// Strip XML-1.0-invalid characters (controls except tab/LF/CR, U+FFFE/U+FFFF, lone
+// surrogates): one in a record value would make the whole SVG unparseable downstream
+// (resvg refuses PNG/PDF rasterisation). Printer languages hex-escape controls
+// faithfully instead — this stripping is SVG-only, on purpose.
 const esc = (s: string): string => String(s ?? '')
+  .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+/** Emoji families named explicitly so colour-emoji glyphs fall back to a colour font
+ * where the renderer supports one (browsers do; server resvg/CBDT may still drop them). */
+const EMOJI_FONT_FALLBACK = `, 'Noto Color Emoji', 'Apple Color Emoji', 'Segoe UI Emoji', sans-serif`;
 
 const num = (n: number): string => String(Math.round(n * 1000) / 1000);
 
@@ -115,7 +124,7 @@ function textNode(o: TextObject, b: Box, s: Scale, ctx: InterpolateContext, page
   const spans = lines.map((line, i) =>
     `<tspan x="${num(x)}" y="${num(y0 + i * lh)}">${esc(line)}</tspan>`).join('');
   const attrs = [
-    `fill="${fill}"`, `font-family="${esc(o.fontFamily ? canvasFontFamily(o.fontFamily) : 'Arial, Helvetica, sans-serif')}"`,
+    `fill="${fill}"`, `font-family="${esc(o.fontFamily ? canvasFontFamily(o.fontFamily) + EMOJI_FONT_FALLBACK : `Arial, Helvetica${EMOJI_FONT_FALLBACK}`)}"`,
     `font-size="${num(sizePx)}"`, `font-weight="${o.bold ? 700 : 400}"`,
     o.italic ? 'font-style="italic"' : '', `text-anchor="${anchor}"`,
     o.underline ? 'text-decoration="underline"' : '',
@@ -473,7 +482,7 @@ function tableNode(o: TableObject, b: Box, s: Scale, ctx: InterpolateContext, pa
         : cell.verticalAlign === 'bottom' ? y + ch - pad - span
           : y + ch / 2 + fs * 0.35 - span / 2;
       const tspans = lines.map((line, i) => `<tspan x="${num(tx)}" y="${num(ty + i * lh)}">${esc(line)}</tspan>`).join('');
-      out.push(`<text font-size="${num(fs)}" font-family="${esc(canvasFontFamily(cell.fontFamily))}" fill="${textColor}" font-weight="${cell.bold ? 700 : 400}"${cell.italic ? ' font-style="italic"' : ''} text-anchor="${anchor}">${tspans}</text>`);
+      out.push(`<text font-size="${num(fs)}" font-family="${esc(canvasFontFamily(cell.fontFamily) + EMOJI_FONT_FALLBACK)}" fill="${textColor}" font-weight="${cell.bold ? 700 : 400}"${cell.italic ? ' font-style="italic"' : ''} text-anchor="${anchor}">${tspans}</text>`);
     }
   }
   return out.join('');

@@ -33,7 +33,10 @@ export class Monitors {
   /** Configs to restart after a server restart (persisted alongside the seen keys). */
   private configs = new Map<string, MonitorConfig>();
   /** Poll in flight per monitor, keyed by generation (state identity): a replacement
-   *  generation can poll even if its predecessor's fetch is hung forever. */
+   *  generation can poll even if its predecessor's fetch is hung forever. Duplicate
+   *  prints across generations are prevented separately: fresh keys are reserved in
+   *  the seen set BEFORE handle() runs (see poll), so a concurrent new generation
+   *  already sees them as printed. */
   private busy = new Map<string, MonitorState>();
   private readonly configFile: string;
 
@@ -104,6 +107,8 @@ export class Monitors {
     const st = this.state.get(id);
     if (!st || this.busy.get(id) === st) return 0;
     this.busy.set(id, st);
+    let reservedKeys: Set<string> | undefined;
+    let reservedFresh: string[] | undefined;
     const { config } = st;
     try {
       // Fetch deadline: a hung data load must not wedge this generation forever
@@ -139,8 +144,20 @@ export class Monitors {
       }
       // First run establishes a baseline unless printExisting is set.
       const toPrint = known === undefined && !config.printExisting ? [] : fresh;
-      // Rows count as seen only once they printed: a failed print is retried on the next poll.
+      // Reserve the fresh keys in the seen set BEFORE printing: if this generation is
+      // replaced mid-handle, the new generation's concurrent poll must already see
+      // these rows as printed (otherwise it prints them a second time). The
+      // reservation is in-memory only until the print succeeds (persist below);
+      // a failed print rolls it back so the next poll retries the rows.
+      if (toPrint.length) {
+        reservedKeys = this.seen.get(id) ?? new Set<string>();
+        reservedFresh = toPrint.map((r) => String(r[config.keyField] ?? ''));
+        for (const k of reservedFresh) reservedKeys.add(k);
+        this.seen.set(id, reservedKeys);
+      }
       if (toPrint.length) await this.handle(config, toPrint);
+      reservedKeys = undefined; // printed: the reservation stands
+      reservedFresh = undefined;
       if (this.state.get(id) !== st) {
         // Stopped/reconfigured while printing: the rows DID print, so record them in the
         // id's seen set (a later generation must not reprint them) without touching the
@@ -162,6 +179,11 @@ export class Monitors {
       if (keys.size > SEEN_LIMIT) st.lastError = `seen set has ${keys.size} keys (source returns more rows than the ${SEEN_LIMIT}-row seen limit; persistence file is growing)`;
       return toPrint.length;
     } catch (e) {
+      // Print failed: un-reserve this poll's keys so the next poll retries them.
+      // (Nothing was persisted yet — persist() runs only after a successful print.)
+      if (reservedKeys && reservedFresh && this.seen.get(id) === reservedKeys) {
+        for (const k of reservedFresh) reservedKeys.delete(k);
+      }
       st.lastError = e instanceof Error ? e.message : String(e);
       return 0;
     } finally {

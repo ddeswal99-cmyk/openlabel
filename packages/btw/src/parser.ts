@@ -165,14 +165,18 @@ function inflateContainer(src: Bytes): Bytes | undefined {
       // fflate's Unzlib does not verify the zlib Adler-32 trailer, and a mid-stream
       // corruption can still inflate "cleanly" to wrong bytes. Verify the checksum
       // ourselves: the trailer is the Adler-32 of the inflated data, stored big-endian
-      // at the end of the stream (search the tail in case of trailing padding).
+      // as the FINAL 4 bytes of the stream (zero padding may follow it). Searching
+      // the whole tail window accepted a planted Adler anywhere in trailing junk;
+      // requiring an all-zero suffix after the trailer confines it to the true end
+      // (and handles Adler values that themselves end in zero bytes).
       let a = 1, b = 0;
       for (let i = 0; i < out.length; i++) { a = (a + out[i]!) % 65521; b = (b + a) % 65521; }
       const expected = [b >> 8, b & 0xff, a >> 8, a & 0xff];
+      let zeroStart = src.length;
+      while (zeroStart > 0 && src[zeroStart - 1] === 0) zeroStart--;
       let found = false;
-      const from = Math.max(0, src.length - 1024);
-      for (let i = from; i + 4 <= src.length && !found; i++) {
-        if (src[i] === expected[0] && src[i + 1] === expected[1] && src[i + 2] === expected[2] && src[i + 3] === expected[3]) found = true;
+      for (let p = src.length; p >= Math.max(4, zeroStart) && !found; p--) {
+        if (src[p - 4] === expected[0] && src[p - 3] === expected[1] && src[p - 2] === expected[2] && src[p - 1] === expected[3]) found = true;
       }
       if (!found) continue;
     }

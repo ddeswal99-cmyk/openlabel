@@ -114,11 +114,26 @@ export class PersistentPrintHistory extends PrintHistory {
     try {
       appendFileSync(this.file, `${JSON.stringify(job)}\n`, { mode: 0o600 });
       if (++this.lines > this.limit * 2) {
+        // Compaction rewrites the whole file: merge in jobs another process sharing
+        // this data dir appended since our boot, or the rewrite would silently drop
+        // their history (their jobs exist only in the file we are about to replace).
+        const byId = new Map<string, PrintJobRecord>();
+        try {
+          for (const line of readFileSync(this.file, 'utf8').split('\n')) {
+            if (!line.trim()) continue;
+            try { const j = JSON.parse(line) as PrintJobRecord; if (j && typeof j.id === 'string') byId.set(j.id, j); } catch { /* torn line */ }
+          }
+        } catch { /* unreadable: compact from memory only */ }
+        for (const j of this.jobs) byId.set(j.id, j);
+        const merged = [...byId.values()]
+          .sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')) || a.id.localeCompare(b.id))
+          .slice(-this.limit);
+        this.jobs = merged;
         const tmp = `${this.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-        writeFileSync(tmp, this.jobs.map((j) => JSON.stringify(j)).join('\n') + '\n', { mode: 0o600 });
+        writeFileSync(tmp, merged.map((j) => JSON.stringify(j)).join('\n') + '\n', { mode: 0o600 });
         renameSync(tmp, this.file);
         try { chmodSync(this.file, 0o600); } catch { /* not supported (Windows) */ }
-        this.lines = this.jobs.length;
+        this.lines = merged.length;
       }
     } catch { /* history is best-effort: never fail a print because it could not be recorded */ }
   }
@@ -182,6 +197,10 @@ export class DocumentStore extends EventEmitter {
   private readonly history: PersistentPrintHistory;
   /** Deletion tombstones (id → deleted-at ISO): sync must not resurrect these from a peer. */
   private tombstones = new Map<string, string>();
+  /** When this process cleared a tombstone by recreating the document (id → clear ISO):
+   *  disk entries at or before that instant are the pre-clear deletion and must not be
+   *  merged back after persistTombstones() (which merges before writing). */
+  private tombstoneClears = new Map<string, string>();
   private fileSigs = new Map<string, string>();
   private parsedCache = new Map<string, { id: string; file: string; name: string; updatedAt: string; rev: number; status: DocStatus }>();
   readonly counters: CounterStore;
@@ -218,8 +237,10 @@ export class DocumentStore extends EventEmitter {
       }
     }
     // Cross-process file lock factory (counters + audit): token-owned release (a waiter
-    // that times out must never delete the HOLDER's lock), and stale-lock stealing only
-    // when the recorded holder pid is actually dead.
+    // that times out must never delete the HOLDER's lock). Stale-lock stealing: when the
+    // recorded holder pid is dead, OR the lock is older than 30s regardless of pid —
+    // pid 1 always tests "alive" (EPERM) and pids get reused, so pid-liveness alone can
+    // wedge every later acquirer forever. Holders here are short synchronous sections.
     const makeFileLock = (file: string, opts: { throwOnTimeout?: boolean } = {}) => {
       let token: string | undefined;
       const sleep = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
@@ -236,8 +257,16 @@ export class DocumentStore extends EventEmitter {
             return;
           } catch {
             try {
-              const pid = Number(readFileSync(file, 'utf8').split(':')[0]);
-              if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !alive(pid)) rmSync(file, { force: true });
+              const content = readFileSync(file, 'utf8');
+              const [pidRaw, , atRaw] = content.split(':');
+              const pid = Number(pidRaw);
+              let at = Number(atRaw);
+              if (!Number.isFinite(at)) { try { at = statSync(file).mtimeMs; } catch { at = NaN; } }
+              const deadPid = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !alive(pid);
+              const aged = Number.isFinite(at) && Date.now() - at > 30_000;
+              // Re-read before unlinking: if the content changed, a new holder took
+              // over after our first read and the file is theirs, not stale.
+              if ((deadPid || aged) && readFileSync(file, 'utf8') === content) rmSync(file, { force: true });
             } catch { /* raced release */ }
             if (Date.now() > deadline) {
               token = undefined;
@@ -289,11 +318,19 @@ export class DocumentStore extends EventEmitter {
     const auditLock = makeFileLock(auditLockFile);
     const acquireAuditLock = auditLock.acquire;
     const releaseAuditLock = auditLock.release;
+    // Head checkpoint {seq, hash} of the last persisted entry, written beside the log:
+    // if audit.jsonl is later truncated from the tail (rollback), the checkpoint is
+    // ahead of the retained entries and resume() continues seq/head from it instead
+    // of reusing sequence numbers on a shortened chain that verify() would pass.
+    const auditCheckpointFile = join(dataDir, 'audit-head.json');
+    const writeAuditCheckpoint = (seq: number, hash: string): void => {
+      try { this.writeAtomic(auditCheckpointFile, JSON.stringify({ seq, hash })); } catch { /* best-effort */ }
+    };
     this.audit = new AuditLog(AUDIT_KEEP, readAuditEntries(auditFile), (e) => {
       // Persistence is best-effort: a failed append (full/read-only disk) must not turn an
       // already-committed mutation into a reported failure. The entry stays in memory for
       // this process (seed() preserves it); on restart the chain resumes from disk.
-      try { appendFileSync(auditFile, `${JSON.stringify(e)}\n`, { mode: 0o600 }); lastAuditStat = auditStatKey(); }
+      try { appendFileSync(auditFile, `${JSON.stringify(e)}\n`, { mode: 0o600 }); lastAuditStat = auditStatKey(); writeAuditCheckpoint(e.seq, e.hash); }
       catch (err) { console.warn(`OpenLabel: could not persist audit entry (${err instanceof Error ? err.message : String(err)})`); }
     }, () => {
       // Another process sharing this data dir (the CLI) may have appended since we
@@ -305,6 +342,22 @@ export class DocumentStore extends EventEmitter {
         this.audit.seed(readAuditEntries(auditFile));
       }
     }, acquireAuditLock, releaseAuditLock);
+    {
+      // Reconcile with the head checkpoint: ahead of the retained tail means the log
+      // file was truncated — resume seq/head so numbers are never reused, and say so.
+      // Behind/equal means the checkpoint is stale (crash between append and write):
+      // bring it up to the retained head.
+      let checkpoint: { seq?: unknown; hash?: unknown } | undefined;
+      try { checkpoint = JSON.parse(readFileSync(auditCheckpointFile, 'utf8')) as { seq?: unknown; hash?: unknown }; } catch { /* none yet */ }
+      const retained = this.audit.list(1)[0];
+      const cpSeq = typeof checkpoint?.seq === 'number' && Number.isFinite(checkpoint.seq) ? checkpoint.seq : undefined;
+      const cpHash = typeof checkpoint?.hash === 'string' && checkpoint.hash ? checkpoint.hash : undefined;
+      if (cpSeq !== undefined && cpHash !== undefined && retained && cpSeq > retained.seq) {
+        if (this.audit.resume(cpSeq, cpHash)) console.warn(`OpenLabel: audit log ends at seq ${retained.seq} but the head checkpoint is at seq ${cpSeq}; resuming sequence numbers from the checkpoint (the log file appears truncated)`);
+      } else if (retained && (cpSeq === undefined || cpSeq < retained.seq)) {
+        writeAuditCheckpoint(retained.seq, retained.hash);
+      }
+    }
 
     // Index documents by id. When duplicate copies of one id exist, the newest valid
     // copy wins (canonical filename breaks ties), so list() and get() cannot disagree
@@ -363,6 +416,8 @@ export class DocumentStore extends EventEmitter {
       if (!isObj(raw)) return;
       for (const [id, at] of Object.entries(raw)) {
         if (typeof at !== 'string') continue;
+        const clearedAt = this.tombstoneClears.get(id);
+        if (clearedAt !== undefined && at <= clearedAt) continue; // superseded by our recreate
         const cur = this.tombstones.get(id);
         if (cur === undefined || at > cur) this.tombstones.set(id, at);
       }
@@ -408,7 +463,11 @@ export class DocumentStore extends EventEmitter {
       revisions: [...(existing?.revisions ?? []), { at, by: opts.by, note: opts.note ?? 'save', document: doc }].slice(-MAX_REVISIONS),
     };
     this.save(stored);
-    if (this.tombstones.delete(doc.id)) this.persistTombstones();
+    // Recreating a deleted id clears its tombstone — record the clear time BEFORE
+    // persisting, or persist's merge-from-disk re-reads the not-yet-written stale
+    // entry and writes it straight back (tombstones were effectively never cleared).
+    this.mergeTombstonesFromDisk();
+    if (this.tombstones.delete(doc.id)) { this.tombstoneClears.set(doc.id, at); this.persistTombstones(); }
     this.audit.record({ user: opts.by, action: existing ? 'update' : 'create', documentId: doc.id, reason: opts.note, documentHash: hashDocument(doc) });
     this.emit('change', { id: doc.id, rev, by: opts.by, at, status: stored.status });
     return stored;
@@ -444,24 +503,47 @@ export class DocumentStore extends EventEmitter {
     this.mergeTombstonesFromDisk();
     const tomb = this.tombstones.get(stored.id);
     if (tomb !== undefined && stored.updatedAt <= tomb) return false; // older than our deletion: stay deleted
-    // Never roll back a newer local copy with a stale incoming one (same ordering as sync's cmpListed).
+    // A copy dated implausibly far in the future cannot be trusted to outrank a local
+    // deletion on timestamps alone (clock skew resurrecting deleted documents).
+    const CLOCK_GRACE_MS = 5 * 60_000;
+    const incomingAt = Date.parse(stored.updatedAt);
+    const futureDated = Number.isFinite(incomingAt) && incomingAt > Date.now() + CLOCK_GRACE_MS;
+    if (tomb !== undefined && futureDated) return false;
+    // Never roll back a newer local copy with a stale incoming one. Revision beats
+    // wall-clock: a stale rev with a skewed-future timestamp must not overwrite a
+    // newer approved rev (and then block the legitimate next rev for good).
     const existing = this.get(stored.id);
     if (existing) {
       const rank = (s?: string): number => (s === 'approved' ? 3 : s === 'review' ? 2 : s === 'retired' ? 1 : 0);
-      const cmp = (stored.updatedAt ?? '') !== (existing.updatedAt ?? '')
-        ? ((stored.updatedAt ?? '') < (existing.updatedAt ?? '') ? -1 : 1)
-        : (stored.rev ?? 0) !== (existing.rev ?? 0)
-          ? (stored.rev ?? 0) - (existing.rev ?? 0)
+      const effTime = (t: string | undefined): number => {
+        const ms = t ? Date.parse(t) : NaN;
+        return Number.isFinite(ms) ? Math.min(ms, Date.now() + CLOCK_GRACE_MS) : 0;
+      };
+      const revCmp = (stored.rev ?? 0) - (existing.rev ?? 0);
+      const cmp = revCmp !== 0 ? revCmp
+        : effTime(stored.updatedAt) !== effTime(existing.updatedAt)
+          ? effTime(stored.updatedAt) - effTime(existing.updatedAt)
           : rank(stored.status) - rank(existing.status);
       if (cmp <= 0) return false;
     }
-    const doc = stored.document.metadata && !Array.isArray(stored.document.metadata.revisions)
-      ? { ...stored.document, metadata: { ...stored.document.metadata, revisions: [] } }
-      : stored.document;
-    const clean = doc === stored.document ? stored : { ...stored, document: doc };
+    // Revisions are LOCAL history: never import the sender's embedded copies (25 full
+    // documents — the payload blow-up that outgrows sync limits on image-heavy labels).
+    // Keep ours; a brand-new document starts its own history here.
+    const localMetaRev = existing?.document.metadata?.revisions;
+    const metaRev = Array.isArray(localMetaRev) ? localMetaRev
+      : Array.isArray(stored.document.metadata?.revisions) ? stored.document.metadata.revisions : [];
+    const clean: StoredDocument = {
+      ...stored,
+      document: { ...stored.document, metadata: { ...stored.document.metadata, revisions: metaRev } },
+      revisions: existing?.revisions ?? [],
+    };
     this.save(clean);
-    if (tomb !== undefined) { this.tombstones.delete(stored.id); this.persistTombstones(); }
-    this.audit.record({ user: by, action: 'sync', documentId: stored.id, detail: `rev ${stored.rev}`, documentHash: hashDocument(stored.document) });
+    if (tomb !== undefined) {
+      this.tombstones.delete(stored.id);
+      this.tombstoneClears.set(stored.id, new Date().toISOString());
+      this.persistTombstones();
+    }
+    this.audit.record({ user: by, action: 'sync', documentId: stored.id, detail: `rev ${stored.rev}`, documentHash: hashDocument(clean.document) });
     this.emit('change', { id: stored.id, rev: stored.rev, by, at: stored.updatedAt, status: stored.status });
     return true;
   }
@@ -473,7 +555,10 @@ export class DocumentStore extends EventEmitter {
       const seen = new Set<string>();
       for (const f of readdirSync(this.dir).filter((n) => n.endsWith('.json'))) {
         let sig: string;
-        try { const st = statSync(join(this.dir, f)); sig = `${st.size}:${st.mtimeMs}`; } catch { continue; }
+        // ctime+inode join the signature: a same-size rewrite with mtime deliberately
+        // preserved (cp -p / backup restore) still changes ctime, and a replaced file
+        // changes inode — mtime+size alone served a stale index that disagreed with get().
+        try { const st = statSync(join(this.dir, f)); sig = `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`; } catch { continue; }
         seen.add(f);
         if (this.fileSigs.get(f) === sig && this.parsedCache.has(f)) continue;
         this.fileSigs.set(f, sig);
@@ -551,6 +636,7 @@ export class DocumentStore extends EventEmitter {
     } catch { /* duplicate sweep is best-effort */ }
     this.index.delete(id);
     this.tombstones.set(id, new Date().toISOString());
+    this.tombstoneClears.delete(id);
     this.persistTombstones();
     this.audit.record({ user: by, action: 'delete', documentId: id });
     this.emit('change', { id, deleted: true, by, at: new Date().toISOString() });

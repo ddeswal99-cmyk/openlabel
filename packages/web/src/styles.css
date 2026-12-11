@@ -47,7 +47,8 @@
   --accent: #8b93ff;
   --accent-2: #a78bfa;
   --accent-soft: #232a52;
-  --accent-text: #ffffff;
+  /* Dark text on the light dark-theme gradient stops: white measured only 2.72:1. */
+  --accent-text: #10131a;
   --accent-ring: rgb(139 147 255 / 22%);
   --danger: #f97066;
   --success: #32d583;
@@ -202,16 +203,16 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 .page-svg { display: block; position: absolute; inset: 0; }
 .page-margin-frame {
   position: absolute; z-index: 0; pointer-events: none;
-  border: 1.5px dashed color-mix(in srgb, var(--warning) 75%, transparent); border-radius: 3px;
+  border: 1.5px dashed color-mix(in srgb, var(--warn) 75%, transparent); border-radius: 3px;
   box-shadow: var(--shadow-lg);
   background:
-    repeating-linear-gradient(45deg, color-mix(in srgb, var(--warning) 42%, transparent) 0 5px, transparent 5px 11px),
-    repeating-linear-gradient(-45deg, color-mix(in srgb, var(--warning) 42%, transparent) 0 5px, transparent 5px 11px),
-    color-mix(in srgb, var(--warning) 14%, var(--muted));
+    repeating-linear-gradient(45deg, color-mix(in srgb, var(--warn) 42%, transparent) 0 5px, transparent 5px 11px),
+    repeating-linear-gradient(-45deg, color-mix(in srgb, var(--warn) 42%, transparent) 0 5px, transparent 5px 11px),
+    color-mix(in srgb, var(--warn) 14%, var(--muted));
 }
 .page-margin-caption {
   position: absolute; z-index: 3; pointer-events: none; white-space: nowrap;
-  font-size: 10px; font-weight: 600; color: color-mix(in srgb, var(--warning) 85%, var(--foreground));
+  font-size: 10px; font-weight: 600; color: color-mix(in srgb, var(--warn) 85%, var(--text));
 }
 .page-origin-arrow {
   position: absolute; top: 0; left: 0; width: 15px; height: 15px; z-index: 2;
@@ -243,7 +244,7 @@ kbd { color: var(--muted); border: 1px solid var(--border); border-bottom-width:
 .hit-label {
   position: absolute; bottom: calc(100% + 5px); left: -1px; white-space: nowrap; pointer-events: none;
   font-size: 10px; font-weight: 650; padding: 2px 7px; border-radius: 6px; z-index: 2;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; box-shadow: var(--shadow-sm);
+  background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: var(--accent-text); box-shadow: var(--shadow-sm);
 }
 .handle { position: absolute; width: 9px; height: 9px; background: var(--surface); border: 1.5px solid var(--accent); border-radius: 2px; margin: -4.5px; box-shadow: var(--shadow-sm); z-index: 2; }
 .h-nw { left: 0; top: 0; cursor: nwse-resize; } .h-n { left: 50%; top: 0; cursor: ns-resize; } .h-ne { right: 0; top: 0; margin-right: -4.5px; cursor: nesw-resize; }
